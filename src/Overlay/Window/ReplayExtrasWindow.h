@@ -1,6 +1,7 @@
 #pragma once
 #include "IWindow.h"
 #include "Overlay/WindowContainer/WindowContainer.h"
+#include "Overlay/Widget/LabUi.h"
 #include <vector>
 
 /*
@@ -66,6 +67,15 @@ namespace ReplayExtras
 	// permanently greyed out and would only take up a row of a window sitting over a match.
 	bool PauseHudApplies();
 	void DrawPauseHudBody(WindowContainer& container, const char* idScope, bool compact);
+
+	// The compact rows' button: an icon and a label in the mod's look (LabUi). Unlike
+	// LabUi::IconTextButton the icon keeps its own colour, so the capture dot reads red and
+	// the takeover arrow reads as the accent. accent = the filled main-action look (the icon
+	// then follows the label). The width is what ToolButtonWidth says, so a host can size a
+	// row before drawing it.
+	bool ToolButton(const char* id, LabUi::Icon icon, const char* label, ImU32 iconColour,
+		bool accent = false, bool disabled = false);
+	float ToolButtonWidth(const char* label);
 }
 
 class ReplayExtrasWindow : public IWindow

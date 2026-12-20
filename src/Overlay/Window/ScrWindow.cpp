@@ -1,4 +1,8 @@
+#include "Overlay/Seasonal.h"
 #include "ScrWindow.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/CharacterIcon.h"
+#include "Overlay/Window/ReplayExtrasWindow.h"
 
 #include "Overlay/Widget/HotkeyBindWidget.h"
 
@@ -45,6 +49,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <algorithm>
+#include "Game/TrainingTools.h"
+#include "Network/TestLink.h"
 
 
 
@@ -90,25 +96,28 @@ void ScrWindow::DrawReplayPlaybackCaptureBody(const char* idScope, bool compact)
 
     if (!mgr.IsReplayRecording())
     {
-        ImGui::BeginDisabled(!inReplayMatch || busy);
-        if (ImGui::Button(L("Capture playback from replay").c_str()))
-        {
-            ImGui::OpenPopup(whosePopupId.c_str());
-        }
-        ImGui::EndDisabled();
-
-        // One row in a compact host. The (?) is still there - without it nothing says the
-        // explanation exists - but the "(while watching a replay)" aside is dropped, because
-        // that is what the greyed-out button already says.
+        // One button in a compact host, its record dot in red; the explanation is its hover,
+        // and while it cannot be pressed the hover says why. The "(while watching a replay)"
+        // aside is dropped, because that is what the greyed-out button already says.
         if (compact)
         {
-            ImGui::HoverTooltipEvenDisabled(inReplayMatch
+            if (ReplayExtras::ToolButton("##capture", LabUi::Icon_Record, L("Capture inputs").c_str(),
+                    LabUi::Bad(), false, !inReplayMatch || busy))
+            {
+                ImGui::OpenPopup(whosePopupId.c_str());
+            }
+            LabUi::ItemTip(inReplayMatch
                 ? captureTip.c_str()
                 : L("Open a replay to capture a stretch of it.").c_str());
-            ImGui::ShowHelpMarkerSameLine(captureTip.c_str());
         }
         else
         {
+            ImGui::BeginDisabled(!inReplayMatch || busy);
+            if (ImGui::Button(L("Capture playback from replay").c_str()))
+            {
+                ImGui::OpenPopup(whosePopupId.c_str());
+            }
+            ImGui::EndDisabled();
             ImGui::ShowHelpMarkerSameLine(captureTip.c_str());
 
             if (!inReplayMatch)
@@ -131,19 +140,19 @@ void ScrWindow::DrawReplayPlaybackCaptureBody(const char* idScope, bool compact)
             ImGui::TextUnformatted(
                 L("Recording starts now and runs until you stop it.").c_str());
             ImGui::VerticalSpacing(6);
-            if (ImGui::Button(L("Player 1").c_str()))
+            if (LabUi::Button(L("Player 1").c_str(), true))
             {
                 if (mgr.StartReplayRecording(true)) { s_status.clear(); }
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
-            if (ImGui::Button(L("Player 2").c_str()))
+            if (LabUi::Button(L("Player 2").c_str(), true))
             {
                 if (mgr.StartReplayRecording(false)) { s_status.clear(); }
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
-            if (ImGui::Button(L("Cancel").c_str()))
+            if (LabUi::Button(L("Cancel").c_str()))
             {
                 ImGui::CloseCurrentPopup();
             }
@@ -157,24 +166,50 @@ void ScrWindow::DrawReplayPlaybackCaptureBody(const char* idScope, bool compact)
     }
     else
     {
+        bool stopPressed = false;
+        bool cancelPressed = false;
         if (compact)
         {
-            // Row 1 of two: what is being recorded, and since when.
-            ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.45f, 1.00f), "%s", L("Capturing").c_str());
+            // Row 1 of two: a red record dot, what is being recorded, and since when.
+            const float em = LabUi::Em();
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            const float h = ImGui::GetFrameHeight();
+            LabUi::DrawIcon(ImGui::GetWindowDrawList(), LabUi::Icon_Record,
+                ImVec2(at.x + 7.0f * em, at.y + h * 0.5f), 12.0f * em, LabUi::Bad());
+            ImGui::Dummy(ImVec2(14.0f * em, h));
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Bad()));
+            ImGui::TextUnformatted(L("Capturing").c_str());
+            ImGui::PopStyleColor();
             ImGui::SameLine();
             ImGui::TextDisabled("%s", FormatText(L("%s, from frame %d").c_str(),
                 mgr.IsReplayRecordingAsP1() ? L("Player 1").c_str() : L("Player 2").c_str(),
                 mgr.GetReplayRecordingStartFrame()).c_str());
+
+            // Row 2: save it (the main action) or throw it away.
+            stopPressed = ReplayExtras::ToolButton("##capture_stop", LabUi::Icon_Stop,
+                L("Stop and Save...").c_str(), LabUi::Text(), true, busy);
+            LabUi::ItemTip(L("Stops recording and asks where to save the captured inputs as a playback file.").c_str());
+            ImGui::SameLine();
+            cancelPressed = ReplayExtras::ToolButton("##capture_cancel", LabUi::Icon_Close,
+                L("Cancel").c_str(), LabUi::Soft());
+            LabUi::ItemTip(L("Throws the capture away and stops recording.").c_str());
         }
         else
         {
             ImGui::TextDisabled(L("Recording %s inputs from frame %d...").c_str(),
                 mgr.IsReplayRecordingAsP1() ? "P1" : "P2",
                 mgr.GetReplayRecordingStartFrame());
+
+            ImGui::BeginDisabled(busy);
+            stopPressed = ImGui::Button(L("Stop and Save...").c_str());
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            cancelPressed = ImGui::Button(L("Cancel").c_str());
         }
 
-        ImGui::BeginDisabled(busy);
-        if (ImGui::Button(L("Stop and Save...").c_str()))
+        if (stopPressed && !busy)
         {
             // Stopped here, not after the picker answers: the replay keeps playing while a
             // dialog is up, so the captured range would grow by however long the user spent
@@ -197,22 +232,10 @@ void ScrWindow::DrawReplayPlaybackCaptureBody(const char* idScope, bool compact)
                 s_status = L("Nothing was captured.");
             }
         }
-        ImGui::EndDisabled();
-        if (compact)
-        {
-            ImGui::ShowHelpMarkerSameLine(
-                L("Stops recording and asks where to save the captured inputs as a playback file.").c_str());
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(L("Cancel").c_str()))
+        else if (cancelPressed)
         {
             mgr.CancelReplayRecording();
             s_captured.clear();
-        }
-        if (compact)
-        {
-            ImGui::ShowHelpMarkerSameLine(
-                L("Throws the capture away and stops recording.").c_str());
         }
     }
 
@@ -243,70 +266,127 @@ void ScrWindow::DrawReplayPlaybackCaptureBody(const char* idScope, bool compact)
     }
 }
 
-void ScrWindow::DrawPlaybackTransferButtons()
+namespace
 {
     // Owner token for this pair of pickers, so a result here is never confused with the
     // library window's own dialogs.
-    static const char* kToken = "ScrWindowPlaybackTransfer";
+    const char* kTransferToken = "ScrWindowPlaybackTransfer";
     // contextId, handed back with the result, says which of the two flows answered.
     const int kImportPick = 0;
     const int kExportPick = 1;
 
-    static int s_slot = 1;
-    static bool s_openImportSlot = false;
-    static bool s_openExportSlot = false;
-    static bool s_openEditSlot = false;
-    static std::vector<char> s_importFrames;
-    static char s_importFacing = 0;
-    static std::string s_importName;
-    static std::string s_status;
+    int s_slot = 1;
+    bool s_openImportSlot = false;
+    bool s_openExportSlot = false;
+    bool s_openEditSlot = false;
+    std::vector<char> s_importFrames;
+    char s_importFacing = 0;
+    std::string s_importName;
+    std::string s_transferStatus;
+}
 
+// Which character each recording slot was recorded on (the game does not keep it): noted when
+// a slot's contents change in training (the dummy, P2, is who records), with a fingerprint of
+// the recording, so a note never outlives what it was about. BBCF_IM/slot_characters.ini.
+namespace
+{
+    struct SlotNote { uint32_t sum = 0; size_t frames = 0; int character = -1; };
+    SlotNote g_slotNotes[4];
+    bool g_slotNotesLoaded = false;
+
+    uint32_t SlotSum(const std::vector<char>& b)
+    {
+        uint32_t h = 2166136261u;
+        for (char c : b) h = (h ^ (uint8_t)c) * 16777619u;
+        return h ^ (uint32_t)b.size();
+    }
+
+    std::string SlotNotesPath() { return GamePath("BBCF_IM/slot_characters.ini"); }
+
+    void LoadSlotNotes()
+    {
+        if (g_slotNotesLoaded) return;
+        g_slotNotesLoaded = true;
+        std::ifstream f(utf8_to_utf16(SlotNotesPath()));
+        int slot = 0; unsigned long sum = 0, frames = 0; int character = -1; char bar;
+        while (f >> slot >> bar >> sum >> bar >> frames >> bar >> character)
+            if (slot >= 1 && slot <= 4) g_slotNotes[slot - 1] = { (uint32_t)sum, (size_t)frames, character };
+    }
+
+    void SaveSlotNotes()
+    {
+        std::ofstream f(utf8_to_utf16(SlotNotesPath()), std::ios::trunc);
+        for (int i = 0; i < 4; ++i)
+            if (g_slotNotes[i].character >= 0)
+                f << (i + 1) << "|" << g_slotNotes[i].sum << "|" << g_slotNotes[i].frames << "|" << g_slotNotes[i].character << "\n";
+    }
+}
+
+// The character slot `slot` (1-4) was recorded on, or -1 when not known.
+int ScrWindow::SlotCharacter(int slot)
+{
+    LoadSlotNotes();
+    if (slot < 1 || slot > 4) return -1;
+    const std::vector<char> buf = playback_manager.slots[slot - 1].get_slot_buffer();
+    const SlotNote& n = g_slotNotes[slot - 1];
+    return !buf.empty() && n.sum == SlotSum(buf) ? n.character : -1;
+}
+
+void ScrWindow::TrackSlotCharacters()
+{
+    LoadSlotNotes();
+    static int s_tick = 0;
+    if (++s_tick % 30 != 0) return;   // twice a second is plenty
+    if (!g_gameVals.pGameMode || *g_gameVals.pGameMode != GameMode_Training || g_interfaces.player2.IsCharDataNullPtr()) return;
+    const int dummy = g_interfaces.player2.GetData()->charIndex;
+    bool changed = false;
+    static bool s_seen[4] = {};   // watched this session (an empty slot counts: what comes next is recorded here)
+    for (int i = 0; i < 4; ++i)
+    {
+        const std::vector<char> buf = playback_manager.slots[i].get_slot_buffer();
+        if (buf.empty()) { s_seen[i] = true; continue; }
+        const uint32_t sum = SlotSum(buf);
+        SlotNote& n = g_slotNotes[i];
+        if (n.sum == sum) continue;
+        // New contents. A slot first seen with something already in it (recorded before the
+        // mod knew) stays unknown rather than guessed; one that changes while we watch was
+        // just recorded (or loaded) here, by the dummy.
+        n = { sum, buf.size(), s_seen[i] ? dummy : -1 };
+        changed = true;
+        s_seen[i] = true;
+    }
+    if (changed) SaveSlotNotes();
+}
+
+void ScrWindow::RequestPlaybackTransfer(int which)
+{
     const bool inTraining = g_gameVals.pGameMode && *g_gameVals.pGameMode == GameMode_Training;
-    const bool busy = NativeFileDialog::IsOpen();
-
-    ImGui::BeginDisabled(!inTraining || busy);
-    if (ImGui::Button(L("Import Playback").c_str()))
+    if (!inTraining || NativeFileDialog::IsOpen())
+        return;
+    if (which == 0)
     {
         NativeFileDialog::Request request;
         request.title = L("Choose a playback file to import");
         request.filters.push_back({ L("Playback file"), "*.playback" });
         request.defaultExtension = "playback";
         request.contextId = kImportPick;
-        NativeFileDialog::Open(kToken, request);
+        NativeFileDialog::Open(kTransferToken, request);
     }
-    ImGui::EndDisabled();
-    ImGui::ShowHelpMarkerSameLine(
-        L("Load a playback file into one of the game's four recording slots, so you can play it back from the training menu like anything you recorded yourself.").c_str());
-
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!inTraining || busy);
-    if (ImGui::Button(L("Export Playback").c_str()))
-    {
+    else if (which == 1)
         s_openExportSlot = true;
-    }
-    ImGui::EndDisabled();
-    ImGui::ShowHelpMarkerSameLine(
-        L("Write one of the four recording slots out to a playback file, which can then be imported anywhere else - a dummy action, a library, or another slot.").c_str());
+    else if (which == 2)
+        s_openEditSlot = true;   // opened from DrawPlaybackTransferPopups (it has the window list)
+}
 
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!inTraining || busy);
-    if (ImGui::Button(L("Edit Playback").c_str()))
-    {
-        s_openEditSlot = true;
-    }
-    ImGui::EndDisabled();
-    ImGui::ShowHelpMarkerSameLine(
-        L("Open one of the four recording slots in the frame editor, where you can retype, insert, delete and reorder single frames. Saving there writes straight back into the slot.").c_str());
+const std::string& ScrWindow::PlaybackTransferStatus()
+{
+    return s_transferStatus;
+}
 
-    if (!inTraining)
-    {
-        ImGui::TextDisabled("%s", L("(training mode only)").c_str());
-    }
-    else if (!s_status.empty())
-    {
-        ImGui::TextDisabled("%s", s_status.c_str());
-    }
-
+void ScrWindow::DrawPlaybackTransferPopups()
+{
+    std::string& s_status = s_transferStatus;
+    const char* kToken = kTransferToken;
     // Both pickers answer here, on a later frame, because the dialog runs on its own thread.
     NativeFileDialog::Result result;
     if (NativeFileDialog::Consume(kToken, &result) && result.accepted)
@@ -345,41 +425,66 @@ void ScrWindow::DrawPlaybackTransferButtons()
         }
     }
 
-    const auto drawSlotChooser = [](const char* title, const char* prompt, int* slot) -> int {
-        // Returns 1 to go ahead, -1 to cancel, 0 while still open.
+    const auto drawSlotChooser = [this](const char* title, const char* prompt, int* slot, const char* goLabel, bool emptyOk) -> int {
+        // Returns 1 to go ahead, -1 to cancel, 0 while still open. The four slots as cards,
+        // each with what it holds; double-click one to go ahead with it.
         const ImVec2 display = ImGui::GetIO().DisplaySize;
         if (display.x > 0.0f && display.y > 0.0f)
         {
             ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
                 ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
         }
-        if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        LabUi::Scope look;
+        ImGui::SetNextWindowBgAlpha(0.98f);
+        if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
         {
             return 0;
         }
+        const float em = LabUi::Em();
         int answer = 0;
-        ImGui::TextUnformatted(prompt);
-        ImGui::VerticalSpacing(4);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s", title);
+        ImGui::TextDisabled("%s", prompt);
+        ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+        // Wide enough for "1024 frames (17.1 s)", with the recorded character's sprite on the left.
+        const float pic = 48.0f * em;
+        const float cardW = (std::max)(150.0f * em, ImGui::CalcTextSize("0000 frames (00.0 s)").x + pic + 26.0f * em), cardH = 64.0f * em;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
         for (int i = 1; i <= 4; ++i)
         {
-            if (i > 1) { ImGui::SameLine(); }
-            if (ImGui::RadioButton(FormatText(L("Slot %d").c_str(), i).c_str(), *slot == i))
+            if (i > 1) { ImGui::SameLine(0.0f, 6.0f * em); }
+            const size_t frames = playback_manager.slots[i - 1].get_slot_buffer().size();
+            const bool usable = emptyOk || frames > 0;
+            ImGui::PushID(i);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const bool pressed = ImGui::InvisibleButton("##slotcard", ImVec2(cardW, cardH));
+            const bool hovered = ImGui::IsItemHovered();
+            const bool on = *slot == i;
+            draw->AddRectFilled(p, ImVec2(p.x + cardW, p.y + cardH), on ? LabUi::Accent(0.30f) : hovered && usable ? LabUi::RowHover() : LabUi::Row(), 7.0f * em);
+            if (on) draw->AddRect(p, ImVec2(p.x + cardW, p.y + cardH), LabUi::Accent(), 7.0f * em, 0, 1.5f * em);
+            const int character = frames ? SlotCharacter(i) : -1;
+            float tx = p.x + 10.0f * em;
+            if (character >= 0)
             {
-                *slot = i;
+                CharacterIcon::Draw(draw, character, ImVec2(p.x + 6.0f * em, p.y + 6.0f * em), ImVec2(p.x + 6.0f * em + pic, p.y + cardH - 6.0f * em));
+                tx = p.x + pic + 14.0f * em;
             }
+            const std::string name = FormatText(L("Slot %d").c_str(), i);
+            const float textTop = p.y + (cardH - ImGui::GetTextLineHeight() * 2.0f - 6.0f * em) * 0.5f;
+            draw->AddText(ImVec2(tx, textTop), usable ? LabUi::Text() : LabUi::Faint(), name.c_str());
+            const std::string what = frames == 0 ? L("empty")
+                : FormatText(L("%u frames (%.1f s)").c_str(), static_cast<unsigned int>(frames), frames / 60.0);
+            draw->AddText(ImVec2(tx, textTop + ImGui::GetTextLineHeight() + 6.0f * em), frames ? LabUi::Soft() : LabUi::Faint(), what.c_str());
+            if (pressed && usable) *slot = i;
+            if (hovered && usable && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { *slot = i; answer = 1; }
+            if (hovered && !usable) ImGui::SetTooltip("%s", L("Nothing recorded in this slot.").c_str());
+            ImGui::PopID();
         }
-        ImGui::VerticalSpacing(6);
-        if (ImGui::Button(L("OK").c_str()))
-        {
-            answer = 1;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(L("Cancel").c_str()))
-        {
-            answer = -1;
-            ImGui::CloseCurrentPopup();
-        }
+        ImGui::Dummy(ImVec2(1.0f, 6.0f * em));
+        const bool chosenUsable = emptyOk || playback_manager.slots[*slot - 1].get_slot_buffer().size() > 0;
+        if (LabUi::Button(goLabel, true, !chosenUsable)) { answer = 1; }
+        ImGui::SameLine(0.0f, 6.0f * em);
+        if (LabUi::Button(L("Cancel").c_str()) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { answer = -1; }
+        if (answer != 0) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return answer;
     };
@@ -393,7 +498,7 @@ void ScrWindow::DrawPlaybackTransferButtons()
     const int importAnswer = drawSlotChooser(importTitle.c_str(),
         s_importName.empty() ? L("Choose a slot.").c_str()
                              : FormatText(L("Loading '%s'.").c_str(), s_importName.c_str()).c_str(),
-        &s_slot);
+        &s_slot, L("Import").c_str(), true);
     if (importAnswer == 1)
     {
         playback_manager.load_into_slot(s_importFrames, s_importFacing, s_slot);
@@ -408,23 +513,14 @@ void ScrWindow::DrawPlaybackTransferButtons()
         s_importFrames.clear();
     }
 
-    // Editing asks for the slot and then hands it to the frame editor - the same editor the
-    // TAS tool uses, switched to editing plain recording data.
-    const std::string editTitle = L("Edit which slot?");
+    // Edit goes straight into the editor (Kam 2026-12-15): its slot buttons pick the slot, so
+    // a "which slot?" question before it was a click for nothing.
     if (s_openEditSlot)
     {
-        ImGui::OpenPopup(editTitle.c_str());
         s_openEditSlot = false;
-    }
-    if (drawSlotChooser(editTitle.c_str(), L("Choose a slot to edit.").c_str(), &s_slot) == 1)
-    {
-        if (auto* tas = ScrWindow::m_pWindowContainer->GetWindow<TasWindow>(WindowType_Tas))
-        {
-            // No status line on success: the editor window appearing is the feedback, and a
-            // note saying what you are already looking at outlives the window that caused it.
-            s_status = tas->OpenPlaybackSlot(s_slot) ? std::string()
+        if (auto* editor = ScrWindow::m_pWindowContainer->GetWindow<TasWindow>(WindowType_Tas))
+            s_status = editor->OpenPlaybackSlot(s_slot < 1 || s_slot > 4 ? 1 : s_slot) ? std::string()
                 : L("That slot could not be opened for editing.");
-        }
     }
 
     // Export asks for the slot first, then where to put it.
@@ -434,7 +530,7 @@ void ScrWindow::DrawPlaybackTransferButtons()
         ImGui::OpenPopup(exportTitle.c_str());
         s_openExportSlot = false;
     }
-    if (drawSlotChooser(exportTitle.c_str(), L("Choose a slot to write out.").c_str(), &s_slot) == 1)
+    if (drawSlotChooser(exportTitle.c_str(), L("Choose a slot to write out to a file.").c_str(), &s_slot, L("Export...").c_str(), false) == 1)
     {
         NativeFileDialog::Request request;
         request.save = true;
@@ -447,39 +543,42 @@ void ScrWindow::DrawPlaybackTransferButtons()
     }
 }
 
-void ScrWindow::DrawTasComboToolButton() {
-    TasManager& tas = TasManager::Instance();
+bool ScrWindow::TasToolActive()
+{
+    return TasManager::Instance().IsActive();
+}
 
-    // Greyed out off training, like everything else on the page. TasManager::Enter does
-    // refuse and explain itself, but a button that looks usable and then tells you off is
-    // worse than one that plainly is not available yet. Exiting stays enabled, so a tool
-    // left running cannot be stranded by walking out of training.
-    const bool inTraining = g_gameVals.pGameMode && *g_gameVals.pGameMode == GameMode_Training;
-    ImGui::BeginDisabled(!inTraining && !tas.IsActive());
-    if (ImGui::Button(tas.IsActive() ? L("Exit TAS Combo tool").c_str()
-                                     : L("TAS Combo tool").c_str()))
+void ScrWindow::ToggleTasTool()
+{
+    TasManager& tas = TasManager::Instance();
+    if (tas.IsActive())
     {
+        tas.Exit();
+        ScrWindow::m_pWindowContainer->GetWindow(WindowType_Tas)->Close();
+    }
+    else
+    {
+        tas.Enter();
         if (tas.IsActive())
         {
-            tas.Exit();
-            ScrWindow::m_pWindowContainer->GetWindow(WindowType_Tas)->Close();
-        }
-        else
-        {
-            tas.Enter();
-            if (tas.IsActive())
-            {
-                ScrWindow::m_pWindowContainer->GetWindow(WindowType_Tas)->Open();
-            }
+            ScrWindow::m_pWindowContainer->GetWindow(WindowType_Tas)->Open();
         }
     }
-    ImGui::EndDisabled();
-    ImGui::ShowHelpMarkerSameLine(L("Frame-by-frame combo editor: build a combo one input at a time, rewind and re-record any part of it, then play the whole thing back. Training mode only.").c_str());
+}
 
-    if (!tas.IsActive() && !tas.GetError().empty())
-    {
-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", tas.GetError().c_str());
-    }
+std::string ScrWindow::TasToolError()
+{
+    TasManager& tas = TasManager::Instance();
+    return tas.IsActive() ? std::string() : tas.GetError();
+}
+
+std::string ScrWindow::SnapshotUnavailableReason() const
+{
+    if (*(bbcf_base_adress + 0x8F7758) != 0)
+        return L("You cannot use this feature while searching for a ranked match.");
+    if (g_interfaces.player1.IsCharDataNullPtr() || g_interfaces.player2.IsCharDataNullPtr())
+        return L("You must be in a mode where state can be saved.");
+    return std::string();
 }
 
 void ScrWindow::DrawInputBufferButton() {
@@ -495,89 +594,57 @@ void ScrWindow::DrawInputBufferButton() {
     }
     ImGui::ShowHelpMarkerSameLine(Messages.Input_buffer_button_tooltip());
 }
-void ScrWindow::DrawWakeupDelayControl() {
-    //ImGui::BeginChild("zbmjxc");
-    const char* items[] = { "Disabled", "Neutral", "Forward", "Backward", "Quick", "Random" };
-    
-    static int32_t wakeup_delay_current_item = 0;
-    //gets the start of the fourth page of training setup menu
-    ImGui::BeginChild("wakeup_delay_child##wakeup_delay", ImVec2(160, 30));
-    ImGui::Text("Delay: ");
-    ImGui::SameLine();
-    if (ImGui::InputInt("##wakeup_delay", &(ScrWindow::wakeup_delay))) {
-
-        if (ScrWindow::wakeup_delay > 39) {
-            ScrWindow::wakeup_delay = 39;
-        }
-        if (ScrWindow::wakeup_delay < 0) {
-            ScrWindow::wakeup_delay = 0;
-        }
-    }
-    ImGui::SameLine();
-    ImGui::ShowHelpMarker(Messages.Wakeup_control_delay_tooltip());
-    ImGui::EndChild();
-    ImGui::SameLine();
-    ImGui::BeginChild("wakeup_skew_child##wakeup_delay", ImVec2(263, 30));
-    ImGui::Text("Skew range: ");
-    ImGui::SameLine();
-    if (ImGui::InputInt("##wakeup_skew", &(ScrWindow::wakeup_delay_skew))) {
-        ScrWindow::wakeup_delay_skew_change_flag = true;
-        if (ScrWindow::wakeup_delay_skew > 39) {
-            ScrWindow::wakeup_delay_skew = 39;
-        }
-        if (ScrWindow::wakeup_delay_skew < -39) {
-            ScrWindow::wakeup_delay_skew = -39;
-        }
-    };
-    ImGui::SameLine();
-    ImGui::ShowHelpMarker(Messages.Wakeup_control_skew_tooltip());
-    ImGui::EndChild();
-    //ImGui::SameLine(); 
-    //ImGui::HorizontalSpacing(30);
-    //ImGui::BeginChild("wakeup_type_child##wakeup_delay", ImVec2(190, 30));
-    ImGui::Text("Wake-up: ");
-    ImGui::SameLine();
-    ImGui::ShowHelpMarker(Messages.Wakeup_type_selection_tooltip());
-    ImGui::SameLine();
-    ImGui::BeginChild("tst##wakeup_delay", ImVec2(263, 100));
-    bool* selected = wakeup_types_selected;
-    for (int i = 0; i < 6; i++)
-    {
-        char label[15];
-        sprintf(label, items[i]);
-        //if (i % 2) { ImGui::NextColumn(); ImGui::SameLine(); }  //ImGui::NextColumn(); }
-        ImGui::Selectable(label, &selected[i]); // FIXME-TABLE: Selection overlap
-    }
-    //I should probably make it so that all cases are random tbh
+void ScrWindow::RollWakeupType() {
+    wakeup_needs_roll = false;
     std::vector<int> selected_index = {};
-    for (int i = 0; i < 6; i++) {
-        if (selected[i]) {
+    for (int i = 0; i < kWakeupTypeCount; i++) {
+        if (wakeup_types_selected[i]) {
             selected_index.push_back(i);
         }
     }
-    if (!selected_index.empty()) {
-        ScrWindow::wakeup_type = selected_index[std::rand() % selected_index.size()];
-    }
-    ImGui::EndChild();
-
-   // if (ImGui::Combo("##wakeup_delay", &wakeup_delay_current_item, items, IM_ARRAYSIZE(items)))
-  //  {
-   //     ScrWindow::wakeup_type= wakeup_delay_current_item;
-  //  }
-    //ImGui::EndChild();
-    
-  
-    //ImGui::SameLine();
-    
-    
-    
-    //ImGui::EndChild();
-
+    wakeup_type = selected_index.empty() ? 0 : selected_index[std::rand() % selected_index.size()];
 }
+
+bool ScrWindow::s_emergencyTechOverridden = false;
+int32_t ScrWindow::s_savedEmergencyTech = 0;
+
+void ScrWindow::RestoreEmergencyTech() {
+    if (!s_emergencyTechOverridden) {
+        return;
+    }
+    TrainingSetupMenu* menu = (TrainingSetupMenu*)(GetBbcfBaseAdress() + 0x902BDC);
+    menu->emergency_roll = s_savedEmergencyTech;
+    s_emergencyTechOverridden = false;
+}
+
 void ScrWindow::check_wakeup_delay() {
     TrainingSetupMenu* menu = (TrainingSetupMenu*)(ScrWindow::bbcf_base_adress + 0x902BDC);
-    menu->emergency_roll = 0;
+    if (wakeup_needs_roll) {
+        RollWakeupType();
+    }
+
+    // The override owns the menu's Emergency Technical item (TRI_QuickUkemi: 0 off, 1 on,
+    // 2 random): on when this knockdown's pick is Emergency, off otherwise so it cannot cut a
+    // delayed wake-up short. The game decides it at landing, before DownLoop, which is why the
+    // pick has to be made ahead of the knockdown. The menu's own value is kept and put back
+    // when the override is switched off.
+    if (!s_emergencyTechOverridden) {
+        s_savedEmergencyTech = menu->emergency_roll;
+        s_emergencyTechOverridden = true;
+    }
+    const bool emergencyPick = wakeup_type == kWakeupTypeEmergency;
+    menu->emergency_roll = emergencyPick ? 1 : 0;
+
     auto current_action = std::string(TrainingSide::Dummy().GetData()->currentAction);
+
+    // An emergency tech never reaches DownLoop, so the knockdown ends here instead: roll the
+    // next pick on the way in.
+    const bool in_ukemi = current_action.find("Ukemi") != std::string::npos;
+    if (in_ukemi && !wakeup_in_ukemi_last) {
+        wakeup_needs_roll = true;
+    }
+    wakeup_in_ukemi_last = in_ukemi;
+
     auto action_time = TrainingSide::Dummy().GetData()->actionTime;
     /*finds the random "skew" both for positiveand negative "skews".Yes I know this doesnt fit 
     the true statistical definition of skew but I couldn't think of a better name fuck off*/
@@ -597,8 +664,11 @@ void ScrWindow::check_wakeup_delay() {
     if (ScrWindow::wakeup_type
         && wakeup_action_trigger_find != std::string::npos
         && action_time == 10 + ScrWindow::wakeup_delay + wakeup_delay_random_skew) {
-        menu->wake_up = wakeup_type;
+        // Emergency was picked but this knockdown did not allow it: get up neutral rather
+        // than handing the game a wake-up value it does not have.
+        menu->wake_up = emergencyPick ? 1 : wakeup_type;
         wakeup_delay_random_skew = 0;
+        wakeup_needs_roll = true;
     }
     else {
         menu->wake_up = 0;
@@ -619,7 +689,7 @@ void ScrWindow::GetTrainingSetup(TrainingSetup* out) const
     out->wakeupOverride = s_wakeupOverrideEnabled;
     out->wakeupDelay = wakeup_delay;
     out->wakeupSkew = wakeup_delay_skew;
-    for (int i = 0; i < 6; ++i) { out->wakeupTypes[i] = wakeup_types_selected[i]; }
+    for (int i = 0; i < kWakeupTypeCount; ++i) { out->wakeupTypes[i] = wakeup_types_selected[i]; }
 }
 
 void ScrWindow::ApplyTrainingSetup(const TrainingSetup& setup)
@@ -630,25 +700,34 @@ void ScrWindow::ApplyTrainingSetup(const TrainingSetup& setup)
     wakeup_delay_skew = (std::max)(-39, (std::min)(39, setup.wakeupSkew));
     // The skew's random pick is regenerated from scratch, as when the control changes it.
     wakeup_delay_skew_change_flag = true;
-    bool any = false;
-    for (int i = 0; i < 6; ++i) { wakeup_types_selected[i] = setup.wakeupTypes[i]; any = any || setup.wakeupTypes[i]; }
-    // The control only rewrites wakeup_type while it is drawn and something is ticked, so
-    // a setup with nothing ticked has to clear it here or the old pick would linger.
-    if (!any) { wakeup_type = 0; }
+    for (int i = 0; i < kWakeupTypeCount; ++i) { wakeup_types_selected[i] = setup.wakeupTypes[i]; }
+    // Picks again from the new set (nothing ticked = no override) before the next knockdown.
+    RollWakeupType();
 }
 
-void ScrWindow::DrawWakeupBody() {
-    if (!g_gameVals.pGameMode || *g_gameVals.pGameMode != GameMode_Training
-        || g_interfaces.player2.IsCharDataNullPtr()) {
-        ImGui::TextDisabled("%s", L("Load into training mode to use this.").c_str());
-        return;
+void ScrWindow::ApplySavedTrainingState(const std::vector<std::pair<std::string, std::string>>& saved)
+{
+    TrainingSetup setup;
+    GetTrainingSetup(&setup);
+    for (const auto& kv : saved)
+    {
+        const std::string& key = kv.first;
+        const std::string& value = kv.second;
+        if (key == "swapsides")            { setup.swapSidesOnReset = atoi(value.c_str()) != 0; }
+        else if (key == "wakeupoverride")  { setup.wakeupOverride = atoi(value.c_str()) != 0; }
+        else if (key == "wakeupdelay")     { setup.wakeupDelay = atoi(value.c_str()); }
+        else if (key == "wakeupskew")      { setup.wakeupSkew = atoi(value.c_str()); }
+        else if (key == "wakeuptypes")
+        {
+            for (int i = 0; i < kWakeupTypeCount; ++i) { setup.wakeupTypes[i] = i < (int)value.size() && value[i] == '1'; }
+        }
+        else if (key == "snapshotsetup")
+        {
+            const float seconds = static_cast<float>(atof(value.c_str()));
+            wait_before_exec_s = seconds < 0.0f ? 0.0f : (seconds > 30.0f ? 30.0f : seconds);
+        }
     }
-
-    ImGui::CheckboxWrapped(L("Override the dummy's wake-up timing").c_str(), &s_wakeupOverrideEnabled);
-    ImGui::ShowHelpMarkerSameLine(Messages.Enable_wakeup_delay_override_tooltip());
-    if (s_wakeupOverrideEnabled) {
-        DrawWakeupDelayControl();
-    }
+    ApplyTrainingSetup(setup);
 }
 
 // Per-frame work that used to happen as a side effect of drawing the States window, and so
@@ -670,11 +749,42 @@ void ScrWindow::Tick() {
     if (!self)
         return;
 
-    if (self->s_wakeupOverrideEnabled
+    // The switch lasts one visit to training: leaving the mode turns it off (TrainingTools.h).
+    TrainingTools::TrackGameMode(g_gameVals.pGameMode ? *g_gameVals.pGameMode == GameMode_Training : false);
+    self->TrackSlotCharacters();
+
+    // The training setup is remembered across sessions (TrainingTools.h): loaded once, written
+    // when it changes.
+    {
+        TrainingTools::Pairs state;
+        TrainingSetup setup;
+        self->GetTrainingSetup(&setup);
+        state.push_back({ "swapsides", setup.swapSidesOnReset ? "1" : "0" });
+        state.push_back({ "wakeupoverride", setup.wakeupOverride ? "1" : "0" });
+        state.push_back({ "wakeupdelay", std::to_string(setup.wakeupDelay) });
+        state.push_back({ "wakeupskew", std::to_string(setup.wakeupSkew) });
+        std::string types;
+        for (int i = 0; i < kWakeupTypeCount; ++i) { types += setup.wakeupTypes[i] ? '1' : '0'; }
+        state.push_back({ "wakeuptypes", types });
+        char snapshot[32];
+        snprintf(snapshot, sizeof(snapshot), "%.2f", self->wait_before_exec_s);
+        state.push_back({ "snapshotsetup", snapshot });
+        TrainingTools::Update(state, [](const TrainingTools::Pairs& saved) {
+            WindowContainer* c = WindowManager::GetInstance().GetWindowContainer();
+            ScrWindow* scr = c ? c->GetWindow<ScrWindow>(WindowType_Scr) : nullptr;
+            if (scr) { scr->ApplySavedTrainingState(saved); }
+        });
+    }
+
+    // The training tools switch (TrainingTools.h): while it is off the override stands still.
+    if (self->s_wakeupOverrideEnabled && TrainingTools::Enabled()
         && g_gameVals.pGameMode && *g_gameVals.pGameMode == GameMode_Training
         && !g_interfaces.player1.IsCharDataNullPtr()
         && !g_interfaces.player2.IsCharDataNullPtr()) {
         self->check_wakeup_delay();
+    }
+    else {
+        RestoreEmergencyTech();
     }
 
     // Only the countdown runs here. The hotkeys are polled from WindowManager::HandleButtons
@@ -684,6 +794,7 @@ void ScrWindow::Tick() {
     // every frame. The countdown does belong here: it clears isFrameFrozen, so it has to
     // keep advancing exactly in those cases.
     self->TickSetupDelay();
+    UnlimitedPlaybackManager::Instance().TickLoopSetupFreeze();
     self->TickDummyActions();
     self->TickReplayTakeover();
 
@@ -763,8 +874,32 @@ bool ScrWindow::GetSetupDelayCountdown(float* remaining, float* total) const
     return true;
 }
 
+namespace
+{
+    // Dev builds, in a TestLink copy: "scr.ui setup" shows the save-state setup countdown for
+    // five seconds, "scr.ui takeover" opens the takeover dialog where it is drawn (the Replay
+    // tools window, in a replay or in training) - for screenshots of each.
+    ULONGLONG g_devSetupUntil = 0;
+    bool g_devTakeover = false;
+
+    void RegisterScrDevCommands()
+    {
+#ifdef BBCF_DEV_TOOLS
+        static bool s_registered = false;
+        if (s_registered || !TestLink::Active())
+            return;
+        s_registered = true;
+        TestLink::RegisterCommand("scr.ui", [](const std::string& what) {
+            if (what == "setup") g_devSetupUntil = GetTickCount64() + 5000;
+            else if (what == "takeover") g_devTakeover = true;
+        });
+#endif
+    }
+}
+
 void DrawSaveStateSetupDelayStandalone()
 {
+    RegisterScrDevCommands();
     WindowContainer* container = WindowManager::GetInstance().GetWindowContainer();
     if (!container) {
         return;
@@ -773,24 +908,78 @@ void DrawSaveStateSetupDelayStandalone()
     if (!scr) {
         return;
     }
+    // "scr.ui takeover" outside a replay: the dialog drawn from here, with nothing to open it.
+    static bool s_devTakeoverHost = false;
+    if (g_devTakeover) {
+        s_devTakeoverHost = !g_interfaces.player1.IsCharDataNullPtr() && !g_interfaces.player2.IsCharDataNullPtr();
+    }
+    if (s_devTakeoverHost) {
+        const bool opening = g_devTakeover;
+        scr->DrawTakeoverSetupModal("##takeover_setup_dev");
+        if (!opening && !ImGui::IsPopupOpen("##takeover_setup_dev")) {
+            s_devTakeoverHost = false;
+        }
+    }
 
     float remaining = 0.0f;
     float total = 0.0f;
     if (!scr->GetSetupDelayCountdown(&remaining, &total)) {
-        return;
+        if (GetTickCount64() >= g_devSetupUntil) {
+            return;
+        }
+        total = 5.0f;
+        remaining = (g_devSetupUntil - GetTickCount64()) / 1000.0f;
     }
 
     // Not a modal. A focused ImGui window sets WantCaptureKeyboard, which freezes the game's
     // keyboard state, and the whole point of this pause is to get your hands into position.
+    // A card high on the screen (2026-12-16 restyle): a pause mark, what is happening, the
+    // seconds left in large type, and a bar that empties as the time runs out.
+    LabUi::Scope look;
+    const float em = LabUi::Em();
     const ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.3f),
         ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::Begin("##savestate_setup_delay", nullptr,
+    ImGui::SetNextWindowSize(ImVec2(360.0f * em, 0.0f), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 9.0f * em);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel(0.96f)));
+    const bool visible = ImGui::Begin("##savestate_setup_delay", nullptr,
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-        ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::ProgressBar(remaining / total, ImVec2(360.0f, 0.0f));
-        ImGui::Text("%s", FormatText(L("Setup time: %.1fs").c_str(), remaining).c_str());
+        ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(4);
+    if (visible) {
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float side = 30.0f * em;
+        const float lineH = ImGui::GetTextLineHeight();
+        draw->AddCircleFilled(ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.5f, LabUi::Field(), 32);
+        LabUi::DrawIcon(draw, LabUi::Icon_Pause, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), 14.0f * em, LabUi::Accent());
+        const float tx = p.x + side + 10.0f * em;
+        const float ty = p.y + (side - lineH * 2.0f - 2.0f * em) * 0.5f;
+        // The seconds, large, at the right.
+        const std::string secs = FormatText("%.1fs", remaining);
+        ImFont* font = ImGui::GetFont();
+        const float big = ImGui::GetFontSize() * 1.6f;
+        const ImVec2 size = font->CalcTextSizeA(big, FLT_MAX, 0.0f, secs.c_str());
+        draw->AddText(font, big, ImVec2(p.x + w - size.x, p.y + (side - size.y) * 0.5f), LabUi::Text(), secs.c_str());
+        const float textRight = p.x + w - size.x - 10.0f * em;
+        LabUi::TextEllipsis(draw, ImVec2(tx, ty), textRight, L("Get into position").c_str(), LabUi::Text());
+        LabUi::TextEllipsis(draw, ImVec2(tx, ty + lineH + 2.0f * em), textRight, L("Paused after loading the state").c_str(), LabUi::Faint());
+        // The bar.
+        const float barY = p.y + side + 10.0f * em;
+        const float barH = 4.0f * em;
+        const float fraction = total > 0.0f ? (std::max)(0.0f, (std::min)(1.0f, remaining / total)) : 0.0f;
+        draw->AddRectFilled(ImVec2(p.x, barY), ImVec2(p.x + w, barY + barH), LabUi::Field(), barH * 0.5f);
+        if (fraction > 0.0f) {
+            draw->AddRectFilled(ImVec2(p.x, barY), ImVec2(p.x + w * fraction, barY + barH), LabUi::Accent(), barH * 0.5f);
+        }
+        ImGui::Dummy(ImVec2(w, side + 10.0f * em + barH));
     }
     ImGui::End();
 }
@@ -887,6 +1076,17 @@ void ScrWindow::LoadReplayTakeoverState()
         return;
     }
     if (g_interfaces.player1.IsCharDataNullPtr() || g_interfaces.player2.IsCharDataNullPtr()) {
+        return;
+    }
+    // Only inside the takeover it was saved for. Pressed later in an ordinary Training match
+    // (the takeover over, other characters), it put the replay's match back over this one:
+    // another pair's character state restored into these, which crashed the game.
+    if (!takeover_active) {
+        LOG(1, "[Takeover] load ignored: no takeover running\n");
+        return;
+    }
+    if (!snap_apparatus_takeover->check_if_valid(g_interfaces.player1.GetData(), g_interfaces.player2.GetData())) {
+        LOG(1, "[Takeover] load ignored: the takeover point belongs to another match\n");
         return;
     }
 
@@ -1091,7 +1291,7 @@ void ScrWindow::TickTrainingResetSwap() {
     // calls on the tick where it read 5 swapped twice, which put both characters back.
     const bool reached_swap_frame = current_frame_count >= 5
         && previous_frame_count >= 0 && previous_frame_count < 5;
-    if (s_swapCoordsToggle && reached_swap_frame && !last_drop_was_timestop) {
+    if (s_swapCoordsToggle && TrainingTools::Enabled() && reached_swap_frame && !last_drop_was_timestop) {
         LOG(1, "[ResetSwap] swapping sides after reset\n");
         ScrWindow::swap_character_coordinates();
     }
@@ -1128,23 +1328,6 @@ bool find_substring_in_vector(std::vector<std::string> string_vector, std::strin
     };
     return false;
 }
-void ScrWindow::DrawPositionsBody()
-{
-    if (!g_gameVals.pGameMode || *g_gameVals.pGameMode != GameMode_Training) {
-        ImGui::TextDisabled("%s", L("Load into training mode to use this.").c_str());
-        return;
-    }
-
-    if (ImGui::Button(L("Swap sides now").c_str())) {
-        ScrWindow::swap_character_coordinates();
-    }
-    ImGui::ShowHelpMarkerSameLine(Messages.Swap_coordinates_tooltip());
-    const std::string alwaysSwapLabel = L("Swap sides on every reset");
-    ImGui::SameLineOrWrap(ImGui::CheckboxWidth(alwaysSwapLabel.c_str()));
-    ImGui::CheckboxWrapped(alwaysSwapLabel.c_str(), &s_swapCoordsToggle);
-    ImGui::ShowHelpMarkerSameLine(L("Always swap coordinates help").c_str());
-}
-
 void ScrWindow::EnsureDummyScriptLoadedForUi()
 {
     if (!g_gameVals.pGameMode || *g_gameVals.pGameMode != GameMode_Training) {
@@ -1221,7 +1404,7 @@ bool ScrWindow::EnsureDummyScriptFresh(bool allowReparse)
         return false;
     }
 
-    std::vector<scrState*> states = parse_scr(GetBbcfBaseAdress(), TrainingSide::DummyPlayerNum());
+    std::vector<scrState*> states = parse_scr_guarded(GetBbcfBaseAdress(), TrainingSide::DummyPlayerNum());
     TrainingSide::Dummy().SetScrStates(states);
     TrainingSide::Dummy().states = states;
     p2_old_char_data = (void*)TrainingSide::Dummy().GetData();
@@ -1669,48 +1852,6 @@ void ScrWindow::draw_playback_slot_section(int slot) {
     }
     ImGui::PopID();
 };
-void ScrWindow::DrawSaveStatesBody() {
-    if (*(bbcf_base_adress + 0x8F7758) == 0) {
-        if (!g_interfaces.player1.IsCharDataNullPtr() && !g_interfaces.player2.IsCharDataNullPtr()) {
-            if (ImGui::Button("Save snapshot")) {
-                SaveTrainingState();
-            }
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker(Messages.Save_snapshot_tooltip());
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker("You can also use a hotkey for this. Set it under Hotkeys in the mod's Settings window - any key, key combination, or a spare controller button.");
-            ImGui::SameLine();
-            if (HasTrainingSnapshot()) {
-                if (ImGui::Button("Load snapshot")) {
-                    LoadTrainingState();
-                }
-            }
-            else {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
-                ImGui::Button("Load snapshot");
-                ImGui::PopStyleColor();
-
-            }
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker(Messages.Load_snapshot_tooltip());
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker("You can use a hotkey to activate it, default is F9 but can be changed in settings.ini between F1-9.");
-
-            ImGui::InputFloat("Setup time(s)", &wait_before_exec_s, 0.3f);
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker("This pauses the game once you load a state for the amount set in order to adjust hand position. Set to 0 if no delay is desired.");
-            // The countdown indicator is drawn by DrawSaveStateSetupDelayStandalone, so it
-            // shows for a hotkey load with this page nowhere on screen.
-        }
-        else {
-            ImGui::TextWrapped("%s", L("You must be in a mode where state can be saved.").c_str());
-        }
-
-    }
-    else {
-        ImGui::TextWrapped("%s", L("You cannot use this feature while searching for a ranked match.").c_str());
-    }
-}
 bool compareFiles(const std::string& p1, const std::string& p2) {
     std::ifstream f1(p1, std::ifstream::binary | std::ifstream::ate);
     std::ifstream f2(p2, std::ifstream::binary | std::ifstream::ate);
@@ -1769,349 +1910,8 @@ void ScrWindow::TickLocalReplayRedirect() {
     }
 }
 
-void ScrWindow::DrawLocalReplaysBody() {
-    /*std::filesystem::path targetParent = "./Save/Replay/locals";
-    std::filesystem::create_directories(targetParent);*/
-    
+// (The replay files UI that was here is now the replay browser: Overlay/Window/ReplayBrowserWindow.)
 
-
-    const int FNAME_SIZE_MAX = 31;
-    ReplayFileManager& rep_manager = g_rep_manager;
-    {
-        
-        static int view_type = 0; // 0 for default, 1 for archive, 2 for db
-        static int page = 0;
-        static int character1 = -1;
-        static char player1[200] = "";
-        static int character2 = -1;
-        static char player2[200] = "";
-
-       
-        
-        
-        static char local_replay_name[FNAME_SIZE_MAX] = "fname";
-        ImGui::InputText("File Name##replay_theater", local_replay_name, IM_ARRAYSIZE(local_replay_name));
-        ImGui::SameLine();
-        ImGui::ShowHelpMarker("The replay file must be in Save/Replay/, to load archived replays move them from Save/Replay/archive/ to Save/Replay/. Filenames must not exceed 31 chars. ");
- 
-        if (ImGui::Button("Load##replay_theater")) {
-            set_local_replay(local_replay_name, FNAME_SIZE_MAX);
-            s_localReplayLoaded = true;
-            s_localReplayLoadedName = local_replay_name;
-        }
-        ImGui::SameLine();
-        ImGui::ShowHelpMarker("Loads the specified File Name. Once done you can select any replay from the list and it will play the loaded replay file.");
-        ImGui::SameLine();
-
-        if (ImGui::Button("Restore original replays##replay_theater")) {
-            restore_replays(FNAME_SIZE_MAX);
-            s_localReplayLoaded = false;
-        }
-        ImGui::SameLine();
-        ImGui::ShowHelpMarker("Restores your replays to their original files, reverting the effect of \"Load\".");
-
-
-        
-        
-        if (ImGui::Button("Archive replay files")) {
-            rep_manager.archive_replays();
-
-        }
-        ImGui::SameLine();
-        ImGui::ShowHelpMarker("Archiving will copy and rename all current replays to Save/Replay/archive/ .");
-
-        ImGui::SameLine();
-        if (ImGui::CheckboxWrapped("Auto archive saved replays", &Settings::settingsIni.autoArchive)) {
-            Settings::changeSetting("autoArchive", std::to_string((int)Settings::settingsIni.autoArchive));
-        }
-        ImGui::SameLine();
-        ImGui::ShowHelpMarker(Messages.Auto_archive_replays_tooltip());
-
-
-
-
-
-        if (ImGui::TreeNode("(Experimental)Replay database download/archive replace##local_replays")) {
-            if (!g_rep_manager.template_modified && view_type == 1)
-                view_type = 0; // if replay list was reset to default due to playing a real match, also reset view_type to default
-                // except for db, which does not immediately modify the template
-
-            bool view_changed = false;
-
-            if (ImGui::RadioButton("Recent replays", &view_type, 0))
-                view_changed = true;
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker(Messages.Recent_replays_tooltip());
-
-            if (view_type == 0) {
-                ImGui::SameLine();
-
-                if (ImGui::Button("Repair##replay_list"))
-                    g_rep_manager.load_replay_list_default_repair();
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Repair_replay_list_tooltip());
-
-                if (view_changed)
-                    g_rep_manager.load_replay_list_default();
-            }
-
-            if (ImGui::RadioButton("Replay archive", &view_type, 1))
-                view_changed = true;
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker(Messages.Replay_archive_tooltip());
-
-            ImGui::RadioButton("Replay db", &view_type, 2);
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker(Messages.Replay_db_tooltip());
-
-
-            if (view_type == 1) { // archive controls
-                ImGui::TextUnformatted("page");
-
-                ImGui::SameLine();
-
-                if (ImGui::InputInt("##replay_list_page", &page))
-                    view_changed = true;
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_list_page_tooltip());
-
-                // TODO: search?
-
-                if (view_changed)
-                    g_rep_manager.load_replay_list_from_archive(page);
-            }
-
-
-            if (view_type == 2) { // db controls
-                if (ImGui::BeginCombo("character1##replay_db_character", character1 == -1 ? "<any>" : getCharacterNameByIndexA(character1).c_str())) {
-
-                    if (ImGui::Selectable("<any>", character1 == -1)) character1 = -1;
-
-                    for (int i = 0; i < getCharactersCount(); i++) {
-                        if (ImGui::Selectable(getCharacterNameByIndexA(i).c_str(), character1 == i))
-                            character1 = i;
-                    }
-
-                    ImGui::EndCombo();
-                }
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_db_character_filter_tooltip());
-
-                ImGui::InputText("player1##replay_db_player", player1, sizeof(player1));
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_db_player_filter_tooltip());
-
-
-                ImGui::TextUnformatted("vs");
-
-
-                if (ImGui::BeginCombo("character2##replay_db_character", character2 == -1 ? "<any>" : getCharacterNameByIndexA(character2).c_str())) {
-
-                    if (ImGui::Selectable("<any>", character2 == -1)) character2 = -1;
-
-                    for (int i = 0; i < getCharactersCount(); i++) {
-                        if (ImGui::Selectable(getCharacterNameByIndexA(i).c_str(), character2 == i))
-                            character2 = i;
-                    }
-
-                    ImGui::EndCombo();
-                }
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_db_character_filter_tooltip());
-
-                ImGui::InputText("player2##replay_db_player", player2, sizeof(player2));
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_db_player_filter_tooltip());
-
-
-                ImGui::TextUnformatted("page");
-
-                ImGui::SameLine();
-
-                ImGui::InputInt("##replay_list_page", &page);
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_list_page_tooltip());
-
-                if (ImGui::Button("Load##replay_db"))
-                    g_rep_manager.load_replay_list_from_db(page, character1, player1, character2, player2);
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_db_search_tooltip());
-                // TODO: instead of Load button, we could use view_changed and debounce
-            }
-
-
-            // print extra info about selected replay
-            char* base = GetBbcfBaseAdress();
-            ReplayList* replay_list = (ReplayList*)(base + 0xAA9808);
-            int selected_order = *(int*)(base + 0xE9329C); // replay menu item index
-
-            int selected_index = replay_list->order[selected_order]; //*(int*)(replay_list + 8 + 100 * 0x390 + selected_order * 4);
-
-            static bool first = true;
-            if (first && replay_list->count == 0) { // otherwise count is 0 until you go to replay theater
-                g_rep_manager.bbcf_sort_replay_list();
-                first = false;
-            }
-
-            if (selected_index != -1) {
-                ReplayFile* rp = replay_list->replays[selected_index].data(); // (ReplayFile*)(replay_list + 8 + selected_index * 0x390 - 8); // only first 0x390 bytes match
-
-                ImGui::Text("Selected: %s (lvl%d %s)%s",
-                    utf16_to_utf8(rp->p1_name).c_str(), rp->p1_lvl + 1, getCharacterNameByIndexA(rp->p1_toon).c_str(), rp->winner_maybe == 0 ? " (win)" : "");
-                ImGui::Text("      vs  %s (lvl%d %s)%s",
-                    utf16_to_utf8(rp->p2_name).c_str(), rp->p2_lvl + 1, getCharacterNameByIndexA(rp->p2_toon).c_str(), rp->winner_maybe == 1 ? " (win)" : "");
-                // TODO: draw replay levels, winner and other metadata on top of bbcf list ui?
-
-                if (ImGui::Button("<##replay_list_prev"))
-                    g_rep_manager.set_selected_replay_index(selected_order - 1, true);
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_list_prev_tooltip());
-                ImGui::SameLine();
-
-                ImGui::Text("index %3d / %d", selected_order + 1, replay_list->count); // *(int*)(base + 0x8f85d8 + 0x1b1230 + 0x165d8)); // base->static_CSaveDataManager.replay_list.count
-                ImGui::SameLine();
-
-                if (ImGui::Button(">##replay_list_next"))
-                    g_rep_manager.set_selected_replay_index(selected_order + 1, true);
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_list_next_tooltip());
-
-                ImGui::SameLine();
-                if (ImGui::Button("Load##replay_list_next")) {
-                    g_rep_manager.load_replay(selected_order, NULL);
-                    g_rep_manager.unpack_replay_buffer();
-                }
-                ImGui::SameLine();
-                ImGui::ShowHelpMarker(Messages.Replay_list_load_tooltip());
-
-
-                if (view_type == 2) { // if db
-                    if (ImGui::Button("Save selected replay to archive##replay_db")) {
-                        char path[32] = "";
-                        char* replay_file_template = base + 0x4AA66C;
-                        sprintf(path, replay_file_template, selected_index);
-
-                        rep_manager.load_replay(path);
-                        auto new_fname = rep_manager.build_file_name();
-                        rep_manager.save_replay(REPLAY_ARCHIVE_FOLDER_PATH + new_fname);
-                    }
-                    ImGui::SameLine();
-                    ImGui::ShowHelpMarker(Messages.Replay_db_save_archive_tooltip());
-                }
-            }
-
-
-            ImGui::Separator();
-
-            // load external replay file
-
-            //static char filename[256] = "https://bbreplay.ovh/download?filename=082009246cfd79b5a64208ba2.dat";
-            static char filename[256] = "./Save/Replay/replay00.dat";
-            ImGui::InputText("##replay_filename", filename, 256);
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker(Messages.Replay_filename_path_tooltip());
-            ImGui::SameLine();
-
-            if (ImGui::Button("Load")) {
-
-                if(g_rep_manager.validate_url_prefix(filename))
-                    g_rep_manager.download_replay(filename, NULL);
-
-                else // load file
-                    g_rep_manager.load_replay(filename, NULL);
-
-                // TODO: check that replay in buffer is valid, show message otherwise
-                g_rep_manager.unpack_replay_buffer();
-            }
-            ImGui::SameLine();
-            ImGui::ShowHelpMarker(Messages.Replay_filename_load_tooltip());
-
-            // load take filename from steam url, e.g. steam://run/586140/?load-replay=https%3A%2F%2Fbbreplay.ovh%2Fdownload%3Ffilename%3D082009246cfd79b5a64208ba2.dat
-            ISteamApps* apps = *(ISteamApps**)((char*)base + 0x005d3230); // base->static_SteamInterfaces.apps
-            const char* param = apps->GetLaunchQueryParam("load-replay");
-            //ImGui::Text("steam test param %p %s", param, param);
-
-            bool param_changed = false;
-            static char last_param[256] = "";
-            if (strcmp(param, last_param) != 0) {
-                strncpy(last_param, param, sizeof(last_param) - 1);
-                strncpy(filename, param, sizeof(filename)-1);
-                param_changed = true;
-                
-            }
-            if (param_changed) {
-                DWORD n = 256;
-
-                InternetCanonicalizeUrlA(param, filename, &n, ICU_DECODE);
-                if (g_rep_manager.validate_url_prefix(filename)) { //Makes sure the urls are only from the upload endpoint and bbreplay.ovh for now due to safety.
-                    if (g_rep_manager.download_replay(filename, NULL)) {
-                        g_rep_manager.unpack_replay_buffer();
-                        ScenesManager::PlayLoadedReplay();
-                    };
-                }
-            
-                // TODO:  Add a popup saying it failed to download the file later so it doesnt just fail silently.
-            }
-
-
-
-            ImGui::Separator();
-
-            // print extra info about the loaded replay
-            {
-                static bool autoplay = false, really_autoplay = false;
-
-                ReplayFile* rp = (ReplayFile*)(base + 0x0115b478);
-                if (g_rep_manager.check_file_validity(rp)) {
-                    ImGui::Separator();
-
-                    bool is_playing = *g_gameVals.pGameMode == GameMode_ReplayTheater && (*g_gameVals.pGameState == GameState_InMatch || *g_gameVals.pGameState == GameState_VersusScreen);
-                    ImGui::Text(is_playing ? "Playing: %s (lvl%d %s)%s" : "Loaded: %s (lvl%d %s)%s",
-                        utf16_to_utf8(rp->p1_name).c_str(), rp->p1_lvl + 1, getCharacterNameByIndexA(rp->p1_toon).c_str(), rp->winner_maybe == 0 ? " (win)" : "");
-                    ImGui::Text("      vs  %s (lvl%d %s)%s",
-                        utf16_to_utf8(rp->p2_name).c_str(), rp->p2_lvl + 1, getCharacterNameByIndexA(rp->p2_toon).c_str(), rp->winner_maybe == 1 ? " (win)" : "");
-                    ImGui::Text("      at %s", rp->date1);
-
-                    if (ImGui::Button(is_playing ? "Restart##replay" : "Play##replay")) {
-                        ScenesManager::PlayLoadedReplay();
-                    }
-                    ImGui::SameLine();
-                    ImGui::ShowHelpMarker(Messages.Replay_play_restart_tooltip());
-
-                    ImGui::SameLine();
-                    ImGui::CheckboxWrapped("autoplay", &autoplay);
-                    ImGui::SameLine();
-                    ImGui::ShowHelpMarker(Messages.Replay_autoplay_tooltip());
-                }
-
-                if (autoplay) {
-                    if (*g_gameVals.pGameState == GameState_InMatch) {
-                        auto match_state = *(int*)(base + 0xdb6ae0 + 0x62b7c + 0x30); //base->static_BATTLE_CObjectManager.match_info.match_state;
-                        if (match_state > 3) really_autoplay = true; // only autoplay if watched to the end
-                        if (match_state < 3) really_autoplay = false;
-                    }
-
-                    char* scene = *(char**)(base + 0x8903b0 + 0x2604); // base->static_GameVals.current_scene
-                    if (*g_gameVals.pGameState == GameState_ReplayMenu && really_autoplay && *(int*)(scene + 0x2c) == 9) {//scene->GameSceneState == 9) {
-                        really_autoplay = false;
-                        int i0 = g_rep_manager.get_selected_replay_index();
-                        int i1 = g_rep_manager.set_selected_replay_index(i0 + 1, false);
-                        if (i1 != i0) {
-                            g_rep_manager.load_replay(i1, NULL);
-                            g_rep_manager.unpack_replay_buffer();
-                            ScenesManager::PlayLoadedReplay();
-                        }
-                    }
-                }
-            }
-
-            ImGui::Separator();
-            ImGui::TreePop();
-        }
-    }
-   
-
-}
 
 
 unsigned int count_entities(bool unk_status2) {
@@ -2183,23 +1983,24 @@ namespace
     // Same control as the Settings window's hotkey rows: click it, then press the key or the
     // controller button. Writes straight to the real binding, so this is the setting, not a
     // copy of it.
-    void DrawTakeoverHotkeyRow(const char* label, HotkeyManager::Action action)
+    void DrawTakeoverHotkeyRow(const char* label, HotkeyManager::Action action, float column)
     {
         HotkeyBinding binding = HotkeyManager::GetBinding(action);
 
         std::string warning;
         const HotkeyManager::Action conflict = HotkeyManager::FindConflict(binding, action);
         if (conflict != HotkeyManager::Hotkey_Count) {
-            warning = std::string("Already used by \"") + HotkeyManager::DisplayName(conflict) +
-                "\". Pressing it will do both.";
+            warning = FormatText(L("Already used by \"%s\". Pressing it will do both.").c_str(),
+                HotkeyManager::DisplayName(conflict));
         }
         else if (HotkeyManager::IsControllerBinding(binding)) {
-            warning = "Controller button: this also works during a match, so pick one you never "
-                "press while playing.";
+            warning = L("Controller button: this also works during a match, so pick one you never press while playing.");
         }
 
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(label);
-        ImGui::SameLine(210.0f);
+        LabUi::ItemTip(L("Puts everything back to the moment you took over. The same key as in the Settings window's Hotkeys: changing it here changes it there.").c_str());
+        ImGui::SameLine(column);
         if (ImGuiHotkey::BindWidget(HotkeyManager::IniKey(action), binding,
             HotkeyManager::DefaultBindingString(action),
             warning.empty() ? nullptr : warning.c_str())) {
@@ -2287,57 +2088,69 @@ void ScrWindow::DrawReplayTakeoverBody(const char* idScope, bool compact) {
     // window stops offering them and becomes a takeover panel instead.
     if (compact) {
         if (running) {
+            const float em = LabUi::Em();
+            const ImU32 accent = LabUi::Accent();
+
             // 1: what mode you are in and which side is yours.
-            ImGui::TextColored(ImVec4(0.35f, 0.70f, 1.00f, 1.00f), "%s", L("Takeover mode").c_str());
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", (takeover_as_p1
-                ? L("- you are Player 1")
-                : L("- you are Player 2")).c_str());
+            {
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                const float h = ImGui::GetFrameHeight();
+                LabUi::DrawIcon(ImGui::GetWindowDrawList(), LabUi::Icon_Person,
+                    ImVec2(at.x + 7.0f * em, at.y + h * 0.5f), 14.0f * em, accent);
+                ImGui::Dummy(ImVec2(14.0f * em, h));
+                ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(accent));
+                ImGui::TextUnformatted(L("Takeover mode").c_str());
+                ImGui::PopStyleColor();
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", (takeover_as_p1
+                    ? L("- you are Player 1")
+                    : L("- you are Player 2")).c_str());
+            }
 
-            // 2: the three things you can do from here.
-            const std::string shortRestart = L("Restart");
-            const std::string shortBack = L("Back to replay");
-            const std::string settings = L("Settings");
-
-            if (ImGui::Button(shortRestart.c_str())) {
+            // 2: the three things you can do from here, and the key that does the same as
+            // Restart, so it can be used without the mouse.
+            if (ReplayExtras::ToolButton("##takeover_restart", LabUi::Icon_Reset, L("Restart").c_str(), LabUi::Text(), true)) {
                 pending_load_replay_state = true;
             }
-            ImGui::ShowHelpMarkerSameLine(restartTip.c_str());
+            LabUi::ItemTip(restartTip.c_str());
 
             ImGui::SameLine();
-            if (ImGui::Button(shortBack.c_str())) {
+            if (ReplayExtras::ToolButton("##takeover_back", LabUi::Icon_Film, L("Back to replay").c_str(), LabUi::Soft())) {
                 EndReplayTakeover();
             }
-            ImGui::ShowHelpMarkerSameLine(Messages.Return_to_replay_tooltip());
+            LabUi::ItemTip(Messages.Return_to_replay_tooltip());
 
             ImGui::SameLine();
-            if (ImGui::Button(settings.c_str())) {
+            if (LabUi::IconButton("##takeover_settings", LabUi::Icon_Gear, ImGui::GetFrameHeight(), LabUi::Soft(), nullptr)) {
                 // Opens on what is actually running, so Apply with nothing changed is a
                 // no-op rather than a surprise side swap.
                 takeover_modal_side = takeover_as_p1 ? 0 : 1;
                 ImGui::OpenPopup(setupPopupId.c_str());
             }
-            ImGui::ShowHelpMarkerSameLine(
-                L("Change which side you play, the setup time, or the hotkey - and take the same moment over again with the new settings.").c_str());
+            LabUi::ItemTip((L("Settings") + "\n\n" +
+                L("Change which side you play, the setup time, or the hotkey - and take the same moment over again with the new settings.")).c_str());
 
-            // 3: the key that does the same as Restart, so it can be used without the mouse.
-            ImGui::TextDisabled("%s", FormatText(L("Restart hotkey: %s").c_str(),
-                HotkeyManager::DisplayString(
-                    HotkeyManager::GetBinding(HotkeyManager::Hotkey_LoadReplayState)).c_str()).c_str());
+            const std::string key = HotkeyManager::DisplayString(
+                HotkeyManager::GetBinding(HotkeyManager::Hotkey_LoadReplayState));
+            LabUi::SameLineRight((std::max)(20.0f * em, ImGui::CalcTextSize(key.c_str()).x + 8.0f * em));
+            LabUi::KeyTag(key.c_str());
+            LabUi::ItemTip(FormatText(L("Restart hotkey: %s").c_str(), key.c_str()).c_str());
 
             DrawTakeoverSetupModal(setupPopupId.c_str());
             return;
         }
 
-        ImGui::BeginDisabled(!inReplay);
-        if (ImGui::Button(takeover.c_str())) {
+        // One button; the explanation is its hover, and while it cannot be pressed the hover
+        // says why.
+        if (ReplayExtras::ToolButton("##takeover", LabUi::Icon_Play, L("Take over").c_str(),
+                LabUi::Accent(), false, !inReplay)) {
             ImGui::OpenPopup(setupPopupId.c_str());
         }
-        ImGui::EndDisabled();
-        ImGui::HoverTooltipEvenDisabled(inReplay
+        LabUi::ItemTip(inReplay
             ? takeoverTip.c_str()
             : L("Open a replay to take one over from where it is.").c_str());
-        ImGui::ShowHelpMarkerSameLine(takeoverTip.c_str());
 
         DrawTakeoverSetupModal(setupPopupId.c_str());
         return;
@@ -2390,66 +2203,170 @@ void ScrWindow::DrawReplayTakeoverBody(const char* idScope, bool compact) {
     ImGui::TextWrapped("%s", L("Open a replay and press \"Takeover from here\".").c_str());
 }
 
+namespace
+{
+    // One side to play, as a card like the slot picker's: the character's sprite, "Player 1/2",
+    // and the character's name; filled with the accent while picked.
+    bool TakeoverSideCard(const char* id, int side, bool on, float width)
+    {
+        const float em = LabUi::Em();
+        const float height = 58.0f * em;
+        const float pic = 44.0f * em;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton(id, ImVec2(width, height));
+        const bool hovered = ImGui::IsItemHovered();
+        draw->AddRectFilled(p, ImVec2(p.x + width, p.y + height),
+            on ? LabUi::Accent(0.30f) : hovered ? LabUi::RowHover() : LabUi::Row(), 7.0f * em);
+        if (on) {
+            draw->AddRect(p, ImVec2(p.x + width, p.y + height), LabUi::Accent(), 7.0f * em, 0, 1.5f * em);
+        }
+        Player& player = side == 0 ? g_interfaces.player1 : g_interfaces.player2;
+        const int character = player.IsCharDataNullPtr() ? -1 : player.GetData()->charIndex;
+        float tx = p.x + 12.0f * em;
+        if (character >= 0) {
+            // P1 faces right, P2 left, as they stand at the start of a round.
+            CharacterIcon::Draw(draw, character, ImVec2(p.x + 6.0f * em, p.y + 6.0f * em),
+                ImVec2(p.x + 6.0f * em + pic, p.y + height - 6.0f * em), side == 0);
+            tx = p.x + pic + 14.0f * em;
+        }
+        const std::string name = side == 0 ? L("Player 1") : L("Player 2");
+        const std::string who = character >= 0 ? getCharacterNameByIndexA(character) : std::string();
+        const float lineH = ImGui::GetTextLineHeight();
+        const float top = p.y + (height - (who.empty() ? lineH : lineH * 2.0f + 4.0f * em)) * 0.5f;
+        LabUi::TextEllipsis(draw, ImVec2(tx, top), p.x + width - 8.0f * em, name.c_str(), LabUi::Text());
+        if (!who.empty()) {
+            LabUi::TextEllipsis(draw, ImVec2(tx, top + lineH + 4.0f * em), p.x + width - 8.0f * em, who.c_str(), LabUi::Soft());
+        }
+        return pressed;
+    }
+}
+
 // P1/P2, how long the game freezes for afterwards, and the key that puts you back at the
 // takeover point - everything the feature has, in the one dialog you already have open.
 // Nothing else to press: the state load the user used to have to remember is part of
 // accepting this.
 void ScrWindow::DrawTakeoverSetupModal(const char* popupId) {
-    // Sized before it is centred, never auto-resized: a pivot needs a size, and an
-    // auto-resizing popup has none on the frame it appears. See docs/ImGuiModalCentering.md.
+    // The mod's current look (2026-12-16), whether the Replays page or the replay tools window
+    // draws it: no title bar, a header, side cards, a stepper and the buttons at the bottom right.
+    LabUi::Scope look;
+    const float em = LabUi::Em();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowSize(ImVec2(430.0f, 250.0f), ImGuiCond_Appearing);
+    // Always centred: it fits its content, and an auto-sized window has no size on the frame
+    // it appears, so an Appearing-only pivot would land it off-centre. See
+    // docs/ImGuiModalCentering.md.
+    ImGui::SetNextWindowSize(ImVec2(540.0f * em, 0.0f), ImGuiCond_Always);
     if (display.x > 0.0f && display.y > 0.0f) {
         ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
-            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     }
 
-    if (!ImGui::BeginPopupModal(popupId, nullptr, ImGuiWindowFlags_NoResize)) {
+    if (g_devTakeover) {
+        g_devTakeover = false;
+        ImGui::OpenPopup(popupId);
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 9.0f * em);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel()));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.45f));
+    const bool open = ImGui::BeginPopupModal(popupId, nullptr,
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+    if (!open) {
         return;
     }
 
     const bool reconfiguring = takeover_active;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    bool close = false;
 
-    ImGui::TextUnformatted((reconfiguring
-        ? L("Takeover settings")
-        : L("Take over this replay")).c_str());
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::TextUnformatted(L("Play as").c_str());
-    ImGui::RadioButton(L("Player 1").c_str(), &takeover_modal_side, 0);
-    ImGui::SameLine();
-    ImGui::RadioButton(L("Player 2").c_str(), &takeover_modal_side, 1);
-
-    ImGui::Spacing();
-
-    float setup = Settings::settingsIni.replayTakeoverSetupSeconds;
-    // Narrow: it holds "1.00" and a pair of steppers, not a sentence.
-    ImGui::SetNextItemWidth(86.0f);
-    if (ImGui::InputFloat(L("Setup time (s)").c_str(), &setup, 0.1f, 0.5f, "%.2f")) {
-        if (setup < 0.0f) {
-            setup = 0.0f;
+    // Header: the mark, the title and what it does, an x to close.
+    {
+        const float side = 30.0f * em;
+        const float closeSide = 22.0f * em;
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float right = p.x + ImGui::GetContentRegionAvail().x;
+        const float lineH = ImGui::GetTextLineHeight();
+        const float rowH = (std::max)(side, lineH * 2.0f + 2.0f * em);
+        draw->AddCircleFilled(ImVec2(p.x + side * 0.5f, p.y + rowH * 0.5f), side * 0.5f, LabUi::Field(), 32);
+        LabUi::DrawIcon(draw, LabUi::Icon_Person, ImVec2(p.x + side * 0.5f, p.y + rowH * 0.5f), 15.0f * em, LabUi::Accent());
+        const float tx = p.x + side + 10.0f * em;
+        const float textY = p.y + (rowH - lineH * 2.0f - 2.0f * em) * 0.5f;
+        LabUi::TextEllipsis(draw, ImVec2(tx, textY), right - closeSide - 8.0f * em,
+            (reconfiguring ? L("Takeover settings") : L("Take over this replay")).c_str(), LabUi::Text());
+        LabUi::TextEllipsis(draw, ImVec2(tx, textY + lineH + 2.0f * em), right - closeSide - 8.0f * em,
+            (reconfiguring ? L("Takes the same moment over again with these settings.")
+                : L("You play one side; the other replays what it did.")).c_str(), LabUi::Faint());
+        ImGui::SetCursorScreenPos(ImVec2(right - closeSide, p.y + (rowH - closeSide) * 0.5f));
+        if (LabUi::IconButton("##takeover_close", LabUi::Icon_Close, closeSide, LabUi::Soft(),
+                L("Close without changing anything").c_str(), false)) {
+            close = true;
         }
+        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rowH));
+        ImGui::Dummy(ImVec2(0.0f, 6.0f * em));
+    }
+
+    // Which side you play.
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Faint()));
+    ImGui::TextUnformatted(L("Play as").c_str());
+    ImGui::PopStyleColor();
+    {
+        const float gap = 8.0f * em;
+        const float cardW = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+        if (TakeoverSideCard("##side_p1", 0, takeover_modal_side == 0, cardW)) {
+            takeover_modal_side = 0;
+        }
+        ImGui::SameLine(0.0f, gap);
+        if (TakeoverSideCard("##side_p2", 1, takeover_modal_side == 1, cardW)) {
+            takeover_modal_side = 1;
+        }
+    }
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
+
+    // The pause, and the key that restarts: one rounded block, a row each.
+    const float column = 215.0f * em;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Row()));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * em);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * em, 8.0f * em));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::BeginChild("##takeover_options", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor();
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(L("Setup time").c_str());
+    LabUi::ItemTip(L("The game freezes for this long once you are in, so you can get your hands into position. 0 starts immediately.").c_str());
+    ImGui::SameLine(column);
+    float setup = Settings::settingsIni.replayTakeoverSetupSeconds;
+    if (LabUi::StepperF("##takeover_setup", &setup, 0.0f, 10.0f, 0.25f, "%.2fs")) {
         // Kept in the draft only; written to settings.ini when the dialog is accepted, so
-        // arrowing through values does not rewrite the file once per click.
+        // stepping through values does not rewrite the file once per click.
         Settings::settingsIni.replayTakeoverSetupSeconds = setup;
     }
-    ImGui::ShowHelpMarkerSameLine(
-        L("The game freezes for this long once you are in, so you can get your hands into position. 0 starts immediately.").c_str());
-
-    ImGui::Spacing();
-    ImGui::SeparatorText(L("Hotkeys").c_str());
+    LabUi::ItemTip(L("The game freezes for this long once you are in, so you can get your hands into position. 0 starts immediately.").c_str());
 
     // The same bind widget the Settings window uses, so a stick or hitbox button can be
     // bound here too, and it writes to the same setting - this is not a second binding.
     DrawTakeoverHotkeyRow(L("Restart from takeover point").c_str(),
-        HotkeyManager::Hotkey_LoadReplayState);
+        HotkeyManager::Hotkey_LoadReplayState, column);
+    ImGui::EndChild();
 
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * em));
 
-    if (ImGui::Button((reconfiguring ? L("Apply") : L("Take over")).c_str(), ImVec2(120, 0))) {
+    // Cancel and the main button, at the bottom right.
+    const std::string cancel = L("Cancel");
+    const std::string accept = reconfiguring ? L("Apply") : L("Take over");
+    const float buttonsW = ImGui::ButtonWidth(cancel.c_str()) + 6.0f * em + ImGui::ButtonWidth(accept.c_str());
+    ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), ImGui::GetContentRegionMax().x - buttonsW));
+    if (LabUi::Button(cancel.c_str()) ||
+        (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsAnyItemActive())) {
+        close = true;
+    }
+    ImGui::SameLine(0.0f, 6.0f * em);
+    if (LabUi::Button(accept.c_str(), true)) {
         char setupText[32];
         snprintf(setupText, sizeof(setupText), "%g", Settings::settingsIni.replayTakeoverSetupSeconds);
         Settings::changeSetting("ReplayTakeoverSetupSeconds", setupText);
@@ -2460,8 +2377,7 @@ void ScrWindow::DrawTakeoverSetupModal(const char* popupId) {
         }
         ImGui::CloseCurrentPopup();
     }
-    ImGui::SameLine();
-    if (ImGui::Button(L("Cancel").c_str(), ImVec2(120, 0))) {
+    if (close) {
         ImGui::CloseCurrentPopup();
     }
 
@@ -2566,6 +2482,8 @@ void ScrWindow::EndReplayTakeover() {
     }
     if (snap_apparatus_takeover) {
         snap_apparatus_takeover->load_snapshot(0);
+        // back at the replay: the takeover point is spent (a new takeover saves its own)
+        snap_apparatus_takeover->clear_count();
     }
 
     takeover_active = false;
@@ -2603,6 +2521,9 @@ void ScrWindow::TickReplayTakeover() {
         RestoreTakeoverInputBinding(GetBbcfBaseAdress());
         takeover_active = false;
         takeover_round_reset_armed = false;
+        if (snap_apparatus_takeover) {
+            snap_apparatus_takeover->clear_count();   // that match is gone: never load its state again
+        }
         LOG(1, "[Takeover] match ended underneath the takeover; bindings restored\n");
         return;
     }
@@ -2635,74 +2556,43 @@ void ScrWindow::TickReplayTakeover() {
     }
 }
 
+// The room's rematch rule, as chips on the Online page's Player rooms card. Greyed with the
+// reason when there is no room to change.
 void ScrWindow::DrawRoomSettingsBody() {
-    const char* items[] = { "No Rematch", "No limit", "FT2", "FT3", "FT5", "FT10"};
-    static int currentItem = 0;
+    const char* items[] = { "None", "No limit", "FT2", "FT3", "FT5", "FT10" };
+    const int amounts[] = { 0, -1, 2, 3, 5, 10 };
 
-    if (!g_gameVals.pRoom || g_gameVals.pRoom->roomStatus == RoomStatus_Unavailable 
-        || !(RoomManager::GetRoomSettingsStaticBaseAdress()))
-    {
+    const bool inRoom = g_gameVals.pRoom && g_gameVals.pRoom->roomStatus != RoomStatus_Unavailable
+        && RoomManager::GetRoomSettingsStaticBaseAdress();
+
+    int currentItem = -1;
+    if (inRoom) {
+        switch (g_gameVals.pRoom->rematch) {
+        case RoomRematch::RematchType_Disabled: currentItem = 0; break;
+        case RoomRematch::RematchType_Unlimited: currentItem = 1; break;
+        case RoomRematch::RematchType_Ft2: currentItem = 2; break;
+        case RoomRematch::RematchType_Ft3: currentItem = 3; break;
+        case RoomRematch::RematchType_Ft5: currentItem = 4; break;
+        case RoomRematch::RematchType_Ft10: currentItem = 5; break;
+        default: break;
+        }
+    }
+
+    const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(L("Rematch").c_str());
+    ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + 144.0f * LabUi::Em());
+    if (!inRoom) {
         ImGui::TextDisabled("%s", L("Join or host a room to change these.").c_str());
+        LabUi::RowTip("##rematch_row", rowStart, ImGui::GetFrameHeight(), Messages.Rematch_settings_tooltip());
         return;
     }
-    //sets the selected value in the dropdown the actual value
-    switch (g_gameVals.pRoom->rematch) {
-    case RoomRematch::RematchType_Disabled:
-        currentItem = 0;
-        break;
-    case RoomRematch::RematchType_Unlimited:
-        currentItem = 1;
-        break;
-    case RoomRematch::RematchType_Ft2:
-        currentItem = 2;
-        break;
-    case RoomRematch::RematchType_Ft3:
-        currentItem = 3;
-        break;
-    case RoomRematch::RematchType_Ft5:
-        currentItem = 4;
-        break;
-    case RoomRematch::RematchType_Ft10:
-        currentItem = 5;
-        break;
-    default:
-        break;
-    }
-
-    bool rematchSettingsChanged = ImGui::Combo("Rematch Settings##dropdown", &currentItem, items, IM_ARRAYSIZE(items));
-    ImGui::ShowHelpMarkerSameLine(Messages.Rematch_settings_tooltip());
-    if (rematchSettingsChanged)
-    {
-        switch (currentItem) {
-        case 0:
-            g_interfaces.pRoomManager->ChangeRematchAmnt(0);
-            break;
-
-        case 1:
-            g_interfaces.pRoomManager->ChangeRematchAmnt(-1);
-            break;
-
-        case 2:
-            g_interfaces.pRoomManager->ChangeRematchAmnt(2);
-            break;
-
-        case 3:
-            g_interfaces.pRoomManager->ChangeRematchAmnt(3);
-            break;
-
-        case 4:
-            g_interfaces.pRoomManager->ChangeRematchAmnt(5);
-            break;
-
-        case 5:
-            g_interfaces.pRoomManager->ChangeRematchAmnt(10);
-            break;
-
-
-
-        default:
-            break;
+    LabUi::BeginChips();
+    for (int i = 0; i < IM_ARRAYSIZE(items); ++i) {
+        ImGui::PushID(i);
+        if (LabUi::Chip(L(items[i]).c_str(), currentItem == i, Messages.Rematch_settings_tooltip()) && currentItem != i) {
+            g_interfaces.pRoomManager->ChangeRematchAmnt(amounts[i]);
         }
-
-    };
-};
+        ImGui::PopID();
+    }
+}

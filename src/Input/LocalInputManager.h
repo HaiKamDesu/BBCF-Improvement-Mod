@@ -24,6 +24,7 @@
 
 #include <Windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -69,12 +70,16 @@ namespace LocalInput
 		void Shutdown();
 		bool IsActive() const { return m_active; }
 
-		// Polls devices. The game hook calls this at the start of each frame's controller
-		// update (lowest latency); the overlay calls it too so the UI stays live when the
-		// game is not ticking controllers. Cheap when called again within the same frame.
-		void Tick(bool fromGameHook);
+		// Polls devices. The game hook calls this from each controller's per-tick builder
+		// (lowest latency), passing a bit unique to that controller; the overlay calls it
+		// with fromGameHook = false so the UI stays live when the game is not ticking
+		// controllers. Cheap when called again within the same game tick.
+		void Tick(bool fromGameHook, uint32_t controllerBit = 0);
 
 		void OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+		// Whether keyboards currently reach the game as far as the focus messages say:
+		// 1 = yes, 0 = no (focus lost), -1 = no focus message seen yet (treated as yes).
+		int KeyboardFocusState() const;
 
 		// The merged game-button word for a side, directions SOCD-cleaned: the menu set or the
 		// battle set of each device's Button Settings.
@@ -103,6 +108,10 @@ namespace LocalInput
 		void SetMapping(const std::string& id, const Mapping& mapping);
 		void ResetMapping(const std::string& id);
 		static Mapping DefaultMapping(DeviceKind kind);
+		// The game buttons each keyboard key (index: virtual-key code) presses for whoever plays
+		// on a keyboard: every keyboard reaching the game, or the game's own keyboard config
+		// when this system is off. 0 where a key is no game button. Not cheap: callers cache it.
+		void KeyboardGameButtonTable(uint32_t (&table)[kMaxControls]) const;
 		static std::string ControlName(DeviceKind kind, int control);
 		// The name printed on the device when it is a known model ("Cross", "Options").
 		static std::string ControlName(const DeviceView& device, int control);
@@ -115,6 +124,11 @@ namespace LocalInput
 
 		// Keyboards also stop reaching the game while the overlay is typing into a text box.
 		void SetOverlayWantsKeyboard(bool wants) { m_overlayWantsKeyboard = wants; }
+		// Nothing reaches the game (keyboards and pads) while a mod screen that covers it is up
+		// (the replay database) or the mod is driving it (a bot being built or tested). A control
+		// still held when that ends stays away from the game until it is let go.
+		void SetGameInputMuted(bool muted) { m_gameInputMuted = muted; }
+		bool GameInputMuted() const { return m_gameInputMuted; }
 
 		// Writes everything the input system knows right now into DEBUG.txt, with the recent
 		// input history, for bug reports. Returns the report's number, 0 when logging is off.
@@ -133,14 +147,23 @@ namespace LocalInput
 		void SyncGameKeyConfig();
 
 		bool m_active = false;
+		std::atomic<int> m_lastFocusState{ -1 };   // see KeyboardFocusState
 		ULONGLONG m_lastTickMs = 0;
+		// Controllers already fed from the current poll. A controller asking again means the
+		// game has started its next tick, so that call polls fresh.
+		uint32_t m_controllersSincePoll = 0;
 		bool m_overlayWantsKeyboard = false;
+		bool m_gameInputMuted = false;
 	};
 
 	// Game bridge (GameInputBridge.cpp): replaces FUN_004963F0 for the pad-slot and keyboard
 	// controllers. False when the game code is not the RE'd build.
 	bool InstallGameInputBridge();
 	bool ResolveControllerWord(void* controller, uint32_t* word);
+	// An optional source for the first controller's battle word, registered by a module built into
+	// the DLL (none by default): returning true replaces what that controller pressed this frame.
+	using BattleWordSource = bool (*)(uint32_t* word);
+	void SetBattleWordSource(BattleWordSource source);
 	// The game's own text box (GAMESTEAM_VirtualKeyboard: chat, names) is open.
 	bool GameTextEntryOpen();
 }

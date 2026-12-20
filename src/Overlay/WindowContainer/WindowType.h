@@ -33,4 +33,13 @@ enum WindowType_
         WindowType_LargeAddressPopup,
         WindowType_RankHistory,
         WindowType_PerfStats,
+        WindowType_ReplayAi,
+        WindowType_ReplayBrowser,
+        WindowType_ListeningParty,
+        WindowType_JukeboxToast,
+        WindowType_MusicSharePopup,
+        WindowType_SetupWizard,
+#ifdef BBCF_DEV_TOOLS
+        WindowType_HatEditor,   // developer builds only (Window/HatEditor)
+#endif
 };

@@ -81,6 +81,10 @@ public:
 	int FindCustomPalIndex(CharIndex charIndex, const char* palNameToFind);
 	bool PaletteArchiveDownloaded();
 	bool SwitchPalette(CharIndex charIndex, CharPaletteHandle& palHandle, int newCustomPalIndex);
+	// Shows another of the game's own colours (0..23) on a player in the match: that colour's
+	// palette, which every match has loaded, written over the picked one. A ghost bot wears its
+	// chosen colour this way whatever was picked for it. False when the storage is not ready.
+	bool ApplyNativeColour(CharPaletteHandle& palHandle, int colour);
 	void ReplacePaletteFile(const char* newPalData, PaletteFile palFile, CharPaletteHandle& palHandle);
 	void RestoreOrigPal(CharPaletteHandle& palHandle);
 	const char* GetCurPalFileAddr(PaletteFile palFile, CharPaletteHandle& palHandle);

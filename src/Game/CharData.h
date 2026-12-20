@@ -54,7 +54,7 @@ public:
 
 	//int32_t lambda_nu_drive_hitcount; //0x01AC
 	char pad_01B0[16]; //0x01B0
-	int32_t overdriveTimeleft; //0x01C0
+	int32_t overdriveTimeleft; //0x01C0 - NOT its real offset in this layout (static_assert fails, 2026-11-24): read +0x1C0 raw (BotRecorder)
 	int32_t overdriveTimerStartedAt; //0x01C4
 	char pad_01C8[20]; //0x01C8
 	int32_t moveSuperflashTime; //0x01D4
@@ -137,7 +137,7 @@ public:
 	uint32_t attack_class_flags; //0x04A0 bit 0x20 is gated by the defender's invuln bit 0x20000 (22036)
 	char pad_04A4[22]; //0x04A4
 	int8_t attack_is_burst; //0x04BA script cmd 11026 (BurstObj, Izanami time stop); only invuln bit 0x200 stops it
-	int8_t attack_pierce_8000; //0x04BB lands unless the defender has invuln bit 0x8000 (22033); meaning unnamed
+	int8_t attack_pierce_8000; //0x04BB lands unless the defender has invuln bit 0x8000 (22033); set to 1 on entry to the throw tech (CmnActLockReject/AirLockReject, FUN_005BFF10): the reject push
 	char pad_04BC[4]; //0x04BC
 	int16_t moveSpecialBlockstun; //0x04C0
 	char pad_04C2[6]; //0x04C2
@@ -218,8 +218,8 @@ public:
 	int32_t frameLengthCurrentSprite;//0x0132C the amount of frames the current sprite should last
 	int32_t frameLengthCurrentSprite2; //0x01330 the amount of frames the current sprite should last, this one seems to be the "correct" one
 	int32_t linesReadInCurrentState; //0x01334 counts the amount of "lines" read from the start of the script, in looping actions take the modulo
-	int64_t currentSprite; // 0x01338 the name of the current sprite
-	char pad_1340[3252]; //0x01340
+	char currentSprite[32]; // 0x01338 the name of the current sprite (e.g. "kk000_00"), NUL-terminated
+	char pad_1358[3228]; //0x01358
 	char lastAction[32]; // 0x1FF4
 	char current_action2[32];// 0x2014 another current action I guess, gets set by the set_action_override
 	char pad_2034[12]; // 0x2034
@@ -243,7 +243,7 @@ public:
 	char pad_5228[1348]; //0x5228
 	int32_t hitCount; //0x5770
 	int32_t hitCount2; //0x5774
-	int32_t timeAfterTechIsPerformed; //0x5778
+	int32_t timeAfterTechIsPerformed; //0x5778 misnamed: Combo_End sets it to 1 and FUN_005CA520 counts it up, so frames since the last combo ended, not a tech timer
 	int32_t timeAfterLatestHit; //0x577C
 	int32_t comboDamage; //0x5780
 	int32_t comboDamage2; //0x5784
@@ -466,3 +466,5 @@ static_assert(sizeof(CharData) == 0x24978, "CharData size changed");
 static_assert(offsetof(CharData, buffer_L_66_5f) == 0x1E896, "CharData::buffer_L_66_5f moved");
 static_assert(offsetof(CharData, buffer_R_66_5f) == 0x1E9A0, "CharData::buffer_R_66_5f moved");
 static_assert(offsetof(CharData, facingLeft2) == 0x2260, "CharData::facingLeft2 moved");
+static_assert(offsetof(CharData, currentSprite) == 0x1338, "CharData::currentSprite moved");
+static_assert(offsetof(CharData, lastAction) == 0x1FF4, "CharData::lastAction moved");

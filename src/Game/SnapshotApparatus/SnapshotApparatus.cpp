@@ -2424,6 +2424,14 @@ bool SnapshotApparatus::save_into_slot(int target_slot, Snapshot** pbuf_mine)
 		LOG(1, "[Snapshot] save_snapshot failed: DAT_on_load_4_addr null\n");
 		return false;
 	}
+	// The holder is a fixed address in the exe and is never null; the manager inside it
+	// is, until the game creates it (EdgeLink 8.9.3, Replay Theater on Wine: a write
+	// through it took the game down from ReplayRewind::OnUpdate).
+	if (!snap_manager) {
+		static bool s_logged = false;   // runs every frame in Replay Theater: say it once
+		if (!s_logged) { s_logged = true; LOG(1, "[Snapshot] %s: no snapshot manager yet\n", __FUNCTION__); }
+		return false;
+	}
 
 	unsigned char** pbuf = &snap_manager->_saved_states_related_struct[target_slot]._ptr_buf_saved_frame;
 	//unsigned char** pbuf = (unsigned char**)&snap_manager->_saved_states_related_struct[0]._ptr_buf_saved_frame;
@@ -2478,6 +2486,14 @@ bool SnapshotApparatus::save_snapshot_prealloc()
 	else {
 		return false;
 	}
+	// The holder is a fixed address in the exe and is never null; the manager inside it
+	// is, until the game creates it (EdgeLink 8.9.3, Replay Theater on Wine: a write
+	// through it took the game down from ReplayRewind::OnUpdate).
+	if (!snap_manager) {
+		static bool s_logged = false;   // runs every frame in Replay Theater: say it once
+		if (!s_logged) { s_logged = true; LOG(1, "[Snapshot] %s: no snapshot manager yet\n", __FUNCTION__); }
+		return false;
+	}
 
 	unsigned char** pbuf = &snap_manager->_saved_states_related_struct[this->snapshot_count % 10]._ptr_buf_saved_frame;
 
@@ -2528,6 +2544,14 @@ bool SnapshotApparatus::load_snapshot_sized(const void* buf, size_t buf_size)
 	}
 	else {
 		LOG(1, "[Snapshot] load_snapshot_sized failed: no snapshot manager\n");
+		return false;
+	}
+	// The holder is a fixed address in the exe and is never null; the manager inside it
+	// is, until the game creates it (EdgeLink 8.9.3, Replay Theater on Wine: a write
+	// through it took the game down from ReplayRewind::OnUpdate).
+	if (!snap_manager) {
+		static bool s_logged = false;   // runs every frame in Replay Theater: say it once
+		if (!s_logged) { s_logged = true; LOG(1, "[Snapshot] %s: no snapshot manager yet\n", __FUNCTION__); }
 		return false;
 	}
 	const bool hasExternalBuffer = (buf != 0);
@@ -2696,6 +2720,14 @@ bool SnapshotApparatus::load_snapshot_prealloc(int index)
 	else {
 		return false;
 	}
+	// The holder is a fixed address in the exe and is never null; the manager inside it
+	// is, until the game creates it (EdgeLink 8.9.3, Replay Theater on Wine: a write
+	// through it took the game down from ReplayRewind::OnUpdate).
+	if (!snap_manager) {
+		static bool s_logged = false;   // runs every frame in Replay Theater: say it once
+		if (!s_logged) { s_logged = true; LOG(1, "[Snapshot] %s: no snapshot manager yet\n", __FUNCTION__); }
+		return false;
+	}
 	// Unused today, but remapped with the rest so it cannot become a way to reach outside
 	// this apparatus's reserved range.
 	unsigned char* dest_buf = (unsigned char*)snap_manager->_saved_states_related_struct[this->slot_for(this->snapshot_count == 0 ? 0 : this->snapshot_count - 1)]._ptr_buf_saved_frame;
@@ -2750,6 +2782,14 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 	}
 	else {
 		LOG(1, "[Snapshot] load_snapshot_index failed: no snapshot manager\n");
+		return false;
+	}
+	// The holder is a fixed address in the exe and is never null; the manager inside it
+	// is, until the game creates it (EdgeLink 8.9.3, Replay Theater on Wine: a write
+	// through it took the game down from ReplayRewind::OnUpdate).
+	if (!snap_manager) {
+		static bool s_logged = false;   // runs every frame in Replay Theater: say it once
+		if (!s_logged) { s_logged = true; LOG(1, "[Snapshot] %s: no snapshot manager yet\n", __FUNCTION__); }
 		return false;
 	}
 	const int physical_slot = this->slot_for(static_cast<unsigned int>(index < 0 ? 0 : index));
@@ -2955,6 +2995,14 @@ bool SnapshotApparatus::clear_framecounts() {
 	}
 	else {
 		LOG(1, "[Snapshot] clear_framecounts failed: no snapshot manager\n");
+		return false;
+	}
+	// The holder is a fixed address in the exe and is never null; the manager inside it
+	// is, until the game creates it (EdgeLink 8.9.3, Replay Theater on Wine: a write
+	// through it took the game down from ReplayRewind::OnUpdate).
+	if (!snap_manager) {
+		static bool s_logged = false;   // runs every frame in Replay Theater: say it once
+		if (!s_logged) { s_logged = true; LOG(1, "[Snapshot] %s: no snapshot manager yet\n", __FUNCTION__); }
 		return false;
 	}
 	for (auto& state : snap_manager->_saved_states_related_struct) {

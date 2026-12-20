@@ -16,6 +16,7 @@
 #include "Game/ReplayFiles/ReplayFileManager.h"
 #include "Overlay/BrandingLayout.h"
 #include "Overlay/imgui_utils.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include <algorithm>
 #include "Audio/MusicManager.h"
@@ -69,49 +70,106 @@
 
 
 void DebugWindow::Draw()
-{	
-	//g_pd3dDevice
-	//auto device = g_interfaces.pD3D9ExWrapper;
-	//std::string path = "jn203_06.png";
-	//int my_image_width = 0;
-	//int my_image_height = 0;
-	//PDIRECT3DTEXTURE9 my_texture = NULL;
-	//bool ret = LoadTextureFromFile("jn203_06.png", &my_texture, &my_image_width, &my_image_height);
-	//if (ret) {
-	//	// Handle loading failure
-	//	// ...
-	//	ImGui::Image((void*)my_texture, ImVec2(my_image_width, my_image_height));
-	//}
-	
+{
 	if (m_showDemoWindow)
 	{
 		ImGui::ShowDemoWindow(&m_showDemoWindow);
 	}
 
-	DrawImGuiSection();
+	LabUi::Scope look;
+	const float em = LabUi::Em();
 
-	// Live knobs for the mod menu's title bar and background watermark. See BrandingLayout.h.
-	Branding::DrawLayoutTuner();
+	// The bar: what this is, and the ImGui demo window.
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextDisabled("Developer tools. Some act on the game's memory directly.");
+	const char* demoLabel = "ImGui demo";
+#ifdef BBCF_DEV_TOOLS
+	// The Santa hat trial: a hat placed by hand on every sprite of one character.
+	const char* hatLabel = "Santa hat editor";
+	LabUi::SameLineRight(ImGui::CalcTextSize(demoLabel).x + ImGui::CalcTextSize(hatLabel).x + 88.0f * em);
+	{
+		IWindow* hat = WindowManager::GetInstance().GetWindowContainer()->GetWindow(WindowType_HatEditor);
+		if (LabUi::IconTextButton("##dbg_hat", LabUi::Icon_OpenOut, hatLabel, hat && hat->IsOpen()) && hat)
+		{
+			hat->ToggleOpen();
+		}
+	}
+	ImGui::SameLine();
+#else
+	LabUi::SameLineRight(ImGui::CalcTextSize(demoLabel).x + 40.0f * em);
+#endif
+	if (LabUi::IconTextButton("##dbg_demo", LabUi::Icon_OpenOut, demoLabel, m_showDemoWindow))
+	{
+		m_showDemoWindow = !m_showDemoWindow;
+	}
 
-	DrawGameValuesSection();
+	// One section at a time, picked from the chips.
+	static const char* const kSections[] = { "ImGui", "Branding", "Game values", "Entities", "Room",
+		"Spectator sync", "Research", "Settings", "Notification" };
+	static int s_section = 0;
+	LabUi::BeginChips();
+	for (int i = 0; i < IM_ARRAYSIZE(kSections); ++i)
+	{
+		if (LabUi::Chip(kSections[i], s_section == i))
+		{
+			s_section = i;
+		}
+	}
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-	DrawRoomSection();
-
-	DrawSpectatorSyncSection();
-
-	DrawSettingsSection();
-
-	DrawNotificationSection();
-
+	ImGui::BeginChild("##dbg_body", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+	switch (s_section)
+	{
+	case 0: DrawImGuiSection(); break;
+	case 1: Branding::DrawLayoutTuner(); break;   // live knobs for the menu's title bar and watermark
+	case 2: DrawGameValuesSection(); break;
+	case 3:
+		LabUi::BeginCard("##dbg_entities");
+		LabUi::CardTitle("Entity tree");
+		LabUi::Hint("Every live entity with the depth of its owner chain up to a player. The hitbox overlay only draws an entity it can trace back to P1 or P2: \"-\" means invisible to it.");
+		DrawEntityTreeSection();
+		LabUi::EndCard();
+		break;
+	case 4: DrawRoomSection(); break;
+	case 5:
+		LabUi::BeginCard("##dbg_spec");
+		LabUi::CardTitle("Spectator sync", "fault injection, only while spectating");
+		DrawSpectatorSyncSection();
+		LabUi::EndCard();
+		break;
+	case 6:
+		LabUi::BeginBanner("##dbg_research_warn", LabUi::Gold(0.14f));
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "Research code");
+		LabUi::Hint("These call game functions and patch its memory directly. Opening \"Netcode stuff\" already runs code. They can freeze or crash the game.");
+		LabUi::EndBanner();
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		LabUi::BeginCard("##dbg_research");
+		DrawResearchSection();
+		LabUi::EndCard();
+		break;
+	case 7:
+		LabUi::BeginCard("##dbg_settings");
+		LabUi::CardTitle("Settings");
+		DrawSettingsSection();
+		LabUi::EndCard();
+		break;
+	case 8:
+		LabUi::BeginCard("##dbg_notif");
+		LabUi::CardTitle("Notification bar");
+		DrawNotificationSection();
+		LabUi::EndCard();
+		break;
+	default: break;
+	}
+	ImGui::EndChild();
 }
 
 
 void DebugWindow::DrawImGuiSection()
 {
-	if (!ImGui::CollapsingHeader("ImGui"))
-		return;
 
-	if (ImGui::TreeNode("Display"))
+	LabUi::BeginCard("##dbg_display");
+	LabUi::CardTitle("Display");
 	{
 		static ImVec2 newDisplaySize = ImVec2(Settings::settingsIni.renderwidth, Settings::settingsIni.renderheight);
 
@@ -122,38 +180,36 @@ void DebugWindow::DrawImGuiSection()
 		ImGui::InputFloat2("Display size", (float*)&newDisplaySize, 0);
 
 		static bool isNewDisplaySet = false;
-		ImGui::Checkbox("Set value", &isNewDisplaySet);
+		LabUi::OptionSwitch("##dbg_setdisplay", &isNewDisplaySet, "Set value", "use the size above", nullptr);
 
 		if (isNewDisplaySet)
 			ImGui::GetIO().DisplaySize = newDisplaySize;
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
-	if (ImGui::TreeNode("Unicode text"))
+	LabUi::BeginCard("##dbg_unicodetext");
+	LabUi::CardTitle("Unicode text");
 	{
 		ImGui::Text("Hiragana: \xe3\x81\x8b\xe3\x81\x8d\xe3\x81\x8f\xe3\x81\x91\xe3\x81\x93 (kakikukeko)");
 		ImGui::Text("Kanjis: \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e (nihongo)");
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
-	if (ImGui::TreeNode("Frame data"))
+	LabUi::BeginCard("##dbg_framedata");
+	LabUi::CardTitle("Frame data");
 	{
 		ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
 		ImGui::Text("DeltaTime: %f", ImGui::GetIO().DeltaTime);
 		ImGui::Text("FrameCount: %d", ImGui::GetFrameCount());
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
-	if (ImGui::Button("Demo"))
-	{
-		m_showDemoWindow = !m_showDemoWindow;
-	}
 }
 
-void DebugWindow::DrawGameValuesSection()
+void DebugWindow::DrawResearchSection()
 {
 	//bbcf.exe+0x612888
 	//static unsigned char savedstate_mine[10][0xa10000] = {};
@@ -187,7 +243,7 @@ void DebugWindow::DrawGameValuesSection()
 		//static char replay_file_download_staging[REPLAY_FILE_SIZE];
 
 		//CA2W pszwide(g_modVals.uploadReplayDataHost.c_str());
-		if (ImGui::Button("download")) {
+		if (LabUi::Button("download")) {
 			char *replay_file_download_staging = new char[REPLAY_FILE_SIZE];
 			char* out = replay_file_download_staging;
 			auto narrow_addr = "http://"+ g_modVals.uploadReplayDataHost + "/uploads" + "/e812493f92cfa6256224e288b.dat";
@@ -199,7 +255,7 @@ void DebugWindow::DrawGameValuesSection()
 		}
 
 
-		else if (ImGui::Button("download2")) {
+		else if (LabUi::Button("download2")) {
 				char* replay_file_download_staging = new char[REPLAY_FILE_SIZE];
 				//char* preplay = replay_file_download_staging;
 				char** ppreplay = &replay_file_download_staging;
@@ -234,7 +290,7 @@ void DebugWindow::DrawGameValuesSection()
 			snap_apparatus_debug = new SnapshotApparatus();
 			snap_apparatus_debug->ReserveSlots("debug_window", 1);
 		}
-		if (ImGui::Button("Save snapshot")) {
+		if (LabUi::Button("Save snapshot")) {
 			Snapshot* pbuf_mine = new Snapshot();
 			//snap_apparatus_debug->save_snapshot(0);
 			snap_apparatus_debug->save_snapshot(&pbuf_mine);
@@ -242,24 +298,24 @@ void DebugWindow::DrawGameValuesSection()
 
 
 		}
-		if (ImGui::Button("Load snapshot")) {
+		if (LabUi::Button("Load snapshot")) {
 			snap_apparatus_debug->load_snapshot(0);
 
 		}
 		//!!!!UNCOMMENT LATER WHEN STATIC EXISTS
-		//if (ImGui::Button("Save snapshot replay mine struct")) {
+		//if (LabUi::Button("Save snapshot replay mine struct")) {
 		//	Snapshot* buf = &snapshot_replay_pre_allocated[snapshot_position_counter %SNAPSHOT_PREALLOC_SIZE];
 		//	snap_apparatus_debug->save_snapshot(&buf);
 		//	//snap_apparatus_debug->save_snapshot((Snapshot**)savedstate_mine);
 		//	snapshot_position_counter += 1;
 
 		//}
-		//if (ImGui::Button("Load snapshot replay mine struct 0 ")) {
+		//if (LabUi::Button("Load snapshot replay mine struct 0 ")) {
 		//	auto pos = &snapshot_replay_pre_allocated[0];
 		//	snap_apparatus_debug->load_snapshot(&snapshot_replay_pre_allocated[0]);
 
 		//}
-		//if (ImGui::Button("Load snapshot replay mine struct")) {
+		//if (LabUi::Button("Load snapshot replay mine struct")) {
 		//	auto pos2 = &snapshot_replay_pre_allocated[(snapshot_position_counter-1) % SNAPSHOT_PREALLOC_SIZE];
 		//	snap_apparatus_debug->load_snapshot(&snapshot_replay_pre_allocated[(snapshot_position_counter-1)% SNAPSHOT_PREALLOC_SIZE]);
 
@@ -320,7 +376,7 @@ void DebugWindow::DrawGameValuesSection()
 			}
 
 
-			if (ImGui::Button("maybe_ggpo_start_session_with_SteamPeer2PeerBackend")) {
+			if (LabUi::Button("maybe_ggpo_start_session_with_SteamPeer2PeerBackend")) {
 				void* ggpo_start_session_ptr = base_addr + 0x37c7a0;
 				void* initialize_ggpo_callbacks_struct_ptr = base_addr + 0x383dd0;
 				void* maybe_session_init_idk_ptr = base_addr + 0x383750;
@@ -339,7 +395,7 @@ void DebugWindow::DrawGameValuesSection()
 				//maybe_session_init_idk((void*)(base_addr + 0x65bd08));
 				//need another one
 			}
-			if (ImGui::Button("maybe_network_stuff_init")) {
+			if (LabUi::Button("maybe_network_stuff_init")) {
 				void** SCENE_CBattle_static_ptr = (void**)(base_addr + 0x8929B4);
 				void* maybe_network_stuff_init_ptr = base_addr + 0xe56f0;
 				typedef void (*maybe_network_stuff_init_decl)(void*);
@@ -360,7 +416,7 @@ void DebugWindow::DrawGameValuesSection()
 			if (snap_manager) {
 				ImGui::Text("savegame_count: %d", savegame_count);
 				ImGui::Text("_counter_of_some_sort: %d", snap_manager->_counter_of_some_sort);
-				if (ImGui::Button("save_state_no_backend")) {
+				if (LabUi::Button("save_state_no_backend")) {
 
 
 					//callbacks_ptr->save_game_state((unsigned char**)&savedstate_mine[savegame_index], &sizeofstate, &checksum);
@@ -382,7 +438,7 @@ void DebugWindow::DrawGameValuesSection()
 				if (savegame_count == 0) {
 
 				}
-				if (ImGui::Button("load_state_no_backend")) {
+				if (LabUi::Button("load_state_no_backend")) {
 
 					//memcpy(&temp_savestate_loc, savedstate_mine[savegame_index], 4);
 					//callbacks_ptr->load_game_state((unsigned char*)temp_savestate_loc);
@@ -410,7 +466,7 @@ void DebugWindow::DrawGameValuesSection()
 			if (bckend) {
 				ImGui::Text("SteamPeer2PeerBackend addr: %x", bckend);
 				ImGui::Text("Sync addr: %x", &bckend->_sync);
-				if (ImGui::Button("ggpo_advance_frame")) {
+				if (LabUi::Button("ggpo_advance_frame")) {
 					bckend->_callbacks.advance_frame();
 				}
 
@@ -419,7 +475,7 @@ void DebugWindow::DrawGameValuesSection()
 					if (&bckend->_sync) {
 						static bool save_continuously = false;
 						Sync__SavedState* saved_states = &bckend->_sync._savedstate;
-						if (ImGui::Button("save_frame_state")) {
+						if (LabUi::Button("save_frame_state")) {
 							//static byte** buf = &saved_states->frames[0].buf;
 							byte** buf = &saved_states->frames[0].buf;
 							saved_states->frames[0].cbuf = 0x8536f8;
@@ -430,7 +486,7 @@ void DebugWindow::DrawGameValuesSection()
 							savegame_count += 1;
 						}
 
-						if (ImGui::Button("Load frames in rollback 2")) {
+						if (LabUi::Button("Load frames in rollback 2")) {
 							byte* buf = saved_states->frames[0].buf;
 							typedef int (*AssemblyFunction)(unsigned char*);
 							void* asmFunctionPtr = bckend->_callbacks.load_game_state;
@@ -468,10 +524,13 @@ void DebugWindow::DrawGameValuesSection()
 		}
 		ImGui::TreePop();
 }
-	if (!ImGui::CollapsingHeader("Game values"))
-		return;
+}
 
-	if (ImGui::TreeNode("Character data"))
+void DebugWindow::DrawGameValuesSection()
+{
+
+	LabUi::BeginCard("##dbg_characterdata");
+	LabUi::CardTitle("Character data");
 	{
 		if (!g_interfaces.player1.IsCharDataNullPtr())
 			ImGui::Text("pP1CharData 0x%p", g_interfaces.player1.GetData());
@@ -600,10 +659,11 @@ void DebugWindow::DrawGameValuesSection()
 		if (!g_interfaces.player2.GetPalHandle().IsNullPointerPalIndex())
 			ImGui::Text("P2OrigPalIndex %d", g_interfaces.player2.GetPalHandle().GetOrigPalIndex());
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
-	if (ImGui::TreeNode("Game and Match variables"))
+	LabUi::BeginCard("##dbg_gameandmatchvariables");
+	LabUi::CardTitle("Game and Match variables");
 	{
 		//!!!!UNCOMMENT LATER WHEN STATIC EXISTS
 		//ImGui::Text("adress static snapshot: 0x%x ", &snapshot_replay_pre_allocated);
@@ -616,7 +676,8 @@ void DebugWindow::DrawGameValuesSection()
 		ImGui::Text("pMatchRounds: 0x%p : %d", g_gameVals.pMatchRounds, SafeDereferencePtr(g_gameVals.pMatchRounds));
 		ImGui::Text("pFrameCount: 0x%p : %d", g_gameVals.pFrameCount, SafeDereferencePtr((int*)g_gameVals.pFrameCount));
 		ImGui::Text("pIsHUDHidden: 0x%p", g_gameVals.pIsHUDHidden);
-		ImGui::Checkbox("pIsHUDHidden", (bool*)g_gameVals.pIsHUDHidden);
+		if (g_gameVals.pIsHUDHidden)
+			LabUi::OptionSwitch("##dbg_hud", (bool*)g_gameVals.pIsHUDHidden, "pIsHUDHidden", "the game's HUD hidden", nullptr);
 		ImGui::Text("entityCount: %d", g_gameVals.entityCount);
 		ImGui::Text("pEntityList: 0x%p", g_gameVals.pEntityList);
 		ImGui::Text("viewMatrix: 0x%p", g_gameVals.viewMatrix);
@@ -624,18 +685,18 @@ void DebugWindow::DrawGameValuesSection()
 		ImGui::Text("pRoom: 0x%p", g_gameVals.pRoom);
 		ImGui::Text("enableForeignPalettes: %d", g_modVals.enableForeignPalettes);
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
-	if (ImGui::TreeNode("Hitbox overlay"))
+	LabUi::BeginCard("##dbg_hitboxoverlay");
+	LabUi::CardTitle("Hitbox overlay");
 	{
 		float& scale = WindowManager::GetInstance().GetWindowContainer()->GetWindow<HitboxOverlay>(WindowType_HitboxOverlay)->GetScale();
 		ImGui::SliderFloat("Hitbox overlay projection scale", &scale, 0.3f, 0.4f);
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
-	DrawEntityTreeSection();
 }
 
 // Lists every live entity with the depth of its owner chain up to a player. The hitbox overlay only
@@ -645,18 +706,14 @@ void DebugWindow::DrawGameValuesSection()
 // (Litchi's staff, Carl's Nirvana, Relius' Ignis, Arakune's clouds).
 void DebugWindow::DrawEntityTreeSection()
 {
-	if (!ImGui::TreeNode("Entity tree"))
-		return;
-
 	if (!g_gameVals.pEntityList)
 	{
-		ImGui::TextUnformatted("No entity list (not in a match).");
-		ImGui::TreePop();
+		ImGui::TextDisabled("No entity list (not in a match).");
 		return;
 	}
 
 	static bool hideEmptySlots = true;
-	ImGui::Checkbox("Hide inactive slots", &hideEmptySlots);
+	LabUi::OptionSwitch("##dbg_slots", &hideEmptySlots, "Hide inactive slots", nullptr, nullptr);
 
 	ImGui::Text("slot  entity     owner      depth  status  hurt/hit  action");
 
@@ -708,17 +765,13 @@ void DebugWindow::DrawEntityTreeSection()
 		shown++;
 	}
 
-	ImGui::Text("%d entities shown of %d slots", shown, g_gameVals.entityCount);
-
-	ImGui::TreePop();
+	ImGui::TextDisabled("%d entities shown of %d slots", shown, g_gameVals.entityCount);
 }
 
 // Fault-injection panel for the spectator desync theory. Only meaningful
 // while spectating a network match. See docs/Research/SpectatorDesyncInvestigation.md.
 void DebugWindow::DrawSpectatorSyncSection()
 {
-	if (!ImGui::CollapsingHeader("Spectator sync"))
-		return;
 
 	const SpectatorSyncDiagnostics::Status status = SpectatorSyncDiagnostics::GetStatus();
 
@@ -739,16 +792,17 @@ void DebugWindow::DrawSpectatorSyncSection()
 	// state), so both sides can be observed without waiting for a real transition stall.
 	static int injectFrames = 30;
 	static bool bypassFix = false;
-	ImGui::PushItemWidth(120.0f);
-	ImGui::InputInt("frames", &injectFrames);
-	ImGui::PopItemWidth();
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted("Frames to inject");
+	ImGui::SameLine();
+	LabUi::Stepper("##dbg_inject", &injectFrames, 1, 600, "%d");
 	if (injectFrames < 1) injectFrames = 1;
 	if (injectFrames > 600) injectFrames = 600;
 
-	ImGui::Checkbox("Bypass fix (reproduce raw desync)", &bypassFix);
+	LabUi::OptionSwitch("##dbg_bypass", &bypassFix, "Bypass fix", "reproduce the raw desync", nullptr);
 	g_spectatorInjectBypassFix = bypassFix ? 1 : 0;
 
-	if (ImGui::Button(bypassFix ? "Inject: REPRODUCE desync" : "Inject: test fix (absorb)"))
+	if (LabUi::Button(bypassFix ? "Inject: REPRODUCE desync" : "Inject: test fix (absorb)", true))
 	{
 		SpectatorSyncDiagnostics::InjectDesync(injectFrames);
 	}
@@ -757,25 +811,21 @@ void DebugWindow::DrawSpectatorSyncSection()
 		ImGui::SameLine();
 		ImGui::Text("injecting... %d left", status.injectRemaining);
 	}
-	ImGui::TextUnformatted("Bypass OFF (fix): injecting should FREEZE the match briefly then");
-	ImGui::TextUnformatted("resume with NO desync (verify match keeps working, no crash).");
-	ImGui::TextUnformatted("Bypass ON: injecting forces phantom frames -> should visibly desync");
-	ImGui::TextUnformatted("(confirms the repro; use short bursts). Match-end: play to the end");
-	ImGui::TextUnformatted("with fix on and confirm the victory screen / rematch still works.");
+	LabUi::Hint("Bypass OFF (fix): injecting should FREEZE the match briefly then resume with NO desync (verify match keeps working, no crash).");
+	LabUi::Hint("Bypass ON: injecting forces phantom frames -> should visibly desync (confirms the repro; use short bursts). Match-end: play to the end with fix on and confirm the victory screen / rematch still works.");
 }
 
 void DebugWindow::DrawRoomSection()
 {
-	if (!ImGui::CollapsingHeader("Room"))
-		return;
-	ImGui::Text("g_modValsReplayUploadVeto: %d", g_modVals.uploadReplayDataVeto);
+	ImGui::TextDisabled("g_modValsReplayUploadVeto: %d", g_modVals.uploadReplayDataVeto);
 	if (!g_gameVals.pRoom || g_gameVals.pRoom->roomStatus == RoomStatus_Unavailable)
 	{
 		ImGui::TextUnformatted("Room is not available!");
 		return;
 	}
 
-	if (ImGui::TreeNode("Room info"))
+	LabUi::BeginCard("##dbg_roominfo");
+	LabUi::CardTitle("Room info");
 	{
 		ImGui::Text("Status: %d", g_gameVals.pRoom->roomStatus);
 		ImGui::Text("Name: %s", utf16_to_utf8(std::wstring(g_gameVals.pRoom->roomName)).c_str());
@@ -786,9 +836,11 @@ void DebugWindow::DrawRoomSection()
 		ImGui::Text("Seconds elapsed: %d", g_gameVals.pRoom->secondsElapsed);
 		ImGui::Text("Room Rematch: %x", g_gameVals.pRoom->roundsToWinPlusMatchLimitBitfield);
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
+	LabUi::BeginCard("##dbg_players");
+	LabUi::CardTitle("Players");
 	if (ImGui::TreeNode("Room members"))
 	{
 		for (int i = 0; i < MAX_PLAYERS_IN_ROOM; i++)
@@ -894,7 +946,10 @@ void DebugWindow::DrawRoomSection()
 		ImGui::TreePop();
 	}
 
-	if (ImGui::TreeNode("Custom gamemode selection"))
+	LabUi::EndCard();
+
+	LabUi::BeginCard("##dbg_customgamemodeselection");
+	LabUi::CardTitle("Custom gamemode selection");
 	{
 		ImGui::Text("Player1 choice: %s",
 			g_interfaces.pGameModeManager->GetGameModeName(g_interfaces.pOnlineGameModeManager->GetPlayer1GameModeChoice()).c_str());
@@ -905,15 +960,18 @@ void DebugWindow::DrawRoomSection()
 		ImGui::Text("Activated gamemode: %s",
 			g_interfaces.pGameModeManager->GetGameModeName(g_interfaces.pGameModeManager->GetActiveGameMode()).c_str());
 
-		ImGui::TreePop();
 	}
+	LabUi::EndCard();
 
-	if (ImGui::Button("Send announce"))
+	LabUi::BeginCard("##dbg_roomactions");
+	LabUi::CardTitle("Actions");
+	if (LabUi::Button("Send announce"))
 	{
 		g_interfaces.pRoomManager->SendAnnounce();
 	}
 
-	if (ImGui::Button("Set rich presence"))
+	ImGui::SameLine();
+	if (LabUi::Button("Set rich presence"))
 	{
 		g_interfaces.pSteamFriendsWrapper->SetRichPresence("status", "In Match / Spectate Room");
 		g_interfaces.pSteamFriendsWrapper->SetRichPresence("connect", "+connect_lobby 109775241036175527");
@@ -923,15 +981,15 @@ void DebugWindow::DrawRoomSection()
 		g_interfaces.pSteamFriendsWrapper->SetRichPresence("steam_player_group_size", std::to_string(g_gameVals.pRoom->memberCount).c_str());
 	}
 
-	if (ImGui::Button("Clear rich presence"))
+	ImGui::SameLine();
+	if (LabUi::Button("Clear rich presence"))
 	{
 		g_interfaces.pSteamFriendsWrapper->ClearRichPresence();
 	}
+	LabUi::EndCard();
 }
 void DebugWindow::DrawSettingsSection() {
-	if (!ImGui::CollapsingHeader("Settings"))
-		return;
-	if (ImGui::Button("Disable UploadReplayData")) {
+	if (LabUi::Button("Disable UploadReplayData")) {
 		Settings::changeSetting("UploadReplayData", std::to_string(0));
 		Settings::settingsIni.uploadReplayData = 0;
 
@@ -940,8 +998,6 @@ void DebugWindow::DrawSettingsSection() {
 }
 void DebugWindow::DrawNotificationSection()
 {
-	if (!ImGui::CollapsingHeader("Notification"))
-		return;
 
 	const int BUF_SIZE = 1024;
 
@@ -950,12 +1006,13 @@ void DebugWindow::DrawNotificationSection()
 	ImGui::SliderFloat("Seconds to slide", &g_notificationBar->m_secondsToSlide, 0, 15, "%.1f");
 	ImGui::InputText("##Notification", text, BUF_SIZE);
 
-	if (ImGui::Button("Add notification"))
+	if (LabUi::Button("Add notification", true))
 	{
 		g_notificationBar->AddNotification(text);
 	}
 
-	if (ImGui::Button("Clear notifications"))
+	ImGui::SameLine();
+	if (LabUi::Button("Clear notifications"))
 	{
 		g_notificationBar->ClearNotifications();
 	}

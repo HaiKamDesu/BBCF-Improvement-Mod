@@ -56,6 +56,9 @@ namespace LocalInput
 		GameBinds Defaults(BindClass cls);
 		// What a never-configured device uses: the records the game had at load.
 		GameBinds Inherited(BindClass cls, int side);
+		// The game's own keyboard records as they are right now (the defaults before the save
+		// data exists). What a keyboard does when the local input system is off.
+		GameBinds GameKeyboardRecords(int side);
 		// Replaces values vanilla could never produce (they are written into bbsave.dat).
 		bool Sanitize(GameBinds& binds, BindClass cls);
 

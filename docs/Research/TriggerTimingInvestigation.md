@@ -299,7 +299,7 @@ Per trigger (superseding the second pass; the rule column is the table above):
 | Wakeup: UkemiLandN | state entry | UkemiLandNLanding frame 2 | measured hop, exact once it lands |
 | Wakeup: UkemiLandF / B (rolls) | state entry | L+1 | script + the handler's cut of the held sprite |
 | Wakeup: UkemiStagger | state entry | L+1 | script |
-| Throw tech: LockReject / AirLockReject | state entry | L+1 | script |
+| Throw tech: LockReject / AirLockReject | state entry | frame 30 | engine constant in `FUN_005BFF10` (see "Throw tech correction") |
 | Block gap | blockstun rising (or topped up) | first frame blockstun is 0 | blockstun (the guard handler re-enables moves at 0) |
 | Hitstun end | hitstun rising (or topped up), not knocked down / teching | first frame hitstun is 0 | hitstun (unchanged, not proven) |
 | On Block, On Hit | the rising edge itself | same frame | n/a; negative delay is meaningless, as documented |
@@ -391,7 +391,8 @@ re-anchors the actionable frame exactly when it happens.
   special on frame 14 of either getup, a normal on 20. Rolls, staggers and techs use the
   script-end or landing rule. Because a one-frame button tap is not buffered, the delay that
   lands a motion + button on the first frame is exactly -(motion length - 1): -2 for 623C.
-- **Throw tech** – script end, exact.
+- **Throw tech** – ~~script end, exact.~~ Wrong, see "Throw tech correction (2026-12-18)":
+  29 frames for everyone, the dummy acts on frame 30.
 - **Block gap / hitstun end** – the counters are the game's own countdown. Both pause during
   hitstop, so a lead is in countdown steps.
 - **On Block / On Hit** – instantaneous edges; a negative delay cannot mean anything.
@@ -419,3 +420,42 @@ would slot into `kTimedStates` in one line each if wanted.
   script parsed (previously only animation/burst did). A consumer that wants the events with
   nothing armed calls `SetTimingEventsWanted(true)`.
 - `tools/bbscript_dump.py` – the offline decoder used for the tables above.
+
+## Throw tech correction (2026-12-18)
+
+The "script end" rule for `CmnActLockReject` / `CmnActAirLockReject` was wrong, and the action
+it fired was dropped: the trigger went off 4 frames early for Ragna (script 25), and an action
+would have waited 19 frames for Jin (script 48).
+
+- Both states run one handler, `FUN_005BFF10` (the air flag only picks the entry animation).
+  Its per-frame branch (phase 3, 0x5C01A3) is `mov eax,1Dh; sub eax,[ebx+160h]; push eax;
+  call [edx+830h]`: the current sprite's length is set to 29 - actionTime, the same vtable call
+  the roll uses for its 25. So the state lasts 29 frames for every character, whatever the
+  script, and the dummy acts on frame 30. It enables no move (no cancel bits) before that.
+- Measured on copy H with a probe of both players' states: ground and air, 29 frames for Ragna
+  (scripts 25 / 23), Jin (48 / 35), Noel (24) and Tager. With the rule fixed, a 5C (j.C in the
+  air) action set on the trigger started on frame 30 of the reject, every time.
+- The "29" the old code compared `timeAfterTechIsPerformed` with was therefore the right number,
+  but that field (+0x5778) is not a tech timer: `Combo_End` sets it to 1 and `FUN_005CA520`
+  counts it up, so it is "frames since the last combo ended".
+
+Who enters the state (what makes the trigger "the dummy techs" and nothing else): only the
+side being thrown. In the being-thrown state `CmnActLockWait`, the per-frame move check calls `FUN_005B8260`, which moves its
+owner to LockReject when the tech window (+0x5174 > 0) is open and either the throw input
+(+0x260 bit 0x10000 / +0x5AB4) or the training dummy's auto-tech flag
+(`FUN_006D0490()+0x1B5E0`, set from `TRI_ThrowReject` by `FUN_006CD070`) is on. LockReject's
+entry sets the character's +0x4BB, which makes its push a hit that `Hit_Process` turns into the
+`ef_nagenuke` / `107_throw_comeout` effect on the thrower, and knocks the thrower out of
+`ThrowExe` into `CmnActGuardBreakStand` / `CmnActGuardBreakAir`. So:
+
+| Case (probe log, Ragna vs Ragna/Jin/Noel/Tager) | Dummy states | Fires |
+|---|---|---|
+| Player throws, dummy techs (ground) | LockWait -> LockReject (same frame) | once, frame 30 |
+| Player air-throws, dummy techs | LockWait -> AirLockReject | once, frame 30 |
+| Both throw on the same frame | P1 wins, the dummy goes LockWait -> LockReject: it is thrown and techs | once |
+| Dummy throws, player techs | NmlAtkThrow -> ThrowExe -> GuardBreakStand | no |
+| Throw whiffs (ground, or air too far) | nothing | no |
+| Throw lands, no tech | LockWait -> VDownUpper ... | no |
+
+`TRI_CounterHit` on clears the dummy's auto-tech flag (`FUN_006CD070`), so the vanilla
+"throw tech" dummy setting does nothing while counter hit is forced.

@@ -454,14 +454,51 @@ float ImGui::HelpMarkerWidth()
 	return ImGui::CalcTextSize("(?)").x;
 }
 
+// While > 0, a help marker draws no "(?)": its text becomes the hover tooltip of the item drawn
+// just before it. The redesigned menu pages (LabUi::Scope) want the explanation on the control
+// itself instead of a row of markers, and this keeps every shared body that still calls
+// ShowHelpMarker working inside them unchanged.
+static int g_helpMarkersAsHover = 0;
+
+void ImGui::PushHelpMarkersAsHover() { ++g_helpMarkersAsHover; }
+void ImGui::PopHelpMarkersAsHover() { if (g_helpMarkersAsHover > 0) --g_helpMarkersAsHover; }
+int ImGui::SuspendHelpMarkersAsHover() { const int n = g_helpMarkersAsHover; g_helpMarkersAsHover = 0; return n; }
+void ImGui::ResumeHelpMarkersAsHover(int previous) { g_helpMarkersAsHover = previous; }
+
+static void HelpMarkerAsHover(const char* desc)
+{
+	if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay | ImGuiHoveredFlags_AllowWhenDisabled))
+	{
+		ImGui::BeginTooltip();
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+		ImGui::TextUnformatted(desc);
+		ImGui::PopTextWrapPos();
+		ImGui::EndTooltip();
+	}
+}
+
 void ImGui::ShowHelpMarkerSameLine(const char* desc)
 {
+	if (g_helpMarkersAsHover > 0)
+	{
+		HelpMarkerAsHover(desc);
+		return;
+	}
 	ImGui::SameLineOrWrap(ImGui::HelpMarkerWidth());
 	ImGui::ShowHelpMarker(desc);
 }
 
 void ImGui::ShowHelpMarker(const char* desc)
 {
+	if (g_helpMarkersAsHover > 0)
+	{
+		HelpMarkerAsHover(desc);
+		// The caller may have put us on the line of the item before (SameLine, then the
+		// marker); without a marker the next item would land there too.
+		if (ImGui::GetCurrentWindow()->DC.IsSameLine)
+			ImGui::Dummy(ImVec2(0.0f, 0.0f));
+		return;
+	}
 	ImGui::TextDisabled("(?)");
 	// DelayNormal (1.89+): tooltips no longer fire the instant the cursor crosses a marker,
 	// so sweeping the mouse over a dense settings panel stops flashing popups everywhere.

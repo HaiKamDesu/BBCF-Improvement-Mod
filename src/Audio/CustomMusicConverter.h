@@ -104,6 +104,47 @@ using CustomMusicProgressCallback = std::function<void(int, int, const std::stri
 // in the file is applied first and this is added to it. Returns 0 for an untouched track.
 using CustomMusicGainLookup = std::function<float(const std::string&)>;
 
+// `extraPaths`: songs that live elsewhere (full UTF-8 paths; the Jukebox's songs kept where
+// the user has them, 2026-12-14). They convert like the folder's, keyed by their full path
+// (CustomTrackInfo::sourceName), and are never deleted by the mod.
 std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(
     const CustomMusicProgressCallback& progress = CustomMusicProgressCallback(),
-    const CustomMusicGainLookup& gainLookup = CustomMusicGainLookup());
+    const CustomMusicGainLookup& gainLookup = CustomMusicGainLookup(),
+    const std::vector<std::string>& extraPaths = std::vector<std::string>());
+
+// The wave-bank format conversions write now is WMA (the setting, or Auto with an encoder).
+bool ConverterWritesWma();
+// The format tag of a converted .pac's song (its wave bank's first entry): 0 PCM, 1 XMA, 2 ADPCM,
+// 3 WMA; -1 when it cannot be read.
+int PacWaveFormatTag(const std::string& pacPath);
+
+// Writes a playable .pac of MS-ADPCM audio (Audio/AdpcmCodec.h; whole blocks of
+// Adpcm::kBlockPerChannel * channels bytes) for music sharing. Built like a custom song (the
+// 000_btl_rg sound bank and cue, so MusicManager plays it in a match) with its wave bank
+// named `waveBankName`. Everything in the file but the audio bytes is the mod's own.
+bool WriteAdpcmPac(const std::string& outPacPath, const std::string& waveBankName,
+    const std::vector<unsigned char>& adpcm, unsigned int rate, unsigned int channels,
+    unsigned long long durationSamples, std::string* errorOut);
+// The same, under the sound bank of the shipped track at `originalPacPath` (its cue name and
+// authoring values kept byte for byte): plays wherever the game plays that track. The audio is
+// the file's tail (its last adpcm.size() bytes).
+bool WriteAdpcmReplacementPac(const std::string& originalPacPath, const std::string& outPacPath,
+    const std::vector<unsigned char>& adpcm, unsigned int rate, unsigned int channels,
+    unsigned long long durationSamples, std::string* errorOut);
+
+// ---- How much of a volume goes into the file (2026-12-20) ----------------------------------
+// A boost baked into a song already mastered near full scale is mostly held down by the
+// limiter (AudioDecode::ApplyGainDb) instead of getting louder, so it sounds quieter than the
+// live preview, which turns the game's music up. A conversion now bakes only what fits under
+// the limiter's ceiling untouched, and the rest is played: the Jukebox turns the game's music
+// up by it while that song plays (JukeboxLibrary, JukeboxPlayer::SetMusicOffsetDb).
+//
+// `roomDb` is how much of the user's gain a source takes before the limiter would touch it:
+// -(its peak) - 0.2 dB (the ceiling) - its ReplayGain tag. A cut is always baked whole.
+float BakeRoomDb(float peakDb, float tagGainDb);
+float BakedGainDb(float requestedDb, float roomDb);
+// The room each source file was measured at, kept beside the mod's settings
+// (BBCF_IM/music_headroom.ini) so a song converted in an earlier session is known too; an
+// entry is dropped when its file changed size or time. Thread-safe (converters run on workers).
+void RememberBakeRoom(const std::string& sourcePath, float roomDb);
+bool FindBakeRoom(const std::string& sourcePath, float& roomDb);

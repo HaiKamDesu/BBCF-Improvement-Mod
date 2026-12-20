@@ -6,7 +6,9 @@
 #include "Core/utils.h"
 #include "Game/PerformanceMonitor.h"
 #include "Network/RoomManager.h"
+#include "Overlay/Branding.h"
 #include "Overlay/imgui_utils.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -31,6 +33,12 @@ namespace
 
 	// The size while a corner is being dragged; written to settings.ini on release.
 	float g_dragSize = -1.0f;
+
+	// Move icons mode (button in the stats window): a screenshot of a match fills the screen
+	// and the four icons sit on it, unlocked, so they can be placed against the real HUD
+	// without being in a match. g_resetPositions puts them back on their first-use spots.
+	bool g_moveMode = false;
+	bool g_resetPositions = false;
 
 	struct SideData
 	{
@@ -181,7 +189,7 @@ namespace
 			return r;
 		}
 		const Report* measuredByOther = other.hasReport ? &other.report : nullptr;
-		const char* link = side.report.linkType == Link_WiFi ? "Wi-Fi" : (side.report.linkType == Link_Wired ? "Wired" : "");
+		const char* link = side.report.linkType == Link_WiFi ? "Wi-Fi" : (side.report.linkType == Link_Wired ? "Wired" : (side.report.linkType == Link_Vpn ? "VPN" : ""));
 		const std::string linkText = *link ? " (" + L(link) + ")" : "";
 		std::string numbers = FormatText(L("Ping %u ms, jitter %u ms").c_str(), (unsigned)side.report.pingMs, (unsigned)side.report.jitterMs);
 		if (measuredByOther)
@@ -372,6 +380,50 @@ namespace
 
 	enum IconKind { Icon_Pc, Icon_Net };
 
+	// The icon's shape for this player: a question mark for a player who cannot share numbers,
+	// else the PC, or the link (Wi-Fi, cable, or plain bars while the link type is unknown).
+	void DrawShape(ImDrawList* dl, IconKind kind, const SideData& data, ImVec2 p, float s, ImU32 color, ImU32 shadow)
+	{
+		if (CannotShare(data))
+			DrawQuestionMark(dl, p, s, color, shadow);
+		else if (kind == Icon_Pc)
+			DrawPc(dl, p, s, color, shadow);
+		else if (data.hasReport && data.report.linkType == Link_WiFi)
+			DrawWifi(dl, p, s, color, shadow);
+		else if (data.hasReport && data.report.linkType == Link_Wired)
+			DrawCable(dl, p, s, color, shadow);
+		else
+			DrawSignalBars(dl, p, s, color, shadow);
+	}
+
+	// The hover tooltip of one icon: whose, its state in its colour, the player's name, what it
+	// means, and a faint footer line (empty = none).
+	void IconTooltip(int side, IconKind kind, const SideData& data, const Rating& rating, const std::string& footer)
+	{
+		const std::string who = std::string(side == 0 ? "P1" : "P2") + (data.isLocal ? " (" + L("You") + ")" : "");
+		const std::string name = NameOf(data.steamId);
+		ImGui::BeginTooltip();
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
+		ImGui::TextUnformatted(who.c_str());
+		ImGui::SameLine(0.0f, 0.0f);
+		ImGui::TextUnformatted((" " + (kind == Icon_Pc ? L("PC State") : L("Connection State")) + ": ").c_str());
+		ImGui::SameLine(0.0f, 0.0f);
+		ImGui::TextColored(CannotShare(data) ? kDim : rating.color, "%s", rating.state.c_str());
+		if (!name.empty())
+			ImGui::TextDisabled("%s", name.c_str());
+		ImGui::Separator();
+		ImGui::TextUnformatted(rating.detail.c_str());
+		if (data.stale)
+			ImGui::TextDisabled("%s", L("(no update for a few seconds)").c_str());
+		if (!footer.empty())
+		{
+			ImGui::Spacing();
+			ImGui::TextDisabled("%s", footer.c_str());
+		}
+		ImGui::PopTextWrapPos();
+		ImGui::EndTooltip();
+	}
+
 	// One draggable icon window. The label says whose it is ("P1" or "P2"; the tooltip says which is you).
 	void DrawIconWindow(int side, IconKind kind, const SideData& data, const SideData& other, bool inMatch, bool locked)
 	{
@@ -381,7 +433,7 @@ namespace
 		// First-use spots: under each player's barrier gauge, PC then connection, mirrored.
 		// The connection icon starts one icon-plus-label further right.
 		const float x = io.DisplaySize.x * (side == 0 ? 0.172f : 0.800f) + (kind == Icon_Net ? s * 2.8f : 0.0f);
-		ImGui::SetNextWindowPos(ImVec2(x, io.DisplaySize.y * 0.165f), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowPos(ImVec2(x, io.DisplaySize.y * 0.165f), g_resetPositions ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
 
 		ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize |
 			ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse |
@@ -409,7 +461,6 @@ namespace
 		if (!ImGui::GetTopMostPopupModal())
 			ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
 
-		const bool unknownPlayer = CannotShare(data);
 		const Rating rating = kind == Icon_Pc ? RatePcSide(data, inMatch) : RateNetSide(data, other, inMatch);
 		const float alpha = data.stale ? 0.5f : 1.0f;
 		const ImU32 color = ToU32(rating.color, alpha);
@@ -425,16 +476,7 @@ namespace
 		ImGui::Dummy(ImVec2(contentMax.x - p.x, s));
 		ImDrawList* dl = ImGui::GetWindowDrawList();
 
-		if (unknownPlayer)
-			DrawQuestionMark(dl, p, s, color, shadow);
-		else if (kind == Icon_Pc)
-			DrawPc(dl, p, s, color, shadow);
-		else if (data.hasReport && data.report.linkType == Link_WiFi)
-			DrawWifi(dl, p, s, color, shadow);
-		else if (data.hasReport && data.report.linkType == Link_Wired)
-			DrawCable(dl, p, s, color, shadow);
-		else
-			DrawSignalBars(dl, p, s, color, shadow);
+		DrawShape(dl, kind, data, p, s, color, shadow);
 
 		const ImVec2 textPos(p.x + s + 3.0f, p.y + s - labelExtent.y);
 		dl->AddText(font, labelSize, ImVec2(textPos.x + 1.0f, textPos.y + 1.0f), shadow, label.c_str());
@@ -490,28 +532,87 @@ namespace
 			io.MouseDrawCursor = true;
 			if (!resizing)
 			{
-				const std::string who = std::string(side == 0 ? "P1" : "P2") + (data.isLocal ? " (" + L("You") + ")" : "");
-				const std::string name = NameOf(data.steamId);
-				ImGui::BeginTooltip();
-				ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
-				ImGui::TextUnformatted(who.c_str());
-				ImGui::SameLine(0.0f, 0.0f);
-				ImGui::TextUnformatted((" " + (kind == Icon_Pc ? L("PC State") : L("Connection State")) + ": ").c_str());
-				ImGui::SameLine(0.0f, 0.0f);
-				ImGui::TextColored(unknownPlayer ? kDim : rating.color, "%s", rating.state.c_str());
-				if (!name.empty())
-					ImGui::TextDisabled("%s", name.c_str());
-				ImGui::Separator();
-				ImGui::TextUnformatted(rating.detail.c_str());
-				if (data.stale)
-					ImGui::TextDisabled("%s", L("(no update for a few seconds)").c_str());
-				ImGui::Spacing();
-				ImGui::TextDisabled("%s", L(locked ? "Positions are locked (PC & connection stats window, Ctrl+F2)."
-					: "Drag to move, drag the corner to resize all four. Ctrl+F2 opens the full stats.").c_str());
-				ImGui::PopTextWrapPos();
-				ImGui::EndTooltip();
+				IconTooltip(side, kind, data, rating, L(locked ? "Positions are locked (PC & connection stats window, Ctrl+F2)."
+					: "Drag to move, drag the corner to resize all four. Ctrl+F2 opens the full stats."));
 			}
 		}
+		ImGui::End();
+	}
+}
+
+namespace
+{
+	// The full-screen picture, above every other mod window (the icons and the bar are brought
+	// in front of it afterwards). Clicks on it do nothing.
+	void DrawMoveBackdrop()
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+		const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+			ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing |
+			ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse;
+		ImGui::Begin("###ConnIconMoveBackdrop", nullptr, flags);
+		ImGui::PopStyleVar(3);
+		ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+		ImDrawList* dl = ImGui::GetWindowDrawList();
+		const Branding::Logo& shot = Branding::MatchBackdrop();
+		if (shot.IsValid())
+			dl->AddImage(shot.texture, ImVec2(0.0f, 0.0f), io.DisplaySize);
+		else
+			dl->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, IM_COL32(20, 24, 32, 255));
+		ImGui::End();
+	}
+
+	void DrawMoveBar()
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		// Low and centred: clear of both HUDs, between the two meter gauges.
+		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.86f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+		ImGui::SetNextWindowBgAlpha(0.97f);
+		const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize |
+			ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
+		LabUi::Scope look;   // the mod's own look (Kam 2026-12-16: this bar was the last old-style piece of the stats window)
+		const float em = LabUi::Em();
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+		ImGui::Begin("###ConnIconMoveBar", nullptr, flags);
+		ImGui::PopStyleVar();
+		ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+		{
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float s = 30.0f * em;
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+			draw->AddCircleFilled(ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), s * 0.5f, LabUi::Field(), 32);
+			LabUi::DrawIcon(draw, LabUi::Icon_Grid, ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), 14.0f * em, LabUi::Accent());
+			ImGui::Dummy(ImVec2(s, s));
+			ImGui::SameLine(0.0f, 10.0f * em);
+			ImGui::BeginGroup();
+			ImGui::TextUnformatted(L("Move icons").c_str());
+			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 330.0f * em);
+			LabUi::Hint(L("Drag an icon to move it, drag its corner to resize all four. This is a screenshot of a match: place them where they will sit over the real HUD.").c_str());
+			ImGui::PopTextWrapPos();
+			ImGui::EndGroup();
+		}
+		ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+		if (LabUi::IconTextButton("##conn_move_reset", LabUi::Icon_Reset, L("Reset positions").c_str()))
+			g_resetPositions = true;
+		LabUi::ItemTip(L("Puts the four icons back where they start, next to each player's HUD.").c_str());
+		ImGui::SameLine(0.0f, 6.0f * em);
+		if (LabUi::IconTextButton("##conn_move_size", LabUi::Icon_Refresh, L("Reset size").c_str()))
+		{
+			Settings::settingsIni.connectionIconsSize = 22;
+			Settings::changeSetting("ConnectionIconsSize", "22");
+		}
+		LabUi::ItemTip(L("Puts the icons' size back to the default.").c_str());
+		const std::string doneLabel = L("Done");
+		LabUi::SameLineRight(ImGui::CalcTextSize(doneLabel.c_str()).x + ImGui::CalcTextSize("Esc").x + 30.0f * em);
+		if (LabUi::Button(doneLabel.c_str(), true) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+			g_moveMode = false;
+		ImGui::SameLine(0.0f, 6.0f * em);
+		LabUi::KeyTag("Esc");
 		ImGui::End();
 	}
 }
@@ -519,12 +620,35 @@ namespace
 void DrawConnectionIconsStandalone(bool modMenuOpen)
 {
 	if (!Settings::settingsIni.connectionIcons)
+	{
+		g_moveMode = false;
 		return;
+	}
+
+	if (g_moveMode)
+	{
+		// Neither the match nor the lock matters here: preview icons, always movable.
+		SideData preview[2];
+		GatherSides(preview);
+		ImGui::GetIO().MouseDrawCursor = true;
+		DrawMoveBackdrop();
+		for (int side = 0; side < 2; ++side)
+		{
+			DrawIconWindow(side, Icon_Pc, preview[side], preview[1 - side], false, false);
+			DrawIconWindow(side, Icon_Net, preview[side], preview[1 - side], false, false);
+		}
+		g_resetPositions = false;
+		DrawMoveBar();
+		return;
+	}
 
 	SideData sides[2];
 	const bool inMatch = GatherSides(sides);
 	const bool hudHidden = g_gameVals.pIsHUDHidden && (*g_gameVals.pIsHUDHidden & 1) != 0;
-	if (!((inMatch && !hudHidden) || modMenuOpen))
+	// Only in online matches (2026-12-14: grey placeholder icons used to appear whenever the
+	// mod menu was open, which was just noise). "Move icons" places them outside a match.
+	(void)modMenuOpen;
+	if (!inMatch || hudHidden)
 		return;
 
 	// Keeps the other side sending its numbers while the icons are up (the route check stays
@@ -542,18 +666,58 @@ void DrawConnectionIconsStandalone(bool modMenuOpen)
 
 void DrawConnectionIconsControls()
 {
-	if (ImGui::Checkbox((L("Show connection icons on screen") + "##conn_icons").c_str(), &Settings::settingsIni.connectionIcons))
-		Settings::changeSetting("ConnectionIcons", Settings::settingsIni.connectionIcons ? "1" : "0");
-	ImGui::ShowHelpMarkerSameLine(L("During online matches, a small PC icon and a connection icon (Wi-Fi or cable) for each player stay on screen: green is fine, orange is borderline, red is the cause of lag, grey is unknown, a question mark is a player without the mod. Hover one for its state. While the mod menu (F1) is open they show anywhere: drag one to move it, drag its corner to resize all four.").c_str());
+	// Switch rows like the Online page's, so they wrap with the window instead of running off it.
+	const float em = LabUi::Em();
+	bool shown = Settings::settingsIni.connectionIcons;
+	if (LabUi::OptionSwitch("##conn_icons", &shown, L("Icons on screen").c_str(), L("a PC and a connection icon per player").c_str(),
+			L("During online matches, a small PC icon and a connection icon (Wi-Fi or cable) for each player stay on screen: green is fine, orange is borderline, red is the cause of lag, grey is unknown, a question mark is a player without the mod. Hover one for its state.").c_str()))
+	{
+		Settings::settingsIni.connectionIcons = shown;
+		Settings::changeSetting("ConnectionIcons", shown ? "1" : "0");
+	}
 	if (!Settings::settingsIni.connectionIcons)
 		return;
-	ImGui::SameLine();
-	if (ImGui::Checkbox((L("Lock positions") + "##conn_icons_lock").c_str(), &Settings::settingsIni.connectionIconsLocked))
-		Settings::changeSetting("ConnectionIconsLocked", Settings::settingsIni.connectionIconsLocked ? "1" : "0");
-	ImGui::SameLine();
-	if (ImGui::SmallButton((L("Reset size") + "##conn_icons_size").c_str()))
+	bool locked = Settings::settingsIni.connectionIconsLocked;
+	if (LabUi::OptionSwitch("##conn_icons_lock", &locked, L("Lock them").c_str(), L("so a click in a match never moves them").c_str(),
+			L("Unlocked, an icon can be dragged during a match while the mod menu is open, and dragging its corner resizes all four.").c_str()))
+	{
+		Settings::settingsIni.connectionIconsLocked = locked;
+		Settings::changeSetting("ConnectionIconsLocked", locked ? "1" : "0");
+	}
+	if (LabUi::Button(L("Move icons").c_str()))
+		g_moveMode = true;
+	LabUi::ItemTip(L("Shows a screenshot of a match with the four icons on it, so they can be placed against the game's HUD without being in a match.").c_str());
+	ImGui::SameLine(0.0f, 6.0f * em);
+	if (LabUi::Button(L("Reset size").c_str()))
 	{
 		Settings::settingsIni.connectionIconsSize = 22;
 		Settings::changeSetting("ConnectionIconsSize", "22");
 	}
+	LabUi::ItemTip(L("Puts the icons back to their first size.").c_str());
+}
+
+bool DrawConnectionIconsInline(int side, float size)
+{
+	SideData sides[2];
+	if (side < 0 || side > 1 || !GatherSides(sides))
+		return false;
+	// Keeps the other side sending its numbers while the icons are up, as the HUD icons do.
+	NoteWidgetsVisible();
+	const SideData& data = sides[side];
+	const float alpha = data.stale ? 0.5f : 1.0f;
+	const ImU32 shadow = IM_COL32(0, 0, 0, (int)(170 * alpha));
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	for (int k = 0; k < 2; ++k)
+	{
+		const IconKind kind = k == 0 ? Icon_Pc : Icon_Net;
+		if (k)
+			ImGui::SameLine(0.0f, size * 0.3f);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		ImGui::Dummy(ImVec2(size, size));
+		const Rating rating = kind == Icon_Pc ? RatePcSide(data, true) : RateNetSide(data, sides[1 - side], true);
+		DrawShape(dl, kind, data, p, size, ToU32(rating.color, alpha), shadow);
+		if (ImGui::IsItemHovered())
+			IconTooltip(side, kind, data, rating, std::string());
+	}
+	return true;
 }

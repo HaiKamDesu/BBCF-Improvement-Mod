@@ -189,7 +189,7 @@ panel this replaced; they are copied verbatim, comments included.
 | Block Gap | `blockstun == 1` and a Guard state — its last frame, so the action lands on the first actionable one |
 | On Block | rising edge of `blockstun > 0` |
 | On Hit | `hitstun > 0` as a **level**, latched once per combo, refused while bursting or teching |
-| Throw Tech | `timeAfterTechIsPerformed == 29` in a `LockReject` state |
+| Throw Tech | the dummy entered `CmnActLockReject` / `CmnActAirLockReject` (only the side that techs does); fires for its first actionable frame, 30, the state being 29 frames for everyone (docs/Research/TriggerTimingInvestigation.md, "Throw tech correction") |
 | On Hotkey / On Loop | you press the key |
 
 Two subtleties that are easy to undo by accident:

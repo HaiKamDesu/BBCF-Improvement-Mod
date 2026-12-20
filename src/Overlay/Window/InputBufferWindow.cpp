@@ -5,38 +5,52 @@
 #include "Game/Player.h"
 #include "Overlay/fonts.h"
 
-#define GREEN ImVec4(0.0f, 1.0f, 0.0f, 1.0f)
-void InputBufferWindow::draw_right_side_buffers(CharData* player_data) {
-	//if (g_interfaces.player2.GetData()->buffer_R_236) {
-	//	ImGui::TextColored(GREEN,"%x R_236 : %d", &(player_data->buffer_R_236), player_data->buffer_R_236);
-	//}
-	for (auto &pair: input_buffer_map_right ) {
-		//removes the side prefix, only allow for side prefix when both are on at the same time
-		auto fmt_str = pair.first.c_str();
-		auto addr = pair.second;
-		if (*addr) {
-			ImGui::TextColored(GREEN, fmt_str+2,  *addr);
-		}
-		else {
-			ImGui::TextDisabled(fmt_str+2,  *addr);
+#include "Core/Localization.h"
+#include "Overlay/Widget/LabUi.h"
+
+#include <algorithm>
+
+// The mod's look (2026-12-16 restyle): one row per motion, its name and the frames it has left;
+// a live one is tinted green with its count in green, the rest stay faint, so the motions being
+// held light up down the list as they are input.
+namespace
+{
+	void DrawBufferRows(const std::vector<std::pair<std::string, int8_t*>>& rows)
+	{
+		const float em = LabUi::Em();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const float w = ImGui::GetContentRegionAvail().x;
+		const float h = ImGui::GetTextLineHeight() + 4.0f * em;
+		for (const auto& pair : rows)
+		{
+			// "L_236 : %d" -> "236": the side prefix and the format are the map's, not the name.
+			std::string name = pair.first.size() > 2 ? pair.first.substr(2) : pair.first;
+			const size_t colon = name.find(" : ");
+			if (colon != std::string::npos)
+				name.resize(colon);
+			const int value = *pair.second;
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			if (value)
+				draw->AddRectFilled(p, ImVec2(p.x + w, p.y + h), LabUi::Good(0.18f), 4.0f * em);
+			const float ty = p.y + 2.0f * em;
+			LabUi::TextEllipsis(draw, ImVec2(p.x + 6.0f * em, ty), p.x + w - 34.0f * em, name.c_str(), value ? LabUi::Text() : LabUi::Faint());
+			char count[16];
+			snprintf(count, sizeof(count), "%d", value);
+			const float cw = ImGui::CalcTextSize(count).x;
+			draw->AddText(ImVec2(p.x + w - 6.0f * em - cw, ty), value ? LabUi::Good() : LabUi::Faint(0.6f), count);
+			ImGui::Dummy(ImVec2(w, h));
 		}
 	}
 }
 
+void InputBufferWindow::draw_right_side_buffers(CharData* player_data) {
+	(void)player_data;
+	DrawBufferRows(input_buffer_map_right);
+}
+
 void InputBufferWindow::draw_left_side_buffers(CharData* player_data) {
-	//if (g_interfaces.player2.GetData()->buffer_L_236) {
-	//	ImGui::Text("%x L_236 : %d", &(player_data->buffer_L_236), player_data->buffer_L_236);
-	//}
-	for (auto& pair : input_buffer_map_left) {
-		auto fmt_str = pair.first.c_str();
-		auto addr = pair.second;
-		if (*addr) {
-			ImGui::TextColored(GREEN, fmt_str+2, *addr);
-		}
-		else {
-			ImGui::TextDisabled(fmt_str+2, *addr);
-		}
-	}
+	(void)player_data;
+	DrawBufferRows(input_buffer_map_left);
 }
 void InputBufferWindow::draw_active_buffers(CharData* player_data) {
 	if (player_data->facingLeft == 0) {
@@ -47,6 +61,17 @@ void InputBufferWindow::draw_active_buffers(CharData* player_data) {
 		
 	}
     return;
+}
+
+// Side by side the first time (P1 left of P2), solid enough to read over the game, and no
+// narrower than its longest motion name.
+void InputBufferWindow::BeforeDraw()
+{
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowPos(ImVec2((player_number == 1 ? 40.0f : 270.0f) * em, 120.0f * em), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(210.0f * em, 560.0f * em), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSizeConstraints(ImVec2(230.0f * em, 160.0f * em), ImVec2(FLT_MAX, FLT_MAX));
+	ImGui::SetNextWindowBgAlpha(0.92f);
 }
 
 void InputBufferWindow::Draw()
@@ -63,6 +88,7 @@ void InputBufferWindow::Draw()
     if (g_interfaces.player2.IsCharDataNullPtr() || g_interfaces.player1.IsCharDataNullPtr()) {
 		InputBufferWindow::input_buffer_map_left = {};
 		InputBufferWindow::input_buffer_map_right = {};
+		m_mapsBuiltFor = nullptr;
 
         return;
    }
@@ -73,19 +99,40 @@ void InputBufferWindow::Draw()
 	else {
 		player = g_interfaces.player2.GetData();
 	}
-	if (InputBufferWindow::input_buffer_map_left.empty() ||
+	// The maps hold pointers into this character's data. The character is rebuilt for every
+	// match, and the window is not drawn while it is closed, so it can miss the in-between
+	// frames where the character is gone: rebuild whenever the character is a different one.
+	// (Reopening it after leaving training and coming back read the old match's memory and
+	// crashed, 2026-12-13.)
+	if (player != m_mapsBuiltFor ||
+		InputBufferWindow::input_buffer_map_left.empty() ||
 		InputBufferWindow::input_buffer_map_right.empty()) {
 
 		initialize_buffer_maps(player);
+		m_mapsBuiltFor = player;
 	}
-	draw_active_buffers(player);
-	if (ImGui::Button(" + ")) {
-		ImGui::SetWindowFontScale(1.5f);
-	}
-	ImGui::SameLine();
-	if (ImGui::Button(" - ")) {
+	LabUi::Scope look;
+	const float em = LabUi::Em();
+	// The bar: which side's motions these are (they are read for the way the player faces),
+	// and the text size.
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextDisabled("%s", player->facingLeft == 0 ? L("Facing right").c_str() : L("Facing left").c_str());
+	LabUi::ItemTip(L("The game keeps a timer per motion (66, 236, 623...) for each facing; these are the ones for the way this player faces now. A number above 0 is how many more frames the motion counts as input.").c_str());
+	const float bw = ImGui::GetFrameHeight();
+	LabUi::SameLineRight(bw * 2.0f + 4.0f * em);
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, ImGui::GetStyle().FramePadding.y));
+	if (ImGui::Button("A-", ImVec2(bw, 0.0f))) {
 		ImGui::SetWindowFontScale(1.0f);
 	}
+	LabUi::ItemTip(L("Normal text size").c_str());
+	ImGui::SameLine(0.0f, 4.0f * em);
+	if (ImGui::Button("A+", ImVec2(bw, 0.0f))) {
+		ImGui::SetWindowFontScale(1.5f);
+	}
+	LabUi::ItemTip(L("Larger text").c_str());
+	ImGui::PopStyleVar();
+	ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
+	draw_active_buffers(player);
 	//if (fontAtlas->Fonts.size() > 1) {
 	//	ImGui::PopFont();
 	//}

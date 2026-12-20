@@ -19,6 +19,9 @@ public:
 	bool IsIMPacket(Packet* packet);
 
 private:
+	void RecvTaggedPacket(Packet* packet);
+	// The sender (by room slot and Steam ID) is a known mod user whose acknowledge had `cap`.
+	bool SenderHasCap(const Packet* packet, uint16_t cap) const;
 
 	SteamNetworkingWrapper* m_pSteamNetworking;
 	CSteamID m_steamID;

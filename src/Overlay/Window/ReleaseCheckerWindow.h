@@ -26,6 +26,8 @@ private:
 	void StartFetch(bool forceRefresh = false);
 	void DrawRelease(const Updater::GitHubRelease& release, size_t idx,
 		bool isCurrent, int versionCmp, bool coordinatorBusy);
+	// One release in the list on the left; returns true when it is clicked (picked).
+	bool DrawReleaseRow(const Updater::GitHubRelease& release, size_t idx, bool selected, int standing);
 
 	static DWORD WINAPI FetchThreadProc(LPVOID param);
 	void FetchThread();
@@ -40,4 +42,7 @@ private:
 	bool m_openManualPopup = false;
 	std::string m_manualPopupUrl;
 	std::string m_manualPopupTag;
+
+	// The release shown on the right (its tag, so a refresh keeps it); empty = pick one.
+	std::string m_selectedTag;
 };

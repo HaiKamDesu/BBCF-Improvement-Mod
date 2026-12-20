@@ -63,6 +63,11 @@ namespace
 	// incidents, so the numbers can be checked against reality: it must read
 	// ~60fps with a ~16.7ms median on a healthy machine.
 	constexpr ULONGLONG kRateSummaryIntervalMs = 30 * 1000;
+	// The boot: a line a second for the first minute of frames, so a slow start (the "few
+	// seconds at 2 fps" reports) shows which second and which screen it was.
+	constexpr ULONGLONG kBootRateIntervalMs = 1000;
+	constexpr ULONGLONG kBootRatePeriodMs = 60 * 1000;
+	ULONGLONG g_rateFirstFrameMs = 0;
 	ULONGLONG g_rateWindowStartMs = 0;
 	unsigned long long g_rateFrameCount = 0;
 	double g_rateTotalMs = 0.0;
@@ -266,7 +271,9 @@ namespace
 			if (g_rateWindowStartMs == 0)
 			{
 				g_rateWindowStartMs = nowTickMs;
+				g_rateFirstFrameMs = nowTickMs;
 			}
+			const bool booting = nowTickMs - g_rateFirstFrameMs < kBootRatePeriodMs;
 
 			++g_rateFrameCount;
 			g_rateTotalMs += frameGapMs;
@@ -280,7 +287,7 @@ namespace
 			const bool abActive = Settings::settingsIni.overlayAbTestSeconds > 0;
 			const bool armOn = !OverlayAbSkipActive();
 			const bool armFlipped = abActive && (armOn != g_rateArmOn);
-			const bool windowElapsed = (nowTickMs - g_rateWindowStartMs) >= kRateSummaryIntervalMs;
+			const bool windowElapsed = (nowTickMs - g_rateWindowStartMs) >= (booting ? kBootRateIntervalMs : kRateSummaryIntervalMs);
 
 			if ((abActive && armFlipped && g_rateFrameCount > 0) || (!abActive && windowElapsed))
 			{
@@ -290,8 +297,9 @@ namespace
 
 				char rateLine[400];
 				sprintf_s(rateLine,
-					"[FrameRate]%s %llu frames in %.1fs = %.1f fps (avg %.1fms, best %.1fms, worst %.1fms, %llu frames over 33ms) state=%d\n",
+					"[FrameRate]%s%s %llu frames in %.1fs = %.1f fps (avg %.1fms, best %.1fms, worst %.1fms, %llu frames over 33ms) state=%d\n",
 					abActive ? (g_rateArmOn ? " [overlay ON ]" : " [overlay OFF]") : "",
+					booting ? " [boot]" : "",
 					g_rateFrameCount, windowSec,
 					windowSec > 0.0 ? g_rateFrameCount / windowSec : 0.0,
 					avgMs, g_rateBestMs, g_rateWorstMs, g_rateOver33, gameState);

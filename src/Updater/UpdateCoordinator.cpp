@@ -8,9 +8,10 @@
 #include "Core/GameBuildGuard.h"
 #include "Core/info.h"
 #include "Core/Localization.h"
-#include "Core/RuntimePlatform.h"
 #include "Core/Settings.h"
 #include "Core/logger.h"
+#include "Network/TestLink.h"
+#include "Overlay/Widget/LabUi.h"
 #include "Overlay/WindowContainer/WindowContainer.h"
 #include "Overlay/WindowContainer/WindowType.h"
 #include "Overlay/WindowManager.h"
@@ -76,17 +77,6 @@ namespace Updater
 		if (MOD_FORCE_DISABLE_UPDATE_CHECK || !Settings::settingsIni.checkupdates)
 			return;
 
-		if (IsWineOrProton())
-		{
-			EnterCriticalSection(&m_lock);
-			m_snapshot.state = UpdateUiState_Idle;
-			m_snapshot.statusText = "Update checks are disabled under Wine/Proton.";
-			m_snapshot.autoApplySupported = false;
-			m_snapshot.autoApplyDisabledReason = "Auto-update is disabled under Wine/Proton. Open GitHub releases manually.";
-			LeaveCriticalSection(&m_lock);
-			LOG(2, "Update check skipped under Wine/Proton.\n");
-			return;
-		}
 
 		EnterCriticalSection(&m_lock);
 		if (m_checkStarted)
@@ -161,6 +151,55 @@ namespace Updater
 
 	void UpdateCoordinator::DrawMainMenuUpdateReminder()
 	{
+		// Test copies only: "update.fake" pretends a newer release exists, so the reminder and
+		// the announcement can be looked at. Arguments: nothing = available, a number = an
+		// install that far along, "error" = a failed install, "off" = back to no update.
+		// Inert: m_hasUpdate stays false, so Update and Skip do nothing.
+		static bool s_devCommands = false;
+		if (!s_devCommands && TestLink::Active())
+		{
+			s_devCommands = true;
+			TestLink::RegisterCommand("update.fake", [this](const std::string& args) {
+				EnterCriticalSection(&m_lock);
+				if (args == "off")
+				{
+					m_snapshot = UpdateUiSnapshot();
+					m_progressPercent = 0;
+					LeaveCriticalSection(&m_lock);
+					return;
+				}
+				m_snapshot.hasUpdate = true;
+				m_snapshot.skipped = false;
+				m_snapshot.autoApplySupported = true;
+				m_snapshot.tag = "v9.1";
+				m_snapshot.version = "9.1";
+				m_snapshot.name = "v9.1";
+				m_snapshot.errorText.clear();
+				m_snapshot.statusText.clear();
+				GitHubRelease release;
+				release.tagName = "v9.1";
+				release.name = "BBCF Improvement Mod v9.1";
+				release.publishedAt = "2026-12-20T18:30:00Z";
+				release.htmlUrl = "https://github.com/";
+				release.body = "## What's new\n\n- A test release, made up so the update window can be looked at.\n"
+					"- **Bold** text, `code` and a [link](https://github.com/).\n\n## Fixes\n\n- Nothing was actually fixed.\n";
+				m_snapshot.releaseNotes.assign(1, release);
+				m_snapshot.state = UpdateUiState_Available;
+				if (args == "error")
+				{
+					m_snapshot.state = UpdateUiState_Error;
+					m_snapshot.errorText = "Could not download the update package: the connection was closed.";
+				}
+				else if (!args.empty())
+				{
+					m_snapshot.state = UpdateUiState_Downloading;
+					m_snapshot.statusText = "Downloading update package...";
+					m_progressPercent = atoi(args.c_str());
+				}
+				LeaveCriticalSection(&m_lock);
+			});
+		}
+
 		UpdateUiSnapshot snapshot = GetSnapshot();
 		const bool forced = !snapshot.hasUpdate && kForceShowUpdateReminder;
 		if (!snapshot.hasUpdate && !forced)
@@ -178,18 +217,34 @@ namespace Updater
 		const std::string format = L("Update IM to %s");
 		std::snprintf(text, sizeof(text), format.c_str(), snapshot.tag.c_str());
 
-		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.24f, 1.00f));
-		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.62f, 0.32f, 1.00f));
-		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.12f, 0.38f, 0.19f, 1.00f));
-		const bool clicked = ImGui::Button(text);
-		ImGui::PopStyleColor(3);
-
-		if (ImGui::IsItemHovered())
+		// In the footer's look (the row after it is drawn in LabUi too): a green pill with a
+		// download arrow, the same height as the footer's buttons, and the rest of the footer
+		// carries on beside it rather than on a line of its own.
+		bool clicked = false;
 		{
+			LabUi::Scope look;
+			const float em = LabUi::Em();
+			const float h = ImGui::GetFrameHeight();
+			const float iconW = 14.0f * em;
+			const ImVec2 textSize = ImGui::CalcTextSize(text);
+			const ImVec2 size(9.0f * em + iconW + 6.0f * em + textSize.x + 11.0f * em, h);
+			const ImVec2 pos = ImGui::GetCursorScreenPos();
+			clicked = ImGui::InvisibleButton("##update_reminder", size);
+			const bool hovered = ImGui::IsItemHovered();
+			const bool held = ImGui::IsItemActive();
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+			draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), LabUi::Good(held ? 0.7f : hovered ? 1.0f : 0.85f), h * 0.5f);
+			const ImU32 fg = IM_COL32(255, 255, 255, 255);
+			LabUi::DrawIcon(draw, LabUi::Icon_Download, ImVec2(pos.x + 9.0f * em + iconW * 0.5f, pos.y + h * 0.5f), iconW, fg);
+			draw->AddText(ImVec2(pos.x + 9.0f * em + iconW + 6.0f * em, pos.y + (h - textSize.y) * 0.5f), fg, text);
+			if (hovered)
+				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
 			char tooltip[256] = {};
 			const std::string tooltipFormat = L("You are running %s. Click to see what is in the new release and install it.");
 			std::snprintf(tooltip, sizeof(tooltip), tooltipFormat.c_str(), MOD_VERSION);
-			ImGui::SetTooltip("%s", tooltip);
+			LabUi::ItemTip(tooltip);
+			ImGui::SameLine(0.0f, 6.0f * em);
 		}
 
 		if (clicked && forced)

@@ -1,6 +1,10 @@
 #pragma once
 
-// Puts BBCF_IM_4GB.exe into the same NVIDIA driver profile as BBCF.exe (4 GB mode, LaaRedirect.h).
+// Versions before 9.0 ran 4 GB mode from a copy of the game, BBCF_IM_4GB.exe, and put it into the
+// same NVIDIA driver profile as BBCF.exe. 4 GB mode now sets the flag in BBCF.exe itself
+// (LaaExe.h), so only Remove is still used: it takes the old copy's entry out again.
+//
+// What Sync did:
 //
 // The driver matches profiles by exe name. NVIDIA's own profile for the game ("BlazBlue
 // Centralfiction") only turns on the dedicated GPU for Optimus laptops, which BBCF.exe's

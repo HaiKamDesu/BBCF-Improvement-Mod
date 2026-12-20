@@ -59,9 +59,14 @@ namespace
 	std::atomic<LONGLONG> g_lastHeartbeatQpc{ 0 };
 	std::atomic<uint64_t> g_frameSeq{ 0 };
 
+	// A Replay AI worker copy (BBCF_IM_WORKER) is headless and runs frames of hundreds of fast-forward
+	// ticks on purpose: a "stall" there is the work itself, and sampling it suspended the game thread
+	// on every frame. While any copy builds a bot (SetQuiet) the same holds.
+	std::atomic<bool> g_quiet{ false };
+
 	bool IsEnabled()
 	{
-		return Settings::settingsIni.logFrameStalls;
+		return Settings::settingsIni.logFrameStalls && GetEnvironmentVariableW(L"BBCF_IM_WORKER", nullptr, 0) == 0;
 	}
 
 	double ToMs(LONGLONG ticks)
@@ -100,6 +105,8 @@ namespace
 	std::vector<ModuleRange> g_modules;
 	uintptr_t g_selfBase = 0;
 	uintptr_t g_selfEnd = 0;
+	uintptr_t g_gameBase = 0;
+	uintptr_t g_gameEnd = 0;
 
 	void RefreshModuleTable()
 	{
@@ -152,6 +159,19 @@ namespace
 
 		g_selfBase = reinterpret_cast<uintptr_t>(hSelf);
 		g_selfEnd = g_selfBase + nt->OptionalHeader.SizeOfImage;
+
+		const HMODULE hGame = GetModuleHandleW(nullptr);
+		const IMAGE_DOS_HEADER* const gameDos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hGame);
+		if (hGame && gameDos->e_magic == IMAGE_DOS_SIGNATURE)
+		{
+			const IMAGE_NT_HEADERS* const gameNt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+				reinterpret_cast<const BYTE*>(hGame) + gameDos->e_lfanew);
+			if (gameNt->Signature == IMAGE_NT_SIGNATURE)
+			{
+				g_gameBase = reinterpret_cast<uintptr_t>(hGame);
+				g_gameEnd = g_gameBase + gameNt->OptionalHeader.SizeOfImage;
+			}
+		}
 	}
 
 	const ModuleRange* FindModule(uintptr_t address)
@@ -246,6 +266,15 @@ namespace
 		// First non-glue module found walking up the stack: the best available
 		// answer to "who made the call that is currently blocked".
 		const ModuleRange* blamedCaller = nullptr;
+		// The first few addresses inside our own DLL on the stack, as offsets from its base
+		// (0 = none): which of our functions the stall is in, to look up in the build's .pdb.
+		// Module names alone could not tell a 15 s stall on the Ghost Bots page apart (2026-11-22).
+		uint32_t selfRva[3] = {};
+		// The same for BBCF.exe, as RVAs (BBCF.exe+0x...; the game's VA is 0x400000 + RVA).
+		// "called by: BBCF.exe 100%" alone could not say where the game waited for 45 s after
+		// the headset was unplugged (2026-12-20 16:45, main menu): the first of these names the
+		// function that made the blocking call, the rest its callers (raw scan: expect strays).
+		uint32_t gameRva[4] = {};
 	};
 
 	// Suspends the render thread just long enough to read its instruction
@@ -311,6 +340,22 @@ namespace
 			if (g_selfBase && candidate >= g_selfBase && candidate < g_selfEnd)
 			{
 				out.modInCallPath = true;
+				for (uint32_t& rva : out.selfRva)
+					if (!rva)
+					{
+						rva = (uint32_t)(candidate - g_selfBase);
+						break;
+					}
+			}
+
+			if (g_gameBase && candidate >= g_gameBase && candidate < g_gameEnd)
+			{
+				for (uint32_t& rva : out.gameRva)
+					if (!rva)
+					{
+						rva = (uint32_t)(candidate - g_gameBase);
+						break;
+					}
 			}
 
 			if (out.blamedCaller == nullptr)
@@ -386,6 +431,33 @@ namespace
 		std::sort(ipCounts.begin(), ipCounts.end(), byCount);
 		std::sort(callerCounts.begin(), callerCounts.end(), byCount);
 
+		// Innermost addresses in our DLL and in the game, most common first.
+		const auto topRvas = [&samples](bool game)
+		{
+			std::vector<std::pair<uint32_t, int>> rvas;
+			for (const StallSample& sample : samples)
+			{
+				const uint32_t* const list = game ? sample.gameRva : sample.selfRva;
+				const size_t n = game ? _countof(sample.gameRva) : _countof(sample.selfRva);
+				for (size_t i = 0; i < n && list[i]; ++i)
+				{
+					const uint32_t rva = list[i];
+					auto it = std::find_if(rvas.begin(), rvas.end(), [rva](const std::pair<uint32_t, int>& r) { return r.first == rva; });
+					if (it != rvas.end()) ++it->second; else rvas.push_back({ rva, 1 });
+				}
+			}
+			std::sort(rvas.begin(), rvas.end(), [](const std::pair<uint32_t, int>& a, const std::pair<uint32_t, int>& b) { return a.second > b.second; });
+			std::string text;
+			for (size_t k = 0; k < rvas.size() && k < 8; ++k)
+			{
+				char part[32];
+				sprintf_s(part, "+0x%X=%d ", rvas[k].first, rvas[k].second);
+				text += part;
+			}
+			return text;
+		};
+		const std::string rvaList = topRvas(false);
+		const std::string gameRvaList = topRvas(true);
 		const std::string ipBreakdown = FormatCounts(ipCounts, samples.size());
 		const std::string callerBreakdown = FormatCounts(callerCounts, samples.size());
 
@@ -397,11 +469,13 @@ namespace
 			"[FrameStallWatchdog] stall ~%.1fms state=%d, %zu samples%s\n"
 			"    blocked in: %s\n"
 			"    called by:  %s\n"
-			"    BBCF-IM in call path: %d/%zu (%.0f%%)\n",
+			"    BBCF-IM in call path: %d/%zu (%.0f%%)\n"
+			"    BBCF-IM addresses (dinput8.dll+offset=samples): %s\n"
+			"    game addresses (BBCF.exe+offset=samples): %s\n",
 			durationMs, gameState, samples.size(), capped ? " (capped, still ongoing)" : "",
 			ipBreakdown.c_str(), callerBreakdown.c_str(),
 			modInCallPath, samples.size(),
-			100.0 * modInCallPath / static_cast<double>(samples.size()));
+			100.0 * modInCallPath / static_cast<double>(samples.size()), rvaList.c_str(), gameRvaList.c_str());
 
 		LOG(1, "%s", message);
 		AppendToIncidentFile(message);
@@ -480,7 +554,7 @@ namespace
 				// instead, so the filtering can happen while reading the log.
 				const double elapsedMs = ToMs(now.QuadPart - lastHeartbeat);
 				const ULONGLONG nowTickMs = GetTickCount64();
-				if (elapsedMs >= kStallArmThresholdMs && nowTickMs >= cooldownUntilTickMs)
+				if (elapsedMs >= kStallArmThresholdMs && nowTickMs >= cooldownUntilTickMs && !g_quiet.load(std::memory_order_relaxed))
 				{
 					HANDLE hThread;
 					{
@@ -686,4 +760,9 @@ void FrameStallWatchdog::Heartbeat()
 	QueryPerformanceCounter(&now);
 	g_lastHeartbeatQpc.store(now.QuadPart, std::memory_order_release);
 	g_frameSeq.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void FrameStallWatchdog::SetQuiet(bool quiet)
+{
+	g_quiet.store(quiet, std::memory_order_relaxed);
 }

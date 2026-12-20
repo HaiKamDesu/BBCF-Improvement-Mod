@@ -135,7 +135,7 @@ namespace PerformanceMonitor
 		uint16_t maxRecvGapMs;     // longest silence from the peer in the last 2 s
 		uint16_t sendQueue;        // local inputs the peer has not acknowledged
 		uint16_t rollbackFramesRecent; // sum of rollback depths in the last 2 s
-		uint8_t linkType;          // LinkType of the adapter carrying the match: 0 unknown, 1 wired, 2 Wi-Fi
+		uint8_t linkType;          // LinkType of the adapter carrying the match: 0 unknown, 1 wired, 2 Wi-Fi, 3 VPN
 		uint8_t reserved;
 		uint32_t resimLoadUs;      // fixed cost of one rollback (state load), fitted; resimFrameAvgUs is then the per-frame part
 		uint16_t relayPingMs;      // last mile: this side's ping to its nearest Valve relay, 0 = unknown
@@ -147,7 +147,9 @@ namespace PerformanceMonitor
 #pragma pack(pop)
 	static_assert(sizeof(Report) == 80, "PerformanceMonitor::Report is a wire format");
 
-	enum LinkType : uint8_t { Link_Unknown = 0, Link_Wired = 1, Link_WiFi = 2 };
+	// Sent to the peer as one byte; an older peer shows a value it does not know (Link_Vpn) as
+	// unknown.
+	enum LinkType : uint8_t { Link_Unknown = 0, Link_Wired = 1, Link_WiFi = 2, Link_Vpn = 3 };
 
 	// The route check from both sides' numbers. a and b are the two players' reports.
 	enum RouteState
@@ -268,6 +270,9 @@ namespace PerformanceMonitor
 	// Ping to this PC's nearest Valve relay, ms; 0 = not measured (yet, or unavailable).
 	int RelayPingMs();
 	uint64_t OpponentSteamId();
+	// Rollbacks since the match started and the frames they re-simulated (0 before the resim
+	// timing is installed). The bots' fight logs difference them per frame.
+	void RollbackTotals(uint32_t* rollbacks, uint32_t* resimFrames);
 
 	constexpr double kBudgetUs = 1000000.0 / 60.0;
 	double CapacityPercent(uint32_t frameUs);

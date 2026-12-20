@@ -5,6 +5,8 @@
 #include "Core/utils.h"
 #include "Overlay/imgui_utils.h"
 
+#include "Overlay/Widget/LabUi.h"
+
 #include "imgui.h"
 #include "imgui_internal.h"
 
@@ -24,7 +26,6 @@ namespace ControllerSettings
                         return;
                 }
 
-                ImGui::HorizontalSpacing();
                 bool overrideEnabled = controllerManager.IsOverrideEnabled();
                 if (steamInputLikely && overrideEnabled)
                 {
@@ -35,12 +36,10 @@ namespace ControllerSettings
                 {
                         ImGui::BeginDisabled();
                 }
-                if (ImGui::CheckboxWrapped(Messages.Local_Controller_Override(), &overrideEnabled))
+                if (LabUi::OptionSwitch("##local_override", &overrideEnabled, Messages.Local_Controller_Override(), "", Messages.Controller_override_help()))
                 {
                         controllerManager.SetOverrideEnabled(overrideEnabled);
                 }
-                ImGui::SameLine();
-ImGui::ShowHelpMarker(Messages.Controller_override_help());
 
                 bool showOverrideControls = overrideEnabled && !steamInputLikely;
 
@@ -54,8 +53,6 @@ ImGui::ShowHelpMarker(Messages.Controller_override_help());
                         return;
                 }
 
-                ImGui::VerticalSpacing(3);
-                ImGui::HorizontalSpacing();
                 const auto& devices = controllerManager.GetDevices();
                 if (devices.empty())
                 {
@@ -77,7 +74,11 @@ ImGui::ShowHelpMarker(Messages.Controller_override_help());
                                 }
                         }
 
-                        if (ImGui::BeginCombo(label, preview.c_str()))
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted(label);
+                        ImGui::SameLine(130.0f * LabUi::Em());
+                        ImGui::SetNextItemWidth(260.0f * LabUi::Em());
+                        if (ImGui::BeginCombo((std::string("##") + label).c_str(), preview.c_str()))
                         {
                                 for (const auto& device : devices)
                                 {
@@ -104,9 +105,9 @@ ImGui::ShowHelpMarker(Messages.Controller_override_help());
                                 ImGui::BeginDisabled();
                         }
 
-                        ImGui::SameLine();
+                        ImGui::SameLine(0.0f, 6.0f * LabUi::Em());
                         std::string testLabel = FormatText("%s##player%d", Messages.Test(), playerIndex + 1);
-                        if (ImGui::Button(testLabel.c_str()))
+                        if (LabUi::Button(testLabel.c_str()))
                         {
                                 controllerManager.OpenDeviceProperties(selection);
                         }
@@ -118,7 +119,6 @@ ImGui::ShowHelpMarker(Messages.Controller_override_help());
                         };
 
                 renderPlayerSelector(Messages.Player_1_Controller(), 0);
-                ImGui::HorizontalSpacing();
                 renderPlayerSelector(Messages.Player_2_Controller(), 1);
         }
 }

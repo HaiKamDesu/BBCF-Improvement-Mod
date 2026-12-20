@@ -598,6 +598,84 @@ namespace DeviceArt
 		ImGui::Dummy(ImVec2(x + 90.0f - origin.x, height));
 	}
 
+	float DrawInputGlyph(ImDrawList* draw, ImVec2 pos, float height, uint32_t buttons, bool held)
+	{
+		const float r = height * 0.47f;
+		const float cy = pos.y + height * 0.5f;
+		const float ring = (std::max)(1.0f, height * 0.07f);
+		float x = pos.x;
+
+		// Direction: the gate with the ball where the stick is.
+		if (buttons & kDirectionMask)
+		{
+			const ImVec2 gate(x + r, cy);
+			draw->AddCircleFilled(gate, r, IM_COL32(30, 32, 40, 255), 8);
+			draw->AddNgon(gate, r, held ? kLit : kOutline, 8, ring);
+			const float dx = (buttons & Btn_Right) ? 1.0f : (buttons & Btn_Left) ? -1.0f : 0.0f;
+			const float dy = (buttons & Btn_Down) ? 1.0f : (buttons & Btn_Up) ? -1.0f : 0.0f;
+			draw->AddCircleFilled(gate, r * 0.09f, kOutline);
+			const ImVec2 ball(gate.x + dx * r * 0.5f, gate.y + dy * r * 0.5f);
+			draw->AddCircleFilled(ball, r * 0.34f, IM_COL32(230, 70, 60, 255));
+			draw->AddCircle(ball, r * 0.34f, held ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 150), 0, ring);
+			x += r * 2.0f + height * 0.2f;
+		}
+
+		// A B C D, the macros spelled out as their buttons.
+		uint32_t faces = buttons & (Btn_A | Btn_B | Btn_C | Btn_D);
+		if (buttons & Btn_MacroAB) faces |= Btn_A | Btn_B;
+		if (buttons & Btn_MacroBC) faces |= Btn_B | Btn_C;
+		if (buttons & Btn_MacroABC) faces |= Btn_A | Btn_B | Btn_C;
+		if (buttons & Btn_MacroABCD) faces |= Btn_A | Btn_B | Btn_C | Btn_D;
+		struct Face { uint32_t bit; const char* name; ImU32 color; };
+		static const Face kFaces[4] = {
+			{ Btn_A, "A", IM_COL32(225, 70, 70, 255) },
+			{ Btn_B, "B", IM_COL32(70, 120, 225, 255) },
+			{ Btn_C, "C", IM_COL32(70, 190, 90, 255) },
+			{ Btn_D, "D", IM_COL32(230, 195, 60, 255) },
+		};
+		const float letterScale = (std::min)(1.0f, r * 1.3f / ImGui::GetFontSize());
+		bool firstFace = true;
+		for (const Face& f : kFaces)
+		{
+			if (!(faces & f.bit))
+				continue;
+			if (!firstFace)
+				x -= r * 0.25f; // a macro's buttons overlap a little, like one press
+			firstFace = false;
+			const ImVec2 c(x + r, cy);
+			if (held)
+				draw->AddCircle(c, r + ring * 1.5f, kLit, 0, ring * 1.5f);
+			draw->AddCircleFilled(c, r, f.color);
+			draw->AddCircle(c, r, IM_COL32(255, 255, 255, held ? 255 : 200), 0, ring);
+			CenteredText(draw, ImVec2(c.x, c.y + 0.5f), IM_COL32(15, 15, 15, 255), f.name, letterScale);
+			x += r * 2.0f;
+		}
+		if (faces)
+			x += height * 0.2f;
+
+		// The rest as chips.
+		struct Chip { uint32_t bit; const char* name; };
+		static const Chip kChips[] = {
+			{ Btn_Taunt, "AP" }, { Btn_Special, "SP" }, { Btn_Fn1, "FN1" }, { Btn_Fn2, "FN2" },
+			{ Btn_Start, "ST" }, { Btn_Reset, "RST" },
+		};
+		const float chipScale = (std::min)(1.0f, r * 1.2f / ImGui::GetFontSize());
+		for (const Chip& chip : kChips)
+		{
+			if (!(buttons & chip.bit))
+				continue;
+			ImFont* font = ImGui::GetFont();
+			const float tw = font->CalcTextSizeA(ImGui::GetFontSize() * chipScale, FLT_MAX, 0.0f, chip.name).x;
+			const ImVec2 a(x, cy - r);
+			const ImVec2 b(x + tw + r * 1.1f, cy + r);
+			draw->AddRectFilled(a, b, held ? kLit : kDim, r * 0.45f);
+			draw->AddRect(a, b, held ? IM_COL32_WHITE : kOutline, r * 0.45f, 0, ring);
+			CenteredText(draw, ImVec2((a.x + b.x) * 0.5f, cy + 0.5f), held ? IM_COL32(15, 15, 15, 255) : IM_COL32(225, 228, 235, 255), chip.name, chipScale);
+			x = b.x + height * 0.2f;
+		}
+		return (std::max)(0.0f, x - height * 0.2f - pos.x);
+	}
+
 	void DrawDevice(const DeviceView& device, const Mapping& mapping, float width)
 	{
 		ImDrawList* draw = ImGui::GetWindowDrawList();

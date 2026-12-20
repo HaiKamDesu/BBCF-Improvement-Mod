@@ -57,6 +57,14 @@ struct History
 class PaletteEditorWindow : public IWindow
 {
 public:
+	// The mod menu's Look & Sound page draws the selections as two cards with icon buttons.
+	void SetMenuLook(bool on) { m_menuLook = on; }
+	// Drawn at the top of each side's half by ShowAllPaletteSelections (0 = P1, 1 = P2); the
+	// In-game window puts the player's name, mod version and connection icons there. Empty = none.
+	void SetSideHeader(std::function<void(int)> header) { m_sideHeader = std::move(header); }
+	// Dev preview (the In-game window's): lay the two sides out as online with this player on
+	// side 0/1 (2 = spectating), without a room. -1 = off.
+	void SetPreviewOnlineSide(int side) { m_previewOnlineSide = side; }
 	PaletteEditorWindow(const std::string& windowTitle, bool windowClosable,
 		ImGuiWindowFlags windowFlags = 0)
 		: IWindow(windowTitle, windowClosable, windowFlags),
@@ -67,7 +75,6 @@ public:
 	~PaletteEditorWindow() override = default;
 	static void RegisterLayoutSettings();
 	void ShowAllPaletteSelections(const std::string& windowID);
-	void ShowReloadAllPalettesButton();
 	void OnMatchInit();
 protected:
 	void Draw() override;
@@ -154,5 +161,8 @@ private:
 	// happened in less than 0.2 secs, we just update the entry in the list instead of pushing a 
 	// new one.
 	History m_history;
+	bool m_menuLook = false;
+	std::function<void(int)> m_sideHeader;
+	int m_previewOnlineSide = -1;
 };
 

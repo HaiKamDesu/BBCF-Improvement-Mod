@@ -50,6 +50,11 @@ namespace ImGui
 	IMGUI_API float CheckboxWidth(const char* label);
 	IMGUI_API float HelpMarkerWidth();
 	IMGUI_API void ShowHelpMarkerSameLine(const char* desc);
+	// While pushed, help markers draw no "(?)" and become the previous item's hover tooltip.
+	IMGUI_API void PushHelpMarkersAsHover();
+	IMGUI_API void PopHelpMarkersAsHover();
+	IMGUI_API int SuspendHelpMarkersAsHover();
+	IMGUI_API void ResumeHelpMarkersAsHover(int previous);
 
 	/* Wrapping variants of the coloured/disabled text calls. Plain TextDisabled and
 	   TextColored do NOT wrap, so a long sentence runs off the side of the window and

@@ -1,5 +1,6 @@
 #include "AudioDecode.h"
 #include "Core/logger.h"
+#include "Audio/PacFile.h"
 
 #include <windows.h>
 #include <mfapi.h>
@@ -7,6 +8,10 @@
 #include <mfreadwrite.h>
 #include <mftransform.h>
 #include <mferror.h>
+#include <dmo.h>
+#include <mmreg.h>
+#include <uuids.h>
+#include <wmcodecdsp.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -737,6 +742,128 @@ static bool DecodeWithOpus(const std::string& path,
     return ok;
 }
 
+// ---- The game's own music files (.pac: an FPAC holding one XACT wave bank) -------------------
+// A player whose game file of a song differs (an older music mod swapped it) shares their version
+// (MusicShare): it is decoded here, on their side, into PCM like any song; nothing of the file is
+// sent. The game's banks hold xWMA, decoded with Windows' WMA decoder (DMO); 16-bit PCM banks
+// (what the mod writes under Wine) are read directly. Static GUID libraries only: no new DLL
+// import, so under Wine (no WMA decoder) this just fails and the song is not shared.
+#pragma comment(lib, "dmoguids.lib")
+#pragma comment(lib, "wmcodecdspuuid.lib")
+#pragma comment(lib, "strmiids.lib")
+
+namespace
+{
+    struct DmoBuffer : public IMediaBuffer
+    {
+        std::vector<BYTE> d; DWORD len = 0; LONG ref = 1;
+        explicit DmoBuffer(DWORD cap) : d(cap) {}
+        STDMETHODIMP QueryInterface(REFIID r, void** p) override
+        {
+            if (r == IID_IMediaBuffer || r == IID_IUnknown) { *p = this; AddRef(); return S_OK; }
+            return E_NOINTERFACE;
+        }
+        STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref); }
+        STDMETHODIMP_(ULONG) Release() override { return InterlockedDecrement(&ref); }   // on the stack: never deleted
+        STDMETHODIMP SetLength(DWORD l) override { len = l; return S_OK; }
+        STDMETHODIMP GetMaxLength(DWORD* m) override { *m = (DWORD)d.size(); return S_OK; }
+        STDMETHODIMP GetBufferAndLength(BYTE** b, DWORD* l) override { if (b) *b = d.data(); if (l) *l = len; return S_OK; }
+    };
+
+    bool DecodeXwma(const unsigned char* data, size_t size, unsigned ch, unsigned rate, unsigned blockIdx, bool pro,
+                    std::vector<unsigned char>& pcm, std::string* err)
+    {
+        static const DWORD kBlockAlign[] = { 929, 1487, 1280, 2230, 8917, 8192, 4459, 5945, 2304, 1536, 1485, 1008, 2731, 4096, 6827, 5462, 1280 };
+        static const DWORD kAvgBytes[] = { 12000, 24000, 4000, 6000, 8000, 20000, 2500 };
+        if ((blockIdx & 0x1F) >= 17 || (blockIdx >> 5) >= 7) { if (err) *err = "unknown WMA block size"; return false; }
+        const DWORD blockAlign = kBlockAlign[blockIdx & 0x1F];
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IMediaObject* dmo = nullptr;
+        HRESULT hr = CoCreateInstance(CLSID_CWMADecMediaObject, nullptr, CLSCTX_INPROC_SERVER, IID_IMediaObject, (void**)&dmo);
+        bool ok = SUCCEEDED(hr);
+        if (!ok && err) *err = "no WMA decoder on this system";
+        if (ok)
+        {
+            // WMAUDIO2WAVEFORMAT: the wave format plus samples per block, encode options and
+            // super-block align, as XAudio2 fills them in for xWMA.
+            BYTE wfxBuf[sizeof(WAVEFORMATEX) + 10] = {};
+            WAVEFORMATEX* wfx = (WAVEFORMATEX*)wfxBuf;
+            wfx->wFormatTag = pro ? 0x162 : 0x161;
+            wfx->nChannels = (WORD)ch; wfx->nSamplesPerSec = rate; wfx->nAvgBytesPerSec = kAvgBytes[blockIdx >> 5];
+            wfx->nBlockAlign = (WORD)blockAlign; wfx->wBitsPerSample = 16; wfx->cbSize = 10;
+            *(WORD*)(wfxBuf + sizeof(WAVEFORMATEX) + 4) = 0x1F;
+            DMO_MEDIA_TYPE in = {};
+            in.majortype = MEDIATYPE_Audio; in.subtype = MEDIASUBTYPE_WMAUDIO2; in.bFixedSizeSamples = TRUE; in.lSampleSize = blockAlign;
+            in.formattype = FORMAT_WaveFormatEx; in.cbFormat = sizeof(wfxBuf); in.pbFormat = wfxBuf;
+            WAVEFORMATEX out = {};
+            out.wFormatTag = WAVE_FORMAT_PCM; out.nChannels = (WORD)ch; out.nSamplesPerSec = rate; out.wBitsPerSample = 16;
+            out.nBlockAlign = (WORD)(ch * 2); out.nAvgBytesPerSec = rate * out.nBlockAlign;
+            DMO_MEDIA_TYPE mo = {};
+            mo.majortype = MEDIATYPE_Audio; mo.subtype = MEDIASUBTYPE_PCM; mo.bFixedSizeSamples = TRUE; mo.lSampleSize = out.nBlockAlign;
+            mo.formattype = FORMAT_WaveFormatEx; mo.cbFormat = sizeof(out); mo.pbFormat = (BYTE*)&out;
+            ok = SUCCEEDED(dmo->SetInputType(0, &in, 0)) && SUCCEEDED(dmo->SetOutputType(0, &mo, 0));
+            if (!ok && err) *err = "the WMA decoder refused this file's format";
+            DmoBuffer outBuf(1 << 20);
+            for (size_t at = 0; ok && at < size; at += blockAlign)
+            {
+                DmoBuffer inBuf(blockAlign);
+                inBuf.len = (DWORD)(std::min)((size_t)blockAlign, size - at);
+                memcpy(inBuf.d.data(), data + at, inBuf.len);
+                if (FAILED(dmo->ProcessInput(0, &inBuf, 0, 0, 0))) break;
+                for (int guard = 0; guard < 64; ++guard)
+                {
+                    DMO_OUTPUT_DATA_BUFFER ob = {};
+                    outBuf.len = 0;
+                    ob.pBuffer = &outBuf;
+                    DWORD status = 0;
+                    if (dmo->ProcessOutput(0, 1, &ob, &status) != S_OK) break;
+                    pcm.insert(pcm.end(), outBuf.d.begin(), outBuf.d.begin() + outBuf.len);
+                    if (!(ob.dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE)) break;
+                }
+                if (pcm.size() > (size_t)rate * ch * 2 * 60 * 25) break;   // longer than any song: stop
+            }
+            dmo->Release();
+            ok = ok && !pcm.empty();
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+        return ok;
+    }
+}
+
+bool DecodeGamePac(const std::string& path, unsigned int targetRate, unsigned int targetChannels,
+                   std::vector<unsigned char>& outPcm, std::string* err)
+{
+    std::vector<unsigned char> fpac;
+    if (!PacFile::Read(path, fpac, err)) return false;
+    size_t w = 0;
+    while (w + 4 <= fpac.size() && memcmp(&fpac[w], "WBND", 4) != 0) ++w;
+    if (w + 52 > fpac.size()) { if (err) *err = "no wave bank in it"; return false; }
+    DWORD segOff[5], segLen[5];
+    for (int k = 0; k < 5; ++k) { memcpy(&segOff[k], &fpac[w + 12 + 8 * k], 4); memcpy(&segLen[k], &fpac[w + 16 + 8 * k], 4); }
+    if (w + (size_t)segOff[1] + 16 > fpac.size()) { if (err) *err = "a damaged wave bank"; return false; }
+    DWORD fmt = 0, playOff = 0, playLen = 0;
+    memcpy(&fmt, &fpac[w + segOff[1] + 4], 4);
+    memcpy(&playOff, &fpac[w + segOff[1] + 8], 4);
+    memcpy(&playLen, &fpac[w + segOff[1] + 12], 4);
+    const size_t start = w + (size_t)segOff[4] + playOff;
+    if (start > fpac.size() || playLen > fpac.size() - start || playLen == 0) { if (err) *err = "a damaged wave bank"; return false; }
+    const unsigned tag = fmt & 3, ch = (fmt >> 2) & 7, rate = (fmt >> 5) & 0x3FFFF, blockIdx = (fmt >> 23) & 0xFF;
+    if (ch < 1 || ch > 2 || rate < 8000 || rate > 96000) { if (err) *err = "an unusual wave bank format"; return false; }
+    std::vector<unsigned char> pcm;
+    if (tag == 3) { if (!DecodeXwma(&fpac[start], playLen, ch, rate, blockIdx, (fmt >> 31) != 0, pcm, err)) return false; }
+    else if (tag == 0 && (fmt >> 31)) pcm.assign(fpac.begin() + start, fpac.begin() + start + (playLen & ~3u));   // 16-bit PCM
+    else { if (err) *err = "a wave bank format the mod cannot read"; return false; }
+    // To the rate and channels asked for.
+    const ma_uint64 inFrames = pcm.size() / (ch * 2);
+    const ma_uint64 outFrames = inFrames * targetRate / rate + 16;   // room for the resampler's rounding
+    outPcm.resize((size_t)outFrames * targetChannels * 2);
+    const ma_uint64 done = ma_convert_frames(outPcm.data(), outFrames, ma_format_s16, targetChannels, targetRate,
+                                             pcm.data(), inFrames, ma_format_s16, ch, rate);
+    outPcm.resize((size_t)done * targetChannels * 2);
+    LogAudio("AudioDecode: decoded %.1f s of the game's '%s'\n", (double)done / targetRate, path.c_str());
+    return done > 0;
+}
+
 bool DecodeFile(const std::string& path,
                 unsigned int targetRate,
                 unsigned int targetChannels,
@@ -744,6 +871,8 @@ bool DecodeFile(const std::string& path,
                 std::string* err)
 {
     if (err) err->clear();
+    if (path.size() > 4 && _stricmp(path.c_str() + path.size() - 4, ".pac") == 0)
+        return DecodeGamePac(path, targetRate, targetChannels, outPcm, err);
 
     std::string miniErr;
     if (DecodeWithMiniaudio(path, targetRate, targetChannels, outPcm, &miniErr))

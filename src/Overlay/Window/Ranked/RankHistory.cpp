@@ -31,6 +31,13 @@ namespace RankHistory
 		const ULONGLONG kRowSettleTimeoutMs = 8000;
 		// How often a pending match re-reads the character's ranked row.
 		const ULONGLONG kRowPollIntervalMs = 250;
+		// A pending match that the row never counted is dropped after this long. The longest
+		// possible ranked match is a few minutes; this only stops a stale pending match from
+		// being matched to an unrelated row change much later.
+		const ULONGLONG kPendingLifetimeMs = 15 * 60 * 1000;
+		// No single match moves LP by anything close to this (one whole rank is ~25k). An entry
+		// past it is a misread row, not a match.
+		const int32_t kMaxPlausibleLpDelta = 50000;
 
 		std::vector<Entry> g_entries;
 		bool g_loaded = false;
@@ -44,8 +51,43 @@ namespace RankHistory
 			RankedCharacterRecord before;
 			bool finalizeRequested = false;
 			ULONGLONG finalizeRequestTickMs = 0;
+			ULONGLONG armedTickMs = 0;
+			bool loggedImplausible = false;
 		};
 		PendingMatch g_pending;
+
+		// The game sometimes wipes a character's ranked row and fills it again from the server
+		// (sentinel write, then the download: docs/Research/RankedProgress.md, "authoritative
+		// row"). Read mid-reload the row is rank 0 / LP 0 with different counts, and the old
+		// code took any change in the match count as "the match ended": a player-room match
+		// still pending recorded an 'L' worth minus the player's whole LP (-230k for a high
+		// rank). A real ranked match moves the count by exactly one and the wins by at most one,
+		// and a ranked character never goes back to unranked.
+		bool IsPlausibleMatchResult(const RankedCharacterRecord& before, const RankedCharacterRecord& after)
+		{
+			if (after.matches != before.matches + 1)
+				return false;
+			if (after.wins < before.wins || after.wins - before.wins > 1)
+				return false;
+			if (!before.isUnranked && after.isUnranked)
+				return false;
+			const int64_t delta = static_cast<int64_t>(after.totalLp) - static_cast<int64_t>(before.totalLp);
+			return delta <= kMaxPlausibleLpDelta && delta >= -kMaxPlausibleLpDelta;
+		}
+
+		// Same test for an entry already on disk, which only kept LP and rank.
+		bool IsPlausibleEntry(const Entry& entry)
+		{
+			if (!entry.unrankedBefore && entry.unrankedAfter)
+				return false;
+			const int32_t delta = entry.LpDelta();
+			return delta <= kMaxPlausibleLpDelta && delta >= -kMaxPlausibleLpDelta;
+		}
+
+		bool IsRankedRoom(RoomManager* room)
+		{
+			return room != nullptr && room->IsRoomFunctional() && room->GetRoomTypeName() == "Ranked";
+		}
 
 		std::string Sanitize(const std::string& text)
 		{
@@ -128,6 +170,15 @@ namespace RankHistory
 				entry.rankAfter = static_cast<uint32_t>(std::strtoul(f[11].c_str(), nullptr, 10));
 				entry.unrankedBefore = f[12] == "1";
 				entry.unrankedAfter = f[13] == "1";
+				if (!IsPlausibleEntry(entry))
+				{
+					// Written by builds before the plausibility check (a ranked-row reload read
+					// as a match). Not shown; the next rewrite of the file drops it for good.
+					LOG(1, "[RankHistory] skipped implausible line %d: LP %u -> %u, unranked %d -> %d\n",
+						lineNumber, entry.lpBefore, entry.lpAfter, entry.unrankedBefore ? 1 : 0,
+						entry.unrankedAfter ? 1 : 0);
+					continue;
+				}
 				g_entries.push_back(entry);
 			}
 			fclose(file);
@@ -257,20 +308,24 @@ namespace RankHistory
 	void OnMatchInit()
 	{
 		RoomManager* const room = g_interfaces.pRoomManager;
-		if (room == nullptr || !room->IsRoomFunctional() || room->IsThisPlayerSpectator())
-		{
-			g_pending = PendingMatch();
-			return;
-		}
 
-		// A match whose upload never reached us: record it now if the row moved since.
+		// A match whose upload never reached us: record it now if the row counted it since.
 		if (g_pending.active)
 		{
 			RankedCharacterRecord now;
-			if (ReadRankedCharacterRecord(g_pending.context.characterId, &now) && now.matches != g_pending.before.matches)
+			if (ReadRankedCharacterRecord(g_pending.context.characterId, &now) &&
+				IsPlausibleMatchResult(g_pending.before, now))
 			{
 				Finalize(now, true);
 			}
+		}
+
+		// Ranked rooms only. This used to arm in any functional room (player rooms, lobbies,
+		// FFA), which is how a match that was never ranked ended up in the history.
+		if (!IsRankedRoom(room) || room->IsThisPlayerSpectator())
+		{
+			g_pending = PendingMatch();
+			return;
 		}
 
 		const uint16_t localIndex = room->GetThisPlayerMatchPlayerIndex();
@@ -289,6 +344,7 @@ namespace RankHistory
 		}
 
 		pending.active = true;
+		pending.armedTickMs = GetTickCount64();
 		pending.context.localSteamId = GetLocalSteamId();
 		pending.context.characterId = static_cast<uint32_t>(localCharacter);
 
@@ -348,11 +404,48 @@ namespace RankHistory
 
 		if (after.matches != g_pending.before.matches)
 		{
-			Finalize(after, true);
+			if (IsPlausibleMatchResult(g_pending.before, after))
+			{
+				Finalize(after, true);
+				return;
+			}
+			// Mid-reload or otherwise not one match's worth of change: keep waiting for the row
+			// to settle rather than recording garbage.
+			if (!g_pending.loggedImplausible)
+			{
+				g_pending.loggedImplausible = true;
+				LOG(1, "[RankHistory] ignoring ranked row change that is not one match: char=%u matches %u -> %u, "
+					"wins %u -> %u, LP %u -> %u, unranked %d -> %d\n",
+					g_pending.context.characterId, g_pending.before.matches, after.matches,
+					g_pending.before.wins, after.wins, g_pending.before.totalLp, after.totalLp,
+					g_pending.before.isUnranked ? 1 : 0, after.isUnranked ? 1 : 0);
+			}
 		}
-		else if (g_pending.finalizeRequested && now - g_pending.finalizeRequestTickMs > kRowSettleTimeoutMs)
+
+		if (g_pending.finalizeRequested && now - g_pending.finalizeRequestTickMs > kRowSettleTimeoutMs)
 		{
-			Finalize(after, false);
+			// LP-only fallback: only from a row that still looks like the same character's
+			// (match count unchanged, not wiped to unranked, a sane LP change).
+			// The counts are pretended to have moved by one loss so the same check applies.
+			RankedCharacterRecord candidate = after;
+			candidate.matches = g_pending.before.matches + 1;
+			candidate.wins = g_pending.before.wins;
+			if (after.matches == g_pending.before.matches && IsPlausibleMatchResult(g_pending.before, candidate))
+			{
+				Finalize(after, false);
+			}
+			else
+			{
+				LOG(1, "[RankHistory] dropped pending match: the ranked row never settled into one match's change\n");
+				g_pending = PendingMatch();
+			}
+			return;
+		}
+
+		if (now - g_pending.armedTickMs > kPendingLifetimeMs)
+		{
+			LOG(1, "[RankHistory] dropped pending match: the ranked row never counted it\n");
+			g_pending = PendingMatch();
 		}
 	}
 

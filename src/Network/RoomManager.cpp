@@ -1,7 +1,11 @@
 #include "RoomManager.h"
 
+#include "Core/Settings.h"
 #include "Core/info.h"
+#include "Core/interfaces.h"
+#include "Network/OnlinePaletteManager.h"
 #include "Core/logger.h"
+#include "Game/gamestates.h"
 
 #include <cstddef>
 
@@ -34,16 +38,187 @@ void RoomManager::SendAnnounce()
 	}
 }
 
+// Extra announces per member per room, on top of the one every join sends. Vanilla clients get
+// these too (the announce is the only mod packet they ever see, see SendAnnounce), so it stays small.
+static constexpr int kMaxExtraAnnounces = 3;
+static constexpr unsigned long long kFirstAnnounceDelayMs = 1500;   // their own announce / ack goes first
+
+void RoomManager::SendAnnounceTo(uint64_t steamId, int memberIndex, const char* why)
+{
+	Discovery& d = m_discovery[memberIndex];
+	++d.sent;
+	d.nextMs = GetTickCount64() + (2000ull << d.sent);   // 4 s, 8 s, 16 s after this one
+	LOG(1, "[RoomDiscovery] announce to %s (%llu, member %d): %s (extra announce %d of %d)\n",
+		GetPlayerSteamName(steamId), (unsigned long long)steamId, memberIndex, why, d.sent, kMaxExtraAnnounces);
+	Packet packet = Packet(NULL, NULL, PacketType_IMID_Announce, GetThisPlayerRoomMemberIndex());
+	CSteamID dest(steamId);
+	m_pNetworkManager->SendPacket(&dest, &packet);
+}
+
+namespace
+{
+	// The checksum the burst fix changes is taken every frame of the match, and the versus
+	// screen is where both sides get ready to start it. Features never change in either.
+	bool InVersusOrMatch()
+	{
+		const int state = g_gameVals.pGameState ? *g_gameVals.pGameState : -1;
+		return state == GameState_VersusScreen || state == GameState_InMatch;
+	}
+
+	bool InMatchState()
+	{
+		return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_InMatch;
+	}
+}
+
+// FixBurstDesync changed: advertise it again, between matches only.
+//
+// Both sides decide from the same two inputs (DesyncChecksumFix::BothSidesHaveFix): this side's
+// own entry and the peer's last acknowledge. So the change goes into both at once here and out to
+// every mod user in a re-acknowledge, and the peer updates our entry when it arrives.
+// Timing, so both read the same value for a whole match:
+// - Never in the versus screen or the match (deferred until it ends). A re-ack sent before the
+//   versus screen reaches the peer long before its match starts: the versus screen alone takes
+//   seconds, a packet tens of milliseconds.
+// - The peer holds a change that arrives while it is still in a match (we left the previous one
+//   a little earlier) until its match ends (AcceptAcknowledge / ApplyPendingFeatures).
+// - No ReplyWanted: the peer's features did not change, so no answer is needed and nothing loops.
+void RoomManager::SyncOwnFeatures()
+{
+	const uint32_t now = ThisBuildFeatures();
+	if (now == m_joinFeatures || InVersusOrMatch())
+		return;
+	LOG(1, "[ModVersion] features 0x%X -> 0x%X (setting changed); re-sending the acknowledge\n",
+		(unsigned)m_joinFeatures, (unsigned)now);
+	m_joinFeatures = now;
+	for (IMPlayer& p : m_imPlayers)
+	{
+		if (p.roomMemberIndex == -1)
+			continue;
+		if (IsThisPlayer(p.steamID.ConvertToUint64()))
+		{
+			p.features = m_joinFeatures;
+			continue;
+		}
+		if (p.versionKnown && IsPlayerInRoom(p))
+		{
+			LOG(1, "[ModVersion] re-acknowledge to %s\n", p.steamName.c_str());
+			SendAcknowledgeTo(p.steamID, false);
+		}
+	}
+}
+
+void RoomManager::ApplyPendingFeatures()
+{
+	if (InMatchState())
+		return;
+	for (int i = 0; i < MAX_PLAYERS_IN_ROOM && i < (int)m_imPlayers.size(); i++)
+	{
+		PendingFeature& pending = m_pendingFeature[i];
+		if (pending.burstDesyncFix < 0)
+			continue;
+		IMPlayer& p = m_imPlayers[i];
+		if (p.roomMemberIndex != -1 && p.steamID.ConvertToUint64() == pending.steamId)
+		{
+			p.features = pending.burstDesyncFix ? (p.features | ModFeature_BurstDesyncFix)
+				: (p.features & ~ModFeature_BurstDesyncFix);
+			LOG(1, "[ModVersion] %s: burst desync fix now %s (held until the match ended)\n",
+				p.steamName.c_str(), pending.burstDesyncFix ? "on" : "off");
+		}
+		pending = PendingFeature();
+	}
+}
+
+void RoomManager::OnUpdate()
+{
+	if (!IsRoomFunctional())
+		return;
+	ApplyPendingFeatures();
+	SyncOwnFeatures();
+	const unsigned long long now = GetTickCount64();
+	for (int i = 0; i < MAX_PLAYERS_IN_ROOM; i++)
+	{
+		Discovery& d = m_discovery[i];
+		const RoomMemberEntry* entry = GetRoomMemberEntryByIndex(i);
+		if (!entry || entry->steamId == 0 || IsThisPlayer(entry->steamId))
+		{
+			d = Discovery();
+			continue;
+		}
+		if (d.steamId != entry->steamId)
+		{
+			// someone new in this slot of our table: give the normal handshake a moment first
+			d = Discovery();
+			d.steamId = entry->steamId;
+			d.nextMs = now + kFirstAnnounceDelayMs;
+			continue;
+		}
+		if (d.sent >= kMaxExtraAnnounces || now < d.nextMs || FindIMPlayer(entry->steamId, nullptr))
+			continue;
+		SendAnnounceTo(entry->steamId, i, d.sent == 0
+			? "in our room table with no mod reply yet (their announce may have come before we listed them)"
+			: "still no mod reply");
+	}
+}
+
+void RoomManager::ReannounceToUnknownOpponents()
+{
+	if (!IsRoomFunctional() || IsThisPlayerSpectator())
+		return;
+	for (const RoomMemberEntry* entry : GetOtherRoomMemberEntriesInCurrentMatch())
+	{
+		if (!entry || FindIMPlayer(entry->steamId, nullptr))
+			continue;
+		for (int i = 0; i < MAX_PLAYERS_IN_ROOM; i++)
+		{
+			if (GetRoomMemberEntryByIndex(i) != entry)
+				continue;
+			Discovery& d = m_discovery[i];
+			if (d.steamId != entry->steamId)
+			{
+				d = Discovery();
+				d.steamId = entry->steamId;
+			}
+			if (d.sent < kMaxExtraAnnounces)
+				SendAnnounceTo(entry->steamId, i, "match starting and this opponent is not known as a mod user yet");
+		}
+	}
+}
+
+void RoomManager::OnIMPlayerAdded(uint64_t steamId, bool wasKnown)
+{
+	if (wasKnown || IsThisPlayer(steamId))
+		return;
+	// Our palettes went out at match init only to the mod users known then; one who answered only
+	// now would never get them for this match.
+	if (g_interfaces.pOnlinePaletteManager)
+		g_interfaces.pOnlinePaletteManager->OnLateIMPlayer(steamId);
+}
+
+uint16_t RoomManager::ThisBuildModCaps()
+{
+	return kModCap_PerformanceReport | kModCap_RouteRequestFlag;
+}
+
+uint32_t RoomManager::ThisBuildFeatures()
+{
+	return ModFeature_SongVariant | (Settings::settingsIni.fixBurstDesync ? ModFeature_BurstDesyncFix : 0);
+}
+
 void RoomManager::SendAcknowledgeTo(const CSteamID& to, bool replyWanted)
 {
+	// The ModVersionInfo, then (9.0+) the feature list; see Packet.h "WHY TAGS".
+	unsigned char data[sizeof(ModVersionInfo) + sizeof(ModFeatureListHead) + kMaxFeatureTags * sizeof(uint32_t)] = {};
 	ModVersionInfo info = {};
 	info.magic = kModInfoMagic;
 	info.infoVersion = 1;
 	info.flags = replyWanted ? kModInfo_ReplyWanted : 0;
-	info.caps = kModCap_PerformanceReport | kModCap_RouteRequestFlag;
+	info.caps = ThisBuildModCaps();
 	strncpy_s(info.version, sizeof(info.version), MOD_VERSION, _TRUNCATE);
+	memcpy(data, &info, sizeof(info));
+	const uint32_t size = sizeof(info) + WriteModFeatureList(m_joinFeatures, data + sizeof(info));
 
-	Packet ackPacket = Packet(&info, (uint16_t)sizeof(info), PacketType_IMID_Acknowledge, GetThisPlayerRoomMemberIndex());
+	Packet ackPacket = Packet(data, (uint16_t)size, PacketType_IMID_Acknowledge, GetThisPlayerRoomMemberIndex());
 	CSteamID dest = to;
 	m_pNetworkManager->SendPacket(&dest, &ackPacket);
 }
@@ -58,7 +233,9 @@ void RoomManager::ApplyModVersionInfo(const Packet* packet, IMPlayer* player)
 		return;
 	info.version[sizeof(info.version) - 1] = '\0';
 	player->modVersion = info.version;
-	player->modCaps = info.caps;
+	// Only the bits whose meaning 8.9.2 fixed: any other bit is a fork's or a 9.0 test build's.
+	player->modCaps = info.caps & kModCap_LegacyMask;
+	player->features = ParseModFeatureList(packet->data + sizeof(info), packet->dataSize - (uint32_t)sizeof(info));
 	player->versionKnown = true;
 }
 
@@ -67,7 +244,9 @@ void RoomManager::SendAcknowledge(Packet* packet)
 	LOG(2, "RoomManager::SendAcknowledge\n");
 
 	IMPlayer otherPlayer = IMPlayer(packet->roomMemberIndex, packet->steamID, GetPlayerSteamName(packet->steamID));
+	const bool wasKnown = FindIMPlayer(packet->steamID, nullptr);
 	AddIMPlayerToRoom(otherPlayer);
+	OnIMPlayerAdded(packet->steamID, wasKnown);
 
 	// The announce carries no version (it also goes to vanilla clients), so ask for one back.
 	SendAcknowledgeTo(otherPlayer.steamID, true);
@@ -79,12 +258,36 @@ void RoomManager::AcceptAcknowledge(Packet* packet)
 
 	IMPlayer otherPlayer = IMPlayer(packet->roomMemberIndex, packet->steamID, GetPlayerSteamName(packet->steamID));
 	ApplyModVersionInfo(packet, &otherPlayer);
+	IMPlayer known;
+	const bool wasKnown = FindIMPlayer(packet->steamID, &known);
+	// A re-acknowledge (their FixBurstDesync changed, SyncOwnFeatures) that lands while this side
+	// is still in a match: keep the value this match started with, apply it when the match ends.
+	if (wasKnown && known.versionKnown && otherPlayer.versionKnown && InMatchState() &&
+		otherPlayer.roomMemberIndex >= 0 && otherPlayer.roomMemberIndex < MAX_PLAYERS_IN_ROOM)
+	{
+		const uint32_t held = known.features & ModFeature_BurstDesyncFix;
+		const uint32_t sent = otherPlayer.features & ModFeature_BurstDesyncFix;
+		PendingFeature& pending = m_pendingFeature[otherPlayer.roomMemberIndex];
+		if (sent != held)
+		{
+			pending.steamId = packet->steamID;
+			pending.burstDesyncFix = sent ? 1 : 0;
+			otherPlayer.features = (otherPlayer.features & ~ModFeature_BurstDesyncFix) | held;
+			LOG(1, "[ModVersion] %s changed the burst desync fix mid-match; applying it after the match\n",
+				otherPlayer.steamName.c_str());
+		}
+		else
+		{
+			pending = PendingFeature();
+		}
+	}
 	AddIMPlayerToRoom(otherPlayer);
+	OnIMPlayerAdded(packet->steamID, wasKnown);
 
 	if (otherPlayer.versionKnown)
 	{
-		LOG(1, "[ModVersion] %s runs %s (caps 0x%04X)\n", otherPlayer.steamName.c_str(),
-			otherPlayer.modVersion.c_str(), (unsigned)otherPlayer.modCaps);
+		LOG(1, "[ModVersion] %s runs %s (caps 0x%04X, features 0x%X)\n", otherPlayer.steamName.c_str(),
+			otherPlayer.modVersion.c_str(), (unsigned)otherPlayer.modCaps, (unsigned)otherPlayer.features);
 
 		// Only a current build sets ReplyWanted, and the reply does not, so this is one
 		// extra packet per pair of mod users per room join and cannot loop.
@@ -105,10 +308,16 @@ void RoomManager::JoinRoom(Room* pRoom)
 
 	m_imPlayers.clear();
 	m_imPlayers.resize(8);
+	for (Discovery& d : m_discovery)
+		d = Discovery();
+	for (PendingFeature& f : m_pendingFeature)
+		f = PendingFeature();
 
 	IMPlayer thisPlayer = IMPlayer(GetThisPlayerRoomMemberIndex(), m_thisPlayerSteamID.ConvertToUint64(), GetPlayerSteamName(m_thisPlayerSteamID.ConvertToUint64()));
 	thisPlayer.modVersion = MOD_VERSION;
-	thisPlayer.modCaps = kModCap_PerformanceReport | kModCap_RouteRequestFlag;
+	thisPlayer.modCaps = ThisBuildModCaps();
+	m_joinFeatures = ThisBuildFeatures();
+	thisPlayer.features = m_joinFeatures;
 	thisPlayer.versionKnown = true;
 	AddIMPlayerToRoom(thisPlayer);
 
@@ -169,6 +378,20 @@ void RoomManager::SendPacketToSameMatchIMPlayersNonSpectator(Packet* packet)
 		}
 	}
 }
+// To the other mod users in this match (spectators included) whose acknowledge listed `feature`;
+// a build that does not know the packet would only log it as unknown.
+void RoomManager::SendPacketToSameMatchIMPlayersWithFeature(Packet* packet, uint32_t feature)
+{
+	packet->roomMemberIndex = GetThisPlayerRoomMemberIndex();
+	for (IMPlayer& imPlayer : GetIMPlayersInCurrentMatch())
+	{
+		if (!IsPlayerInRoom(imPlayer) || IsThisPlayer(imPlayer.steamID.ConvertToUint64()))
+			continue;
+		if (imPlayer.versionKnown && (imPlayer.features & feature) != 0)
+			m_pNetworkManager->SendPacket(&imPlayer.steamID, packet);
+	}
+}
+
 bool RoomManager::IsPacketFromSameRoom(Packet* packet) const
 {
 	LOG(7, "RoomManager::IsPacketFromSameRoom\n");
@@ -380,6 +603,7 @@ void RoomManager::AddIMPlayerToRoom(const IMPlayer& imPlayer)
 	{
 		merged.modVersion = slot.modVersion;
 		merged.modCaps = slot.modCaps;
+		merged.features = slot.features;
 		merged.versionKnown = true;
 	}
 	slot = merged;

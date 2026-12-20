@@ -14,6 +14,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -42,6 +43,15 @@ namespace
 	std::string NarrowLikeBefore(const std::wstring& wide)
 	{
 		return std::string(wide.begin(), wide.end());
+	}
+
+	// What GetPrivateProfileString strips around a key and a value.
+	std::wstring TrimSpaces(const std::wstring& text)
+	{
+		std::wstring::size_type first = 0, last = text.size();
+		while (first < last && iswspace(text[first])) ++first;
+		while (last > first && iswspace(text[last - 1])) --last;
+		return text.substr(first, last - first);
 	}
 
 	void AppendLogLine(std::string& log, const char* fmt, ...)
@@ -382,16 +392,59 @@ void PaletteFolderLoader_ReadSlots(PaletteSlotsResult& out)
 	GetPrivateProfileStringW(L"General", L"OnlinePalettes", L"1", buffer, MAX_PATH, iniPath.c_str());
 	out.loadOnlinePalettes = _wtoi(buffer) != 0;
 
+	// One GetPrivateProfileSectionW per character instead of one GetPrivateProfileStringW per
+	// slot: each of those calls opens and parses the whole file again, and 36 x 24 of them cost
+	// 120-200 ms of the game thread at boot (twice: at the first match init and in the overlay's
+	// start). The section's lines are read the way GetPrivateProfileString reads a key: the
+	// first "N=" wins, the key text must be exactly the slot number, the value is trimmed and
+	// loses one pair of surrounding quotes. Checked equal on real and edge-case files.
+	std::vector<wchar_t> sectionBuffer(32 * 1024);
 	for (int i = 0; i < charCount; i++)
 	{
 		const std::wstring section = getCharacterNameByIndexW(i);
-
-		for (int slot = 1; slot <= PALETTE_SLOT_COUNT; slot++)
+		DWORD length = 0;
+		for (;;)
 		{
-			const std::wstring key = std::to_wstring(slot);
-			GetPrivateProfileStringW(section.c_str(), key.c_str(), L"", buffer, MAX_PATH, iniPath.c_str());
+			length = GetPrivateProfileSectionW(section.c_str(), sectionBuffer.data(),
+				(DWORD)sectionBuffer.size(), iniPath.c_str());
+			// size - 2 means the section did not fit.
+			if (length + 2 < sectionBuffer.size() || sectionBuffer.size() >= 4 * 1024 * 1024)
+				break;
+			sectionBuffer.assign(sectionBuffer.size() * 2, L'\0');
+		}
+		std::vector<bool> seen(PALETTE_SLOT_COUNT, false);
 
-			std::wstring value(buffer);
+		for (const wchar_t* line = sectionBuffer.data();
+			line < sectionBuffer.data() + length && *line; line += wcslen(line) + 1)
+		{
+			const std::wstring text(line);
+			const std::wstring::size_type eq = text.find(L'=');
+			if (eq == std::wstring::npos)
+			{
+				continue;
+			}
+
+			std::wstring key = TrimSpaces(text.substr(0, eq));
+			std::wstring value = TrimSpaces(text.substr(eq + 1));
+			if (value.size() >= 2 &&
+				((value.front() == L'"' && value.back() == L'"') || (value.front() == L'\'' && value.back() == L'\'')))
+			{
+				value = value.substr(1, value.size() - 2);
+			}
+			// The old read's buffer.
+			if (value.size() > MAX_PATH - 1)
+			{
+				value.resize(MAX_PATH - 1);
+			}
+
+			wchar_t* keyEnd = nullptr;
+			const long slot = wcstol(key.c_str(), &keyEnd, 10);
+			if (key.empty() || *keyEnd != L'\0' || std::to_wstring(slot) != key ||
+				slot < 1 || slot > PALETTE_SLOT_COUNT || seen[slot - 1])
+			{
+				continue;
+			}
+			seen[slot - 1] = true;
 
 			// Quotes anywhere, as the CString version did with Remove('"').
 			value.erase(std::remove(value.begin(), value.end(), L'"'), value.end());

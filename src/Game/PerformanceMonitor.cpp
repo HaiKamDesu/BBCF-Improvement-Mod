@@ -168,7 +168,7 @@ namespace
 		const int result = NetLinkType::Detect((unsigned long)(uintptr_t)param);
 		InterlockedExchange(&g_linkType, result);
 		InterlockedExchange(&g_linkCheckRunning, 0);
-		LOG(1, "[PerfMonitor] network link: %s\n", result == Link_WiFi ? "wifi" : (result == Link_Wired ? "wired" : "unknown"));
+		LOG(1, "[PerfMonitor] network link: %s\n", result == Link_WiFi ? "wifi" : (result == Link_Wired ? "wired" : (result == Link_Vpn ? "vpn" : "unknown")));
 		return 0;
 	}
 
@@ -1432,6 +1432,12 @@ namespace
 		memcpy(bytes, &p2, sizeof(p2));
 		IngestReport(g_peers[g_playerPeer[1]].steamId, bytes, (uint32_t)sizeof(bytes), true);
 	}
+}
+
+void PerformanceMonitor::RollbackTotals(uint32_t* rollbacks, uint32_t* resimFrames)
+{
+	if (rollbacks) *rollbacks = g_totalRollbacks;
+	if (resimFrames) *resimFrames = g_totalResimFrames;
 }
 
 double PerformanceMonitor::CapacityPercent(uint32_t frameUs)

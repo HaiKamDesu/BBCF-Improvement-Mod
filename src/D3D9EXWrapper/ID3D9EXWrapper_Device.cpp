@@ -1,10 +1,23 @@
+#include "Game/DefaultSelections.h"
+#include "Hooks/hooks_detours.h"
+#include "D3D9EXWrapper/ScreenScaling.h"
+#include "Game/GameDisplayOptions.h"
+#include "Game/ReplayAi/BotFarm.h"
+#include "Game/ReplayFiles/ReplayLibrary.h"
+#include "Game/ReplayFiles/ReplayLinks.h"
 #include "ID3D9EXWrapper_Device.h"
 #include "Game/NetplayArenaKeeper.h"
 
+#include "Core/Automation.h"
+#include "Core/OfflineMode.h"
+#include "Game/ReplayAi/ReplaySim.h"
+#include "Game/ReplayAi/BotBuilder.h"
+#include "Game/ReplayAi/BotRuntime.h"
 #include "Core/ExitDiagnostics.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
 #include "Game/FrameStallDiagnostics.h"
+#include "Game/HatRenderer.h"
 #include "Game/MatchState.h"
 #include "Game/PerformanceMonitor.h"
 #include "Hooks/hooks_bbcf.h"
@@ -176,13 +189,33 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::Reset(D3DPRESENT_PARAMETERS* pPresent
 	return hr;
 }
 
+// The copy of the game a bot build is watched in runs its frames uncapped while a battle
+// loads; showing each of them kept the Steam overlay and the display driver busy for
+// nothing. During a build the screen is updated 60 times a second at most.
+static bool BuildPresentTooSoon()
+{
+	if (!BotBuilder::Busy())
+		return false;
+	static ULONGLONG last = 0;
+	const ULONGLONG now = GetTickCount64();
+	if (now - last < 16)
+		return true;
+	last = now;
+	return false;
+}
+
 HRESULT APIENTRY Direct3DDevice9ExWrapper::Present(CONST RECT* pSourceRect, CONST RECT* pDestRect, HWND hDestWindowOverride, CONST RGNDATA* pDirtyRegion)
 {
 	LOG(7, "Present\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;   // a hidden Replay AI worker shows nothing
+	if (BuildPresentTooSoon())
+		return D3D_OK;
 	// Timed so vsync/driver waiting can be separated from the rest of the
 	// frame in FrameStallIncidents.log - see FrameStallDiagnostics.h.
 	FrameStallDiagnostics::ScopedSection section(FrameStallDiagnostics::Section_Present);
 	const HRESULT hr = m_Direct3DDevice9Ex->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
+	HatRenderer::OnPresent();
 	PerformanceMonitor::OnPresentDone();
 	ExitDiagnostics::OnPresentResult("Present", hr);
 	return hr;
@@ -305,6 +338,11 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetFrontBufferData(UINT iSwapChain, I
 HRESULT APIENTRY Direct3DDevice9ExWrapper::StretchRect(IDirect3DSurface9* pSourceSurface, CONST RECT* pSourceRect, IDirect3DSurface9* pDestSurface, CONST RECT* pDestRect, D3DTEXTUREFILTERTYPE Filter)
 {
 	LOG(7, "StretchRect\n");
+	{
+		HRESULT scaledHr = D3D_OK;
+		if (ScreenScaling::StretchRect(m_Direct3DDevice9Ex, pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter, scaledHr))
+			return scaledHr;
+	}
 
 	if (pSourceRect)
 	{
@@ -382,6 +420,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetDepthStencilSurface(IDirect3DSurfa
 HRESULT APIENTRY Direct3DDevice9ExWrapper::BeginScene()
 {
 	LOG(7, "BeginScene\n");
+	HatRenderer::OnBeginScene();   // the frame is recorded, nothing drawn yet: character select hats
 	return m_Direct3DDevice9Ex->BeginScene();
 }
 
@@ -396,6 +435,16 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 	}
 	FrameStallDiagnostics::OnFrameBegin();
 	PerformanceMonitor::OnEndSceneBegin();
+	Automation::OnFrame();
+	OfflineMode::OnFrame();
+	ReplaySim::OnFrame();
+	InstallSharedFileReadHook();
+	ReplayLibrary::Tick();
+	ReplayLinks::Tick();
+	GameDisplayOptions::Tick();      // display options applied / saved the way the game's menu does
+	BotBuilder::WorkerOnFrame();
+	BotBuilder::OnFrame();
+	BotRuntime::OnFrame();
 	{
 		FrameStallDiagnostics::ScopedSection section(FrameStallDiagnostics::Section_MatchState);
 		MatchState::OnUpdate();
@@ -409,6 +458,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 		// of drawing the old States window. Their controls now live on mod-menu pages, so
 		// they are pumped here instead of dying whenever the menu is closed.
 		ScrWindow::Tick();
+		DefaultSelections::Tick();
 		// PC performance panel: folds its frame/rollback timings into a report twice a
 		// second and exchanges it with the opponent. One compare on the other frames.
 		PerformanceMonitor::Tick();
@@ -438,6 +488,8 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 HRESULT APIENTRY Direct3DDevice9ExWrapper::Clear(DWORD Count, CONST D3DRECT* pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil)
 {
 	LOG(7, "Clear\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
 	return m_Direct3DDevice9Ex->Clear(Count, pRects, Flags, Color, Z, Stencil);
 }
 
@@ -579,6 +631,8 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetTexture(DWORD Stage, IDirect3DBase
 HRESULT APIENTRY Direct3DDevice9ExWrapper::SetTexture(DWORD Stage, IDirect3DBaseTexture9* pTexture)
 {
 	LOG(7, "SetTexture 0x%p\n", pTexture);
+	if (HatRenderer::Intercepting())
+		HatRenderer::OnSetTexture(Stage, pTexture);
 	return m_Direct3DDevice9Ex->SetTexture(Stage, pTexture);
 }
 
@@ -685,25 +739,45 @@ float APIENTRY Direct3DDevice9ExWrapper::GetNPatchMode()
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
 {
 	LOG(7, "DrawPrimitive\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
+	if (HatRenderer::Intercepting())
+		return HatRenderer::DrawPrimitive(m_Direct3DDevice9Ex, PrimitiveType, StartVertex, PrimitiveCount);
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, PrimitiveCount);
 	return m_Direct3DDevice9Ex->DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawIndexedPrimitive(D3DPRIMITIVETYPE PrimitiveType, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT startIndex, UINT primCount)
 {
 	LOG(7, "DrawIndexedPrimitive\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
 	Settings::savedSettings.isFiltering = true;
+	if (HatRenderer::Intercepting())
+		return HatRenderer::DrawIndexedPrimitive(m_Direct3DDevice9Ex, PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, primCount);
 	return m_Direct3DDevice9Ex->DrawIndexedPrimitive(PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, CONST void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
 	LOG(7, "DrawPrimitiveUP\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, PrimitiveCount);
 	return m_Direct3DDevice9Ex->DrawPrimitiveUP(PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT MinVertexIndex, UINT NumVertices, UINT PrimitiveCount, CONST void* pIndexData, D3DFORMAT IndexDataFormat, CONST void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
 	LOG(7, "DrawIndexedPrimitiveUP\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, PrimitiveCount);
 	return m_Direct3DDevice9Ex->DrawIndexedPrimitiveUP(PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
 }
 
@@ -934,9 +1008,14 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::ComposeRects(IDirect3DSurface9* pSrc,
 HRESULT APIENTRY Direct3DDevice9ExWrapper::PresentEx(CONST RECT* pSourceRect, CONST RECT* pDestRect, HWND hDestWindowOverride, CONST RGNDATA* pDirtyRegion, DWORD dwFlags)
 {
 	LOG(7, "PresentEx 0x%p 0x%p\n", pSourceRect, pDestRect);
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;   // a hidden Replay AI worker shows nothing
+	if (BuildPresentTooSoon())
+		return D3D_OK;
 	// Same accounting as Present() above; BBCF uses the Ex path in practice.
 	FrameStallDiagnostics::ScopedSection section(FrameStallDiagnostics::Section_Present);
 	const HRESULT hr = m_Direct3DDevice9Ex->PresentEx(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
+	HatRenderer::OnPresent();
 	PerformanceMonitor::OnPresentDone();
 	ExitDiagnostics::OnPresentResult("PresentEx", hr);
 	return hr;
@@ -981,6 +1060,8 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetMaximumFrameLatency(UINT* pMaxLate
 HRESULT APIENTRY Direct3DDevice9ExWrapper::CheckDeviceState(HWND hDestinationWindow)
 {
 	LOG(7, "CheckDeviceState\n");
+	if (BotFarm::Headless())
+		return S_OK;   // the null device has no window state to ask about (d3d9 faults if asked)
 	const HRESULT hr = m_Direct3DDevice9Ex->CheckDeviceState(hDestinationWindow);
 	ExitDiagnostics::OnDeviceCall("CheckDeviceState", hr);
 	return hr;

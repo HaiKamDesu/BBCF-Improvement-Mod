@@ -4,11 +4,14 @@
 
 #include "Core/Localization.h"
 #include "Core/logger.h"
+#include "Core/utils.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include "imgui_internal.h"
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -25,11 +28,65 @@ namespace
 	const size_t kRetainBufferBytes = 1536 * 1024;
 
 	constexpr const char* kFileDialogOwner = "log_window";
+
+	bool Contains(const char* begin, const char* end, const char* word)
+	{
+		const size_t n = strlen(word);
+		for (const char* p = begin; p + n <= end; ++p)
+			if (memcmp(p, word, n) == 0)
+				return true;
+		return false;
+	}
+
+	// One line of the log. Problems stand out (red for errors and crashes, gold for warnings),
+	// and the "[date][thread][level]" stamp at the start is faint so the message reads first.
+	// plain: one TextUnformatted, for copying to the clipboard as it is in the file.
+	void DrawLine(const char* line, const char* end, bool plain)
+	{
+		if (plain)
+		{
+			ImGui::TextUnformatted(line, end);
+			return;
+		}
+		ImU32 colour = LabUi::Soft();
+		if (Contains(line, end, "error") || Contains(line, end, "Error") || Contains(line, end, "ERROR") ||
+			Contains(line, end, "[Crash]") || Contains(line, end, "failed") || Contains(line, end, "FAILED"))
+			colour = LabUi::Bad();
+		else if (Contains(line, end, "warn") || Contains(line, end, "Warn") || Contains(line, end, "WARN"))
+			colour = LabUi::Gold();
+
+		// "[2026-12-16 11:35:04.376][T166692][L1] " - up to the "]" after the level.
+		const char* stampEnd = nullptr;
+		if (end - line > 4 && line[0] == '[')
+		{
+			for (const char* p = line; p + 3 < end && p - line < 64; ++p)
+				if (p[0] == ']' && p[1] == '[' && p[2] == 'L')
+				{
+					const char* close = (const char*)memchr(p + 2, ']', end - (p + 2));
+					if (close)
+						stampEnd = close + 1;
+					break;
+				}
+		}
+		if (stampEnd)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Faint()));
+			ImGui::TextUnformatted(line, stampEnd);
+			ImGui::PopStyleColor();
+			ImGui::SameLine(0.0f, 0.0f);
+			line = stampEnd;
+		}
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(colour));
+		ImGui::TextUnformatted(line, end);
+		ImGui::PopStyleColor();
+	}
 }
 
 void LogWindow::BeforeDraw()
 {
-	ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(760, 460), ImGuiCond_FirstUseEver);
+	// Solid, unlike the overlay's usual see-through windows: this one is read line by line.
+	ImGui::SetNextWindowBgAlpha(0.97f);
 }
 
 void LogWindow::ResetView()
@@ -148,8 +205,7 @@ void LogWindow::DrawSaveAsButton()
 			m_logger.Log("[error] Failed to save debug log to '%s'\n", result.path.c_str());
 	}
 
-	ImGui::BeginDisabled(NativeFileDialog::IsOpen());
-	if (ImGui::Button(Messages.Save_as()))
+	if (LabUi::IconTextButton("##log_save", LabUi::Icon_Download, Messages.Save_as(), false, NativeFileDialog::IsOpen()))
 	{
 		NativeFileDialog::Request request;
 		request.save = true;
@@ -159,37 +215,52 @@ void LogWindow::DrawSaveAsButton()
 		request.initialPath = "DEBUG.txt";
 		NativeFileDialog::Open(kFileDialogOwner, request);
 	}
-	ImGui::EndDisabled();
+	LabUi::ItemTip(L("Saves a copy of the whole DEBUG.txt, for a bug report.").c_str());
 }
 
 void LogWindow::Draw()
 {
 	PollDebugFile();
+	LabUi::Scope look;
+	const float em = LabUi::Em();
 
-	if (ImGui::Button(Messages.Clear()))
+	// ---- the bar: search on the left, what to do with the log on the right
+	const float side = ImGui::GetFrameHeight();
+	const std::string copy = L("Copy");
+	const float buttonPad = 10.0f * em + 16.0f * em + 6.0f * em + 10.0f * em;
+	const float buttonsW = ImGui::CalcTextSize(copy.c_str()).x + ImGui::CalcTextSize(Messages.Save_as()).x + buttonPad * 2.0f + side + 6.0f * em * 3.0f;
+	ImGui::SetNextItemWidth((std::max)(120.0f * em, ImGui::GetContentRegionAvail().x - buttonsW));
+	if (ImGui::InputTextWithHint("##log_filter", L("Search the log...").c_str(), m_filter.InputBuf, IM_ARRAYSIZE(m_filter.InputBuf)))
+		m_filter.Build();
+	ImGui::SameLine(0.0f, 6.0f * em);
+	const bool copyPressed = LabUi::IconTextButton("##log_copy", LabUi::Icon_Export, copy.c_str());
+	LabUi::ItemTip(m_filter.IsActive() ? L("Copies the lines the search shows.").c_str() : L("Copies every line in this view.").c_str());
+	ImGui::SameLine(0.0f, 6.0f * em);
+	DrawSaveAsButton();
+	ImGui::SameLine(0.0f, 6.0f * em);
+	if (LabUi::IconButton("##log_clear", LabUi::Icon_Trash, side, LabUi::Soft(), L("Clear this view. DEBUG.txt itself keeps everything.").c_str()))
 	{
 		// Clears the view only; DEBUG.txt itself keeps everything.
 		ResetView();
 	}
-	ImGui::SameLine();
-	bool copyPressed = ImGui::Button(Messages.Copy_to_clipboard());
-	ImGui::SameLine();
-	DrawSaveAsButton();
-	ImGui::SameLine();
-	m_filter.Draw(Messages.Search(), -100.0f);
 
 	if (!IsLoggingEnabled())
 	{
-		ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
-			"Debug logging is disabled. Enable \"Generate debug logs\" in Settings to feed this window.");
-	}
-	if (m_trimmed)
-	{
-		ImGui::TextDisabled("Older lines were trimmed from this view. The full log is in BBCF_IM\\DEBUG.txt.");
+		LabUi::BeginBanner("##log_off", LabUi::Gold(0.14f));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Gold()));
+		ImGui::TextWrapped("%s", L("Debug logging is off. Turn on \"Generate debug logs\" in Settings to fill this window.").c_str());
+		ImGui::PopStyleColor();
+		LabUi::EndBanner();
 	}
 
-	ImGui::Separator();
-	ImGui::BeginChild("scrolling", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
+	// ---- the log, in a card
+	const float footerH = ImGui::GetTextLineHeight() + ImGui::GetStyle().ItemSpacing.y;
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Row(LabUi::kCardAlpha)));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * em, 8.0f * em));
+	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * em);
+	ImGui::BeginChild("scrolling", ImVec2(0, -footerH), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_HorizontalScrollbar);
+	ImGui::PopStyleVar(2);
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 2.0f * em));
 	if (copyPressed)
 	{
 		ImGui::LogToClipboard();
@@ -206,7 +277,7 @@ void LogWindow::Draw()
 			const char* lineEnd = (line_no < (int)m_lineOffsets.size()) ? bufBegin + m_lineOffsets[line_no] : NULL;
 			if (!m_filter.IsActive() || m_filter.PassFilter(line, lineEnd))
 			{
-				ImGui::TextUnformatted(line, lineEnd);
+				DrawLine(line, lineEnd ? lineEnd : bufEnd, copyPressed);
 			}
 			line = lineEnd && lineEnd + 1 < bufEnd ? lineEnd + 1 : NULL;
 		}
@@ -223,11 +294,12 @@ void LogWindow::Draw()
 			{
 				const char* line = (line_no > 0) ? bufBegin + m_lineOffsets[line_no - 1] + 1 : bufBegin;
 				const char* lineEnd = (line_no < (int)m_lineOffsets.size()) ? bufBegin + m_lineOffsets[line_no] : bufEnd;
-				ImGui::TextUnformatted(line, lineEnd);
+				DrawLine(line, lineEnd, false);
 			}
 		}
 		clipper.End();
 	}
+	ImGui::PopStyleVar();
 
 	// Handle automatic scrolling
 	if (m_prevScrollMaxY < ImGui::GetScrollMaxY())
@@ -241,4 +313,14 @@ void LogWindow::Draw()
 	}
 
 	ImGui::EndChild();
+	ImGui::PopStyleColor();
+
+	// ---- under it: where this comes from, and whether older lines were dropped
+	{
+		const int lines = (int)m_lineOffsets.size();
+		std::string status = FormatText(L("%d lines, live from BBCF_IM\\DEBUG.txt").c_str(), lines);
+		if (m_trimmed)
+			status += "  -  " + L("older lines were trimmed from this view; the full log is in the file");
+		ImGui::TextDisabled("%s", status.c_str());
+	}
 }

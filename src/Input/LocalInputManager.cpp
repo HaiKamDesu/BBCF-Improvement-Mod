@@ -9,8 +9,11 @@
 #include "Core/Settings.h"
 #include "Core/utils.h"
 #include "Game/gamestates.h"
+#include "Game/ReplayAi/BotFarm.h"
+#include "Game/ReplayAi/ReplaySim.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cstdarg>
 #include <cstdio>
 #include <deque>
@@ -25,8 +28,21 @@ namespace LocalInput
 {
 	namespace
 	{
-		constexpr ULONGLONG kMinGameTickMs = 4;   // controller updates within a frame share one poll
 		constexpr ULONGLONG kMinUiTickMs = 30;    // when the game is not ticking controllers
+		// Backstop for the per-controller tick detection: the controllers of one game tick are
+		// asked microseconds apart, so a call this long after the last poll is a new tick even
+		// if that controller was not asked last time. QPC, not GetTickCount64 (~15.6 ms steps).
+		constexpr double kGameTickBackstopMs = 3.0;
+
+		double PreciseNowMs()
+		{
+			static LARGE_INTEGER frequency = {};
+			if (frequency.QuadPart == 0)
+				QueryPerformanceFrequency(&frequency);
+			LARGE_INTEGER counter;
+			QueryPerformanceCounter(&counter);
+			return static_cast<double>(counter.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart);
+		}
 
 		struct Profile
 		{
@@ -53,6 +69,7 @@ namespace LocalInput
 		// Typed into the game's text box: keys held when it closed stay out of the game
 		// until released, so the Enter that sent a chat line is not also a fresh press.
 		bool textEntryHoldoff = false;
+		bool muteHoldoff = false;   // was muted (Manager::SetGameInputMuted): held controls wait for a release
 		// Diagnostics
 		ULONGLONG connectedAt = 0;
 		bool firstInputLogged = false;  // since it last (re)connected or changed side
@@ -573,6 +590,11 @@ namespace LocalInput
 		}
 	}
 
+	int Manager::KeyboardFocusState() const
+	{
+		return m_lastFocusState;
+	}
+
 	void Manager::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		if (!m_active || !g_backend)
@@ -584,10 +606,9 @@ namespace LocalInput
 			else if (msg == WM_KILLFOCUS) focused = false;
 			else if (msg == WM_SETFOCUS) focused = true;
 			else focused = LOWORD(wParam) != WA_INACTIVE;
-			static int lastFocused = -1;
-			if (lastFocused != (focused ? 1 : 0))
+			if (m_lastFocusState != (focused ? 1 : 0))
 			{
-				lastFocused = focused ? 1 : 0;
+				m_lastFocusState = focused ? 1 : 0;
 				LOG(1, "[LocalInput] game window %s: keyboards %s, pads keep working\n",
 					focused ? "focused" : "lost focus", focused ? "live again" : "released and ignored");
 			}
@@ -598,18 +619,61 @@ namespace LocalInput
 
 	// ---------------------------------------------------------------- per frame
 
-	void Manager::Tick(bool fromGameHook)
+	void Manager::Tick(bool fromGameHook, uint32_t controllerBit)
 	{
 		if (!m_active)
 			return;
+		// A game tick asks each controller for its word once, so one poll serves every
+		// controller until one of them asks again - that second ask is the next tick. This
+		// used to be "at least 4 ms since the last poll" on GetTickCount64, which moves in
+		// ~15.6 ms steps: two game ticks landing in the same step (any frame shorter than a
+		// step, which frame-pacing jitter produces all the time) read 0 ms apart and the
+		// second tick was handed the first one's sample. A direction held for about one
+		// frame - the 2 in a quick 41236 or 63214 - then never reached the game.
 		const ULONGLONG now = GetTickCount64();
-		if (now - m_lastTickMs < (fromGameHook ? kMinGameTickMs : kMinUiTickMs))
+		// Replays fast-forwarded (bot builds, tests, the replay theater at speed) run thousands of game
+		// ticks a second, each asking the controllers: a fresh device poll on every one of them made
+		// recording ~30% slower (bench 190 -> 252 s, 2026-11-21). Their input comes from the replay; the
+		// frame's drawn tick still polls, and a hidden worker copy has no player at all.
+		if (fromGameHook && (ReplaySim::InExtraTick() || BotFarm::Headless()))
 			return;
+		if (fromGameHook)
+		{
+			static double s_lastGamePollMs = 0.0;
+			const double preciseNow = PreciseNowMs();
+			if (controllerBit != 0 && (m_controllersSincePoll & controllerBit) == 0
+				&& preciseNow - s_lastGamePollMs < kGameTickBackstopMs)
+			{
+				m_controllersSincePoll |= controllerBit;
+				return;
+			}
+			m_controllersSincePoll = controllerBit;
+			s_lastGamePollMs = preciseNow;
+		}
+		else
+		{
+			if (now - m_lastTickMs < kMinUiTickMs)
+				return;
+			// The next controller call polls again rather than trusting this sample, so the
+			// game's tick never reads input older than its own start.
+			m_controllersSincePoll = 0;
+		}
 		m_lastTickMs = now;
 
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (!g_backend)
 			return;
+		{
+			// Injected keys are the played keyboard's own (vanilla), unless the player moved
+			// the injected-input device to Player 2 to use it as the other player.
+			auto injected = g_profiles.find("KB:virtual");
+			std::vector<std::string> hidden;
+			for (const auto& entry : g_profiles)
+				if (entry.second.ignored && entry.first.compare(0, 3, "KB:") == 0)
+					hidden.push_back(entry.first);
+			g_backend->SetKeyboardRouting(injected != g_profiles.end() &&
+				injected->second.pinned && injected->second.pinnedSide == Side_P2, hidden);
+		}
 		g_backend->Poll(g_snapshots);
 		ApplySnapshots();
 		if (fromGameHook)
@@ -871,6 +935,12 @@ namespace LocalInput
 
 			if (capturing)
 				continue; // rebinding: nothing reaches the game
+			if (m_gameInputMuted)
+				device->muteHoldoff = true;
+			else if (device->muteHoldoff && (device->menuWord | device->buttons) == 0)
+				device->muteHoldoff = false;
+			if (device->muteHoldoff)
+				continue; // a mod screen covers the game, or was just closed with this held
 			if (device->snap.kind == DeviceKind::Keyboard && m_overlayWantsKeyboard)
 				continue; // typing into the overlay
 			if (device->snap.kind == DeviceKind::Keyboard)
@@ -1059,6 +1129,37 @@ namespace LocalInput
 			out.push_back(view);
 		}
 		return out;
+	}
+
+	void Manager::KeyboardGameButtonTable(uint32_t (&table)[kMaxControls]) const
+	{
+		std::fill(std::begin(table), std::end(table), 0u);
+		if (!m_active)
+		{
+			// The game's own handling: one keyboard, on Player 1, with the game's records.
+			for (const auto& entry : GameKeyConfig::EffectiveMapping(DeviceKind::Keyboard, GameKeyConfig::GameKeyboardRecords(0), 0))
+				if (entry.first > 0 && entry.first < kMaxControls)
+					table[entry.first] |= entry.second;
+			return;
+		}
+		// Keyboards someone has typed on. A keyboard never typed on is usually a virtual one
+		// nobody plays on; it only counts when it is all there is.
+		const std::vector<DeviceView> devices = Devices();
+		for (int pass = 0; pass < 2; ++pass)
+		{
+			bool any = false;
+			for (const DeviceView& device : devices)
+			{
+				if (device.kind != DeviceKind::Keyboard || !device.connected || device.ignored || (pass == 0 && device.idle))
+					continue;
+				any = true;
+				for (const auto& entry : GetMapping(device.id))
+					if (entry.first > 0 && entry.first < kMaxControls)
+						table[entry.first] |= entry.second;
+			}
+			if (any)
+				break;
+		}
 	}
 
 	void Manager::Assign(const std::string& id, Side side)

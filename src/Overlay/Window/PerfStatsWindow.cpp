@@ -10,10 +10,13 @@
 #include "Game/PerformanceMonitor.h"
 #include "Game/Room/RoomMemberEntry.h"
 #include "Network/RoomManager.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Widget/SteamUserMenu.h"
 #include "Overlay/imgui_utils.h"
 
 #include "imgui_internal.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <cstdio>
 #include <string>
@@ -27,6 +30,8 @@ namespace
 	// ---- remembered layout (menus.ini, next to the window's own position) ----------------
 
 	bool g_detailsOpen = false; // the full table, closed by default
+	// A value in the details showed its own tooltip this frame: the row's one waits.
+	bool g_cellTipShown = false;
 
 	void* Layout_ReadOpen(ImGuiContext*, ImGuiSettingsHandler*, const char* name)
 	{
@@ -47,46 +52,41 @@ namespace
 		buf->appendf("Details=%d\n\n", g_detailsOpen ? 1 : 0);
 	}
 
-	// HoverTooltip does not wrap, and these are sentences: same delay, wrapped like the (?) markers.
-	void WrappedTip(const char* text)
-	{
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
-			ImGui::SetTooltipWrapped(text);
-	}
-
-	const ImVec4 kGood(0.45f, 0.90f, 0.45f, 1.0f);
-	const ImVec4 kWarn(1.00f, 0.65f, 0.20f, 1.0f);
-	const ImVec4 kBad(1.00f, 0.38f, 0.32f, 1.0f);
-	const ImVec4 kDim(0.62f, 0.62f, 0.62f, 1.0f);
+	// The mod's palette (LabUi): green fine, gold borderline, red the cause, faint unknown.
+	ImVec4 V4(ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); }
+	ImVec4 GoodC() { return V4(LabUi::Good()); }
+	ImVec4 WarnC() { return V4(LabUi::Gold()); }
+	ImVec4 BadC() { return V4(LabUi::Bad()); }
+	ImVec4 DimC() { return V4(LabUi::Faint()); }
 
 	ImVec4 CapacityColor(double percent)
 	{
-		if (percent < 100.0) return kBad;
-		if (percent < 120.0) return kWarn;
-		return kGood;
+		if (percent < 100.0) return BadC();
+		if (percent < 120.0) return WarnC();
+		return GoodC();
 	}
 
 	// Rollbacks in BBCF go up to 8 frames deep, all re-simulated inside one 60 FPS frame.
 	ImVec4 HeadroomColor(int frames)
 	{
-		if (frames < 0) return kDim;
-		if (frames < 3) return kBad;
-		if (frames < 8) return kWarn;
-		return kGood;
+		if (frames < 0) return DimC();
+		if (frames < 3) return BadC();
+		if (frames < 8) return WarnC();
+		return GoodC();
 	}
 
 	ImVec4 PingColor(unsigned ms)
 	{
-		if (ms < 80) return kGood;
-		if (ms < 150) return kWarn;
-		return kBad;
+		if (ms < 80) return GoodC();
+		if (ms < 150) return WarnC();
+		return BadC();
 	}
 
 	ImVec4 GapColor(unsigned ms)
 	{
-		if (ms < 60) return kGood;
-		if (ms < 120) return kWarn;
-		return kBad;
+		if (ms < 60) return GoodC();
+		if (ms < 120) return WarnC();
+		return BadC();
 	}
 
 	float BarWidth() { return 120.0f * ImGui::GetFontSize() / 13.0f; }
@@ -95,16 +95,18 @@ namespace
 	void DrawBar(float fraction, float mark, const ImVec4& color)
 	{
 		const float width = BarWidth();
-		const float height = 4.0f;
+		const float height = 4.0f * LabUi::Em();
 		if (fraction < 0.0f) fraction = 0.0f;
 		if (fraction > 1.0f) fraction = 1.0f;
 
 		ImDrawList* const draw = ImGui::GetWindowDrawList();
 		const ImVec2 p = ImGui::GetCursorScreenPos();
-		draw->AddRectFilled(p, ImVec2(p.x + width, p.y + height), IM_COL32(255, 255, 255, 40));
-		draw->AddRectFilled(p, ImVec2(p.x + width * fraction, p.y + height), ImGui::GetColorU32(color));
+		const float r = height * 0.5f;
+		draw->AddRectFilled(p, ImVec2(p.x + width, p.y + height), LabUi::Field(), r);
+		if (fraction > 0.0f)
+			draw->AddRectFilled(p, ImVec2(p.x + (std::max)(height, width * fraction), p.y + height), ImGui::GetColorU32(color), r);
 		const float mx = p.x + width * mark;
-		draw->AddLine(ImVec2(mx, p.y - 2.0f), ImVec2(mx, p.y + height + 2.0f), IM_COL32(255, 255, 255, 200), 1.0f);
+		draw->AddLine(ImVec2(mx, p.y - 2.0f), ImVec2(mx, p.y + height + 2.0f), LabUi::Text(0.75f), 1.0f);
 		ImGui::Dummy(ImVec2(width, height + 2.0f));
 	}
 
@@ -116,9 +118,12 @@ namespace
 	// in the tooltip. A bare "-" is kept for real failures only.
 	void Pending(const char* word, const char* why)
 	{
-		ImGui::TextColored(kDim, "%s", L(word).c_str());
+		ImGui::TextColored(DimC(), "%s", L(word).c_str());
 		if (why && *why && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
+		{
 			ImGui::SetTooltipWrapped(L(why).c_str());
+			g_cellTipShown = true;
+		}
 	}
 
 	void Measuring() { Pending("measuring...", "Collecting the first numbers; this takes a few seconds."); }
@@ -148,19 +153,19 @@ namespace
 	{
 		if (!HasFrames(r))
 		{
-			ImGui::TextColored(kDim, "%s", L("Measuring...").c_str());
+			ImGui::TextColored(DimC(), "%s", L("Measuring...").c_str());
 			ImGui::TextUnformatted(" ");
 			return;
 		}
 
 		const double percent = CapacityPercent(r.gameDrawP90Us);
 		if (IsStruggling(r))
-			ImGui::TextColored(kBad, "%s", r.gameDrawP90Us > (uint32_t)kBudgetUs
+			ImGui::TextColored(BadC(), "%s", r.gameDrawP90Us > (uint32_t)kBudgetUs
 				? L("Too slow for 60 FPS").c_str() : L("Dropping frames").c_str());
 		else if (percent < 120.0)
-			ImGui::TextColored(kWarn, "%s", L("OK, little headroom").c_str());
+			ImGui::TextColored(WarnC(), "%s", L("OK, little headroom").c_str());
 		else
-			ImGui::TextColored(kGood, "%s", L("Good").c_str());
+			ImGui::TextColored(GoodC(), "%s", L("Good").c_str());
 
 		// Judged against the rollback depth this connection really produces, and only once
 		// there are enough rollbacks to trust; a perfect connection may have none at all.
@@ -168,13 +173,13 @@ namespace
 		if (!online)
 			ImGui::TextUnformatted(" ");
 		else if (capacity > 0)
-			ImGui::TextColored(kGood, "%s", L("Rollback: OK").c_str());
+			ImGui::TextColored(GoodC(), "%s", L("Rollback: OK").c_str());
 		else if (capacity < 0)
-			ImGui::TextColored(kWarn, "%s", L("Rollback: may lag").c_str());
+			ImGui::TextColored(WarnC(), "%s", L("Rollback: may lag").c_str());
 		else if (r.totalRollbacks == 0 && r.rollbackSamples == 0)
-			ImGui::TextColored(kGood, "%s", L("Rollback: none yet").c_str());
+			ImGui::TextColored(GoodC(), "%s", L("Rollback: none yet").c_str());
 		else
-			ImGui::TextColored(kDim, "%s", L("Rollback: too few to judge").c_str());
+			ImGui::TextColored(DimC(), "%s", L("Rollback: too few to judge").c_str());
 	}
 
 	void GameDrawCell(const Report& r)
@@ -192,7 +197,7 @@ namespace
 		const double percent = CapacityPercent(r.resimFrameAvgUs);
 		const int headroom = RollbackHeadroomFrames(r);
 		const int capacity = RollbackCapacityOk(r);
-		const ImVec4 color = capacity < 0 ? kWarn : (capacity > 0 ? kGood : ImGui::GetStyleColorVec4(ImGuiCol_Text));
+		const ImVec4 color = capacity < 0 ? WarnC() : (capacity > 0 ? GoodC() : ImGui::GetStyleColorVec4(ImGuiCol_Text));
 		ImGui::TextColored(color, "%.0f%% (%.0f FPS)", percent, 1000000.0 / (double)r.resimFrameAvgUs);
 		DrawBar(headroom < 0 ? 0.0f : (float)headroom / 16.0f, 0.5f, color);
 	}
@@ -206,8 +211,8 @@ namespace
 	void RecentRollbacksCell(const Report& r)
 	{
 		if (!HasFrames(r)) { Dash(); return; }
-		if (r.rollbacksRecent == 0) { ImGui::TextColored(kGood, "0"); return; }
-		const ImVec4 color = (r.rollbacksRecent >= 4 || r.maxDepthRecent >= 3) ? kWarn : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+		if (r.rollbacksRecent == 0) { ImGui::TextColored(GoodC(), "0"); return; }
+		const ImVec4 color = (r.rollbacksRecent >= 4 || r.maxDepthRecent >= 3) ? WarnC() : ImGui::GetStyleColorVec4(ImGuiCol_Text);
 		ImGui::TextColored(color, L("%u, deepest %u f").c_str(), (unsigned)r.rollbacksRecent, (unsigned)r.maxDepthRecent);
 	}
 
@@ -227,7 +232,7 @@ namespace
 	{
 		if (!HasFrames(r) || r.intervalAvgUs == 0) { Dash(); return; }
 		const double fps = 1000000.0 / (double)r.intervalAvgUs;
-		ImGui::TextColored(fps < 55.0 ? kBad : (fps < 59.0 ? kWarn : ImGui::GetStyleColorVec4(ImGuiCol_Text)),
+		ImGui::TextColored(fps < 55.0 ? BadC() : (fps < 59.0 ? WarnC() : ImGui::GetStyleColorVec4(ImGuiCol_Text)),
 			"%.1f (%s %.0f ms)", fps, L("longest").c_str(), r.intervalMaxUs / 1000.0);
 	}
 
@@ -242,7 +247,7 @@ namespace
 		const int headroom = RollbackHeadroomFrames(r);
 		if (headroom < 0) { NoResim(r); return; }
 		const int capacity = RollbackCapacityOk(r);
-		const ImVec4 color = capacity < 0 ? kWarn : (capacity > 0 ? kGood : ImGui::GetStyleColorVec4(ImGuiCol_Text));
+		const ImVec4 color = capacity < 0 ? WarnC() : (capacity > 0 ? GoodC() : ImGui::GetStyleColorVec4(ImGuiCol_Text));
 		if (headroom >= 99)
 			ImGui::TextColored(color, L("99+ (needs %d)").c_str(), RealisticRollbackDepth(r));
 		else
@@ -258,7 +263,7 @@ namespace
 	void JitterCell(const Report& r)
 	{
 		if (!HasNet(r)) { NetMeasuring(); return; }
-		ImGui::TextColored(r.jitterMs >= 20 ? kWarn : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%u ms", (unsigned)r.jitterMs);
+		ImGui::TextColored(r.jitterMs >= 20 ? WarnC() : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%u ms", (unsigned)r.jitterMs);
 	}
 
 	void SilenceCell(const Report& r)
@@ -288,7 +293,7 @@ namespace
 	void RelayPingCell(const Report& r)
 	{
 		if (r.relayPingMs == 0) { Pending("measuring...", "Steam is still measuring the ping to its servers; it starts when you enter online mode and takes a few seconds."); return; }
-		ImGui::TextColored(r.relayPingMs >= kSlowLineRelayMs ? kWarn : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%u ms", (unsigned)r.relayPingMs);
+		ImGui::TextColored(r.relayPingMs >= kSlowLineRelayMs ? WarnC() : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%u ms", (unsigned)r.relayPingMs);
 	}
 
 	void RouteCell(const Report& r)
@@ -437,10 +442,10 @@ namespace
 	{
 		switch (kind)
 		{
-		case Lag_None:     return kGood;
-		case Lag_Distance: return kWarn;
-		case Lag_Checking: return kDim;
-		default:           return kBad;
+		case Lag_None:     return GoodC();
+		case Lag_Distance: return WarnC();
+		case Lag_Checking: return DimC();
+		default:           return BadC();
 		}
 	}
 
@@ -461,12 +466,12 @@ namespace
 
 	ImVec4 PcColor(PcRating r)
 	{
-		return r == Pc_Good ? kGood : (r == Pc_Struggling ? kBad : kDim);
+		return r == Pc_Good ? GoodC() : (r == Pc_Struggling ? BadC() : DimC());
 	}
 
 	const char* LinkWords(uint8_t link)
 	{
-		return link == Link_WiFi ? "on Wi-Fi" : (link == Link_Wired ? "wired" : "");
+		return link == Link_WiFi ? "on Wi-Fi" : (link == Link_Wired ? "wired" : (link == Link_Vpn ? "through a VPN" : ""));
 	}
 
 	// "Good (wired)", "Unstable (on Wi-Fi)"; just the rating when the link type is unknown.
@@ -489,7 +494,7 @@ namespace
 
 	ImVec4 ConnColor(ConnRating r)
 	{
-		return r == Conn_Good ? kGood : (r == Conn_Unknown ? kDim : kWarn);
+		return r == Conn_Good ? GoodC() : (r == Conn_Unknown ? DimC() : WarnC());
 	}
 
 	// One column of the plain view and of the details table.
@@ -531,7 +536,7 @@ namespace
 	{
 		bool online = false;
 		bool spectating = false;
-		bool offlineTest = false;
+		bool offline = false;   // in a match offline: only this PC, nothing to share or measure between
 		std::vector<PerfColumn> columns;
 		Perspective who;
 		LagVerdict verdict;
@@ -546,7 +551,7 @@ namespace
 		Model m;
 		m.online = IsOnlineMatchAsPlayer();
 		m.spectating = IsSpectating();
-		m.offlineTest = !m.online && !m.spectating && IsInAnyMatch() && Settings::settingsIni.enableInDevelopmentFeatures;
+		m.offline = !m.online && !m.spectating && IsInAnyMatch();
 		const Report& local = LocalReport();
 
 		if (m.spectating)
@@ -670,23 +675,23 @@ namespace
 			const bool slow0 = r.lastMile[0] >= kSlowLineRelayMs, slow1 = r.lastMile[1] >= kSlowLineRelayMs;
 			if (slow0 != slow1)
 			{
-				*color = kWarn;
+				*color = WarnC();
 				return who(slow0 ? 0 : 1,
 					"Recommendation: no VPN needed - the route is as short as it can be. Your own line is slow to reach the internet; only a better connection lowers that.",
 					"Recommendation: no VPN needed - the route is as short as it can be. Your opponent's line is slow to reach the internet; only a better connection lowers that.",
 					"Recommendation: no VPN needed - the route is as short as it can be. %s's line is slow to reach the internet; only a better connection lowers that.");
 			}
-			*color = kGood;
+			*color = GoodC();
 			return L("Recommendation: no VPN needed - the ping is what your locations allow.");
 		}
 		case Route_VpnSide:
-			*color = kBad;
+			*color = BadC();
 			return who(r.side,
 				"Recommendation: you should turn on your VPN (e.g. Cloudflare WARP) - your internet provider takes a long way to reach your opponent.",
 				"Recommendation: your opponent should turn on their VPN (e.g. Cloudflare WARP) - their internet provider takes a long way to reach you.",
 				"Recommendation: %s should turn on their VPN (e.g. Cloudflare WARP) - their internet provider takes a long way to reach the other player.");
 		case Route_VpnEither:
-			*color = kWarn;
+			*color = WarnC();
 			if (r.side < 0)
 				return L("Recommendation: either of you could try a VPN (e.g. Cloudflare WARP) - the path between your two providers is the slow part.");
 			return who(r.side,
@@ -694,16 +699,16 @@ namespace
 				"Recommendation: either of you could try a VPN (e.g. Cloudflare WARP) - start with your opponent, and if it doesn't help, you.",
 				"Recommendation: either player could try a VPN (e.g. Cloudflare WARP) - start with %s.");
 		case Route_LineSide:
-			*color = kWarn;
+			*color = WarnC();
 			return who(r.side,
 				"Recommendation: your own line is slow even to Valve's nearest server - a cable or a better connection will help more than a VPN.",
 				"Recommendation: your opponent's line is slow even to Valve's nearest server - a cable or a better connection will help them more than a VPN.",
 				"Recommendation: %s's line is slow even to Valve's nearest server - a cable or a better connection will help more than a VPN.");
 		case Route_CantCheckRelayed:
-			*color = kDim;
+			*color = DimC();
 			return L("Route check off: the connection goes through Steam's servers (no direct connection), so routes can't be compared.");
 		default:
-			*color = kDim;
+			*color = DimC();
 			return m.bothCapable ? L("Route check: waiting for both sides' numbers.")
 				: L("Route check: needs both players on this mod version.");
 		}
@@ -711,7 +716,12 @@ namespace
 
 	void LinkCell(const Report& r)
 	{
-		ImGui::TextUnformatted(r.linkType == Link_WiFi ? L("Wi-Fi").c_str() : (r.linkType == Link_Wired ? L("Wired").c_str() : L("Unknown").c_str()));
+		ImGui::TextUnformatted(r.linkType == Link_WiFi ? L("Wi-Fi").c_str() : (r.linkType == Link_Wired ? L("Wired").c_str() : (r.linkType == Link_Vpn ? L("VPN").c_str() : L("Unknown").c_str())));
+		if (r.linkType == Link_Vpn && ImGui::IsItemHovered())
+		{
+			ImGui::SetTooltipWrapped(L("Windows sends this PC's internet through a VPN or tunnel adapter, so whether the PC itself is on Wi-Fi or a cable is unknown. With split tunnelling the game may still go direct.").c_str());
+			g_cellTipShown = true;
+		}
 	}
 
 	void ExpectedPingCell(const Report& r)
@@ -756,6 +766,45 @@ namespace
 	};
 }
 
+namespace
+{
+	// The advice under the headline; for an unstable side, whether it is on Wi-Fi, a VPN or a cable.
+	std::string VerdictAdvice(const Model& m)
+	{
+		std::string advice = *SideAdvice(m.verdict.kind) ? L(SideAdvice(m.verdict.kind)) : std::string(" ");
+		if (m.verdict.kind == Lag_Unstable && m.verdict.side >= 0 && m.verdict.side < (int)m.columns.size())
+		{
+			// The side whose messages arrive late: say whether it is on Wi-Fi.
+			const Report* r = ReportOf(m.columns[m.verdict.side]);
+			if (r && r->linkType == Link_WiFi)
+				advice = L("That side is on Wi-Fi: a cable will most likely fix it.");
+			else if (r && r->linkType == Link_Vpn)
+				advice = L("That side goes through a VPN: playing without it (or excluding the game from it) is the first thing to try.");
+			else if (r && r->linkType == Link_Wired)
+				advice = L("That side is already wired, so it is the line itself or something else using it (downloads, streams, other devices).");
+		}
+		return advice;
+	}
+}
+
+bool PerfStatsWindow::GetLagVerdict(std::string* headline, std::string* advice, ImVec4* color)
+{
+	Model m = BuildModel();
+	if (!m.online && !m.spectating)
+		return false;
+	if (!m.hasVerdict)
+	{
+		if (headline) *headline = L("Checking... give it a few seconds of play.");
+		if (advice) advice->clear();
+		if (color) *color = DimC();
+		return true;
+	}
+	if (headline) *headline = SideHeadline(m.verdict, m.who);
+	if (advice) *advice = VerdictAdvice(m);
+	if (color) *color = HeadlineColor(m.verdict.kind);
+	return true;
+}
+
 void PerfStatsWindow::RegisterLayoutSettings()
 {
 	// AddSettingsHandler asserts on a duplicate type, and init can run again after a device loss.
@@ -787,17 +836,20 @@ void PerfStatsWindow::ToggleFromHotkey()
 
 namespace
 {
-	// The details table's widths, which also fix the window's width: everything in the window
-	// is laid out to this, so it never changes size as numbers come and go.
+	// The details' widths, which also fix the window's width: everything in the window is laid
+	// out to this, so it never changes size as numbers come and go.
 	struct Widths
 	{
 		float label;
 		float value;
-		float table; // with 2 value columns
+		float gap;     // between the details' columns
+		float table;   // label + 2 value columns
+		float window;  // the window's whole width
 	};
 
 	Widths ComputeWidths()
 	{
+		const float em = LabUi::Em();
 		Widths w;
 		w.label = ImGui::CalcTextSize(L("Status").c_str()).x;
 		for (const Row& row : kRows)
@@ -806,25 +858,292 @@ namespace
 			w.label = (std::max)(w.label, ImGui::CalcTextSize(L(row.label).c_str()).x);
 		w.value = BarWidth();
 		for (const char* key : { "Unstable", "Slow line" })
-			w.value = (std::max)(w.value, ImGui::CalcTextSize((L(key) + " (" + L("on Wi-Fi") + ")").c_str()).x + 12.0f);
+			w.value = (std::max)(w.value, ImGui::CalcTextSize((L(key) + " (" + L("on Wi-Fi") + ")").c_str()).x);
 		for (const char* sample : { "8888% (888 FPS)", "88.8 / 88.8 / 88.8 ms", "88.8 (longest 888 ms)" })
 			w.value = (std::max)(w.value, ImGui::CalcTextSize(sample).x);
 		for (const char* key : { "Rollback: too few to judge", "Too slow for 60 FPS", "OK, little headroom", "Steam relay",
-			"No opponent", "Older mod", "No update", "Waiting...", "Struggling (can't hold 60 FPS)", "%.2f ms + %.2f ms/frame" })
-			w.value = (std::max)(w.value, ImGui::CalcTextSize(L(key).c_str()).x + 12.0f);
-		const ImGuiStyle& style = ImGui::GetStyle();
-		w.table = w.label + w.value * 2.0f + style.CellPadding.x * 2.0f * 3.0f + 2.0f;
+			"No opponent", "Older mod", "No update", "Waiting...", "%.2f ms + %.2f ms/frame", "waiting for opponent" })
+			w.value = (std::max)(w.value, ImGui::CalcTextSize(L(key).c_str()).x);
+		w.gap = 12.0f * em;
+		w.table = w.label + (w.value + w.gap) * 2.0f;
+		// The details card's padding (10) on each side, inside the window's (10).
+		w.window = (std::max)(430.0f * em, w.table + 2.0f * 10.0f * em + 2.0f * 10.0f * em);
 		return w;
+	}
+
+	ImU32 U32(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
+
+	// A connection mark (three arcs over a dot), for the "Connection" rating. LabUi has no
+	// Wi-Fi/cable glyph and the rating covers both, so it is drawn here.
+	void DrawSignal(ImDrawList* draw, const ImVec2& c, float size, ImU32 col)
+	{
+		const float s = size / 16.0f;
+		const ImVec2 base(c.x, c.y + 5.0f * s);
+		draw->AddCircleFilled(base, 1.6f * s, col, 10);
+		for (int i = 1; i <= 3; ++i)
+		{
+			draw->PathArcTo(base, (3.2f * i + 0.6f) * s, -3.14159f * 0.78f, -3.14159f * 0.22f, 12);
+			draw->PathStroke(col, 0, 1.4f * s);
+		}
+	}
+
+	enum BlockIcon { Block_Pc, Block_Net, Block_Question };
+
+	// One rating in a player's card: an icon in the rating's colour, a faint label, the value
+	// under it (cut with "..." if it does not fit; the tooltip then has it whole), and the
+	// explanation when the mouse rests on it.
+	void RatingBlock(const char* id, BlockIcon icon, const char* label, const std::string& value, const ImVec4& colour,
+		float width, const char* tip)
+	{
+		const float em = LabUi::Em();
+		ImGui::PushID(id);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float line = ImGui::GetTextLineHeight();
+		const float h = line * 2.0f + 2.0f * em;
+		ImGui::InvisibleButton("##block", ImVec2(width, h));
+		const bool hovered = ImGui::IsItemHovered();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const ImU32 col = U32(colour);
+		const float iconSide = 22.0f * em;
+		const ImVec2 ic(p.x + iconSide * 0.5f, p.y + h * 0.5f);
+		draw->AddCircleFilled(ic, iconSide * 0.5f + 2.0f * em, U32(ImVec4(colour.x, colour.y, colour.z, 0.14f)), 24);
+		if (icon == Block_Pc)
+			LabUi::DrawIcon(draw, LabUi::Icon_Monitor, ic, 14.0f * em, col);
+		else if (icon == Block_Net)
+			DrawSignal(draw, ic, 15.0f * em, col);
+		else
+			LabUi::DrawIcon(draw, LabUi::Icon_Question, ic, 14.0f * em, col);
+		const float tx = p.x + iconSide + 10.0f * em;
+		draw->AddText(ImVec2(tx, p.y), LabUi::Faint(), label);
+		const float maxX = p.x + width;
+		LabUi::TextEllipsis(draw, ImVec2(tx, p.y + line + 2.0f * em), maxX, value.c_str(), col);
+		const bool cut = tx + ImGui::CalcTextSize(value.c_str()).x > maxX;
+		if (hovered && ((tip && *tip) || cut))
+		{
+			ImGui::BeginTooltip();
+			ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+			if (cut)
+				ImGui::TextColored(colour, "%s", value.c_str());
+			if (tip && *tip)
+				ImGui::TextUnformatted(tip);
+			ImGui::PopTextWrapPos();
+			ImGui::EndTooltip();
+		}
+		ImGui::PopID();
+	}
+
+	LabUi::Icon VerdictIcon(LagKind kind)
+	{
+		switch (kind)
+		{
+		case Lag_Checking: return LabUi::Icon_Refresh;
+		case Lag_None:     return LabUi::Icon_Chart;
+		case Lag_Pc:       return LabUi::Icon_Monitor;
+		case Lag_Distance: return LabUi::Icon_People;
+		default:           return LabUi::Icon_Swap;   // the connection or the route
+		}
+	}
+
+	// A section's name over its card, faint, like the main menu's pages.
+	void SectionLabel(const char* text)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Soft()));
+		ImGui::TextUnformatted(text);
+		ImGui::PopStyleColor();
+	}
+
+	// Text that wraps at the current window's edge, in a colour.
+	void WrappedColored(const ImVec4& colour, const std::string& text)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, colour);
+		ImGui::TextWrapped("%s", text.c_str());
+		ImGui::PopStyleColor();
+	}
+
+	// Pads the space used since `top` up to `lines` lines, so what follows stays put when the
+	// text above it changes length.
+	void ReserveLines(float top, float lines)
+	{
+		const float used = ImGui::GetCursorPosY() - top;
+		const float want = ImGui::GetTextLineHeightWithSpacing() * lines;
+		if (used < want)
+			ImGui::Dummy(ImVec2(1.0f, want - used - ImGui::GetStyle().ItemSpacing.y));
+	}
+
+	// The "Details" row: a chevron, the name and a faint line; the whole row toggles it.
+	bool DetailsToggle(bool open, bool offline = false)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float w = ImGui::GetContentRegionAvail().x;
+		const float h = ImGui::GetFrameHeight();
+		const bool pressed = ImGui::InvisibleButton("##perf_details_toggle", ImVec2(w, h));
+		const bool hovered = ImGui::IsItemHovered();
+		if (hovered)
+			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		if (hovered)
+			draw->AddRectFilled(p, ImVec2(p.x + w, p.y + h), LabUi::RowHover(), 5.0f * em);
+		const float cx = p.x + 10.0f * em, cy = p.y + h * 0.5f, a = 3.5f * em;
+		const ImU32 col = hovered ? LabUi::Text() : LabUi::Soft();
+		if (open)
+			draw->AddTriangleFilled(ImVec2(cx - a, cy - a * 0.6f), ImVec2(cx + a, cy - a * 0.6f), ImVec2(cx, cy + a * 0.7f), col);
+		else
+			draw->AddTriangleFilled(ImVec2(cx - a * 0.6f, cy - a), ImVec2(cx - a * 0.6f, cy + a), ImVec2(cx + a * 0.7f, cy), col);
+		const float ty = p.y + (h - ImGui::GetTextLineHeight()) * 0.5f;
+		const std::string name = L("Details");
+		draw->AddText(ImVec2(p.x + 22.0f * em, ty), col, name.c_str());
+		const std::string sub = offline ? L("every number") : L("every number, for both sides");
+		draw->AddText(ImVec2(p.x + 22.0f * em + ImGui::CalcTextSize(name.c_str()).x + 8.0f * em, ty), LabUi::Faint(), sub.c_str());
+		return pressed;
+	}
+
+	// One row of the details: its label, a cell per column (each in a group, so a two-line
+	// cell keeps the next column level with its top), a hover band and the row's explanation.
+	template <typename DrawCell>
+	void DetailsRow(int index, const char* label, const char* help, const Widths& w, int columns, DrawCell drawCell)
+	{
+		const float em = LabUi::Em();
+		ImGui::PushID(index);
+		const ImVec2 start = ImGui::GetCursorScreenPos();
+		const float x0 = ImGui::GetCursorPosX();
+		g_cellTipShown = false;
+		// The row on channel 1, its hover band behind it on channel 0.
+		ImDrawList* const drawList = ImGui::GetWindowDrawList();
+		drawList->ChannelsSplit(2);
+		drawList->ChannelsSetCurrent(1);
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Soft()));
+		ImGui::TextUnformatted(label);
+		ImGui::PopStyleColor();
+		for (int i = 0; i < columns; ++i)
+		{
+			ImGui::SameLine(x0 + w.label + w.gap + i * (w.value + w.gap));
+			ImGui::BeginGroup();
+			drawCell(i);
+			ImGui::EndGroup();
+		}
+		const float bottom = (std::max)(ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y, start.y + ImGui::GetTextLineHeight());
+		const float rowW = ImGui::GetContentRegionAvail().x;
+		// The band and the tooltip: an item over the whole row, added after its contents.
+		// Half the gap above and below, so neighbouring rows meet without overlapping.
+		const float half = ImGui::GetStyle().ItemSpacing.y * 0.5f;
+		const ImRect bb(ImVec2(start.x - 4.0f * em, start.y - half), ImVec2(start.x + rowW + 4.0f * em, bottom + half));
+		const ImGuiID rowId = ImGui::GetID("##row");
+		if (ImGui::ItemAdd(bb, rowId, nullptr, ImGuiItemFlags_NoNav))
+		{
+			const ImGuiHoveredFlags hf = ImGuiHoveredFlags_AllowWhenOverlappedByItem;
+			if (ImGui::IsItemHovered(hf))
+			{
+				drawList->ChannelsSetCurrent(0);
+				drawList->AddRectFilled(bb.Min, bb.Max, LabUi::RowHover(), 4.0f * em);
+				drawList->ChannelsSetCurrent(1);
+			}
+			if (!g_cellTipShown && help && *help && ImGui::IsItemHovered(hf | ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
+			{
+				ImGui::BeginTooltip();
+				ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+				ImGui::TextUnformatted(help);
+				ImGui::PopTextWrapPos();
+				ImGui::EndTooltip();
+			}
+		}
+		drawList->ChannelsMerge();
+		ImGui::PopID();
+	}
+
+	void RowLine()
+	{
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float y = p.y - ImGui::GetStyle().ItemSpacing.y * 0.5f;
+		ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, y), ImVec2(p.x + ImGui::GetContentRegionAvail().x, y), LabUi::Line(0.6f), 1.0f);
+	}
+
+	// Offline (Kam 2026-12-16): no other side, no ping, no rollbacks, so none of their rows. A
+	// banner saying so, this PC's rating, and the details that mean something without a link.
+	bool OfflineRow(const char* label)
+	{
+		static const char* const kOffline[] = { "Game+Draw", "Frame cost", "Mod overlay", "Real FPS" };
+		for (const char* k : kOffline)
+			if (strcmp(k, label) == 0) return true;
+		return false;
+	}
+
+	void DrawOfflineStats(const PerfColumn* you, const Widths& w)
+	{
+		const float em = LabUi::Em();
+		LabUi::BeginBanner("##perf_offline", LabUi::Field());
+		{
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float s = 34.0f * em;
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+			draw->AddCircleFilled(ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), s * 0.5f, LabUi::Line(), 32);
+			LabUi::DrawIcon(draw, LabUi::Icon_Monitor, ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), 16.0f * em, LabUi::Soft());
+			ImGui::Dummy(ImVec2(s, s));
+			ImGui::SameLine(0.0f, 10.0f * em);
+			ImGui::BeginGroup();
+			ImGui::TextUnformatted(L("You're offline").c_str());
+			LabUi::Hint(L("There is no other player, so this shows your PC only: whether it keeps the game at a full 60 frames per second. Online it also shows the other side and the connection.").c_str());
+			ImGui::EndGroup();
+		}
+		LabUi::EndBanner();
+
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		LabUi::BeginCard("##perf_you");
+		const float inner = ImGui::GetContentRegionAvail().x;
+		const char* pcTip = "Whether this PC runs the game at a full 60 frames per second. If one PC can't, the game slows down for both players.";
+		if (you && HasData(*you))
+		{
+			const PcRating r = RatePc(*ReportOf(*you));
+			RatingBlock("##pc", Block_Pc, L("PC").c_str(), PcText(r), PcColor(r), inner, L(pcTip).c_str());
+		}
+		else
+			RatingBlock("##pc", Block_Question, L("PC").c_str(), L("Measuring..."), DimC(), inner, L(pcTip).c_str());
+		LabUi::EndCard();
+
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		if (DetailsToggle(g_detailsOpen, true))
+		{
+			g_detailsOpen = !g_detailsOpen;
+			ImGui::MarkIniSettingsDirty();
+		}
+		if (!g_detailsOpen || !you)
+			return;
+		LabUi::BeginCard("##perf_details");
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3.0f * em));
+		int index = 0;
+		DetailsRow(index++, L("Status").c_str(), L("Whether this PC keeps up with 60 FPS.").c_str(), w, 1, [&](int)
+		{
+			if (HasData(*you))
+				StatusCell(*ReportOf(*you), false);
+			else
+				ImGui::TextColored(DimC(), "%s", L("Measuring...").c_str());
+		});
+		for (const Row& row : kRows)
+		{
+			if (!OfflineRow(row.label))
+				continue;
+			RowLine();
+			DetailsRow(index++, L(row.label).c_str(), L(row.help).c_str(), w, 1, [&](int)
+			{
+				if (HasData(*you))
+					row.fn(*ReportOf(*you));
+				else
+					ImGui::TextColored(DimC(), "%s", L("Measuring...").c_str());
+			});
+		}
+		ImGui::PopStyleVar();
+		LabUi::EndCard();
 	}
 }
 
 void PerfStatsWindow::BeforeDraw()
 {
 	ImGui::SetNextWindowPos(ImVec2(760, 200), ImGuiCond_FirstUseEver);
-	// Not resizable: it fits its content. The width is pinned to the details table so the
-	// window does not jump when numbers or wording change; only the height follows content.
-	const float width = ComputeWidths().table + ImGui::GetStyle().WindowPadding.x * 2.0f;
+	// Not resizable: it fits its content. The width is pinned so the window does not jump when
+	// numbers or wording change; only the height follows content.
+	const float width = ComputeWidths().window;
 	ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, FLT_MAX));
+	ImGui::SetNextWindowBgAlpha(0.97f);
 	if (m_focusNextFrame)
 	{
 		ImGui::SetNextWindowFocus();
@@ -838,213 +1157,285 @@ void PerfStatsWindow::Draw()
 	// for players and spectators alike, and off again ~1.5 s after the window closes.
 	PerformanceMonitor::NoteStatsWindowOpen();
 
-	if (ImGui::SmallButton((L("Copy stats") + "##perf_copy").c_str()))
+	LabUi::Scope look;
+	const float em = LabUi::Em();
+
+	// The bar: copy everything for Discord; the mod version on the right.
+	if (LabUi::IconTextButton("##perf_copy", LabUi::Icon_Export, L("Copy stats").c_str()))
 		ImGui::SetClipboardText(BuildStatsText().c_str());
-	WrappedTip(L("Copies what this window says, with each player's mod version and all the numbers, as text ready to paste into Discord.").c_str());
-	ImGui::SameLine();
-	ImGui::TextDisabled("%s", MOD_VERSION);
+	LabUi::ItemTip(L("Copies what this window says, with each player's mod version and all the numbers, as text ready to paste into Discord.").c_str());
+	const std::string version = MOD_VERSION;
+	LabUi::SameLineRight(ImGui::CalcTextSize(version.c_str()).x);
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextDisabled("%s", version.c_str());
+	LabUi::ItemTip(L("Your mod version. The other side's shows when you hover their name.").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+
+	// The on-screen icons (and, in development, the fake-players test) first (Kam 2026-12-16).
+	SectionLabel(L("On-screen icons").c_str());
+	LabUi::BeginCard("##perf_icons");
 	DrawConnectionIconsControls();
+	if (Settings::settingsIni.enableInDevelopmentFeatures && (BuildModel().offline || IsSpectatorTestMode()))
+	{
+		bool test = IsSpectatorTestMode();
+		if (LabUi::OptionSwitch("##perf_spectest", &test, L("Test: spectator view with fake players").c_str(), L("in development, offline only").c_str(),
+				L("In-development check, offline only: shows the spectator layout fed by made-up player reports pushed through the same receive code as real ones. It cycles through ten situations every 6 seconds (the connection icons follow it too).").c_str()))
+			SetSpectatorTestMode(test);
+	}
+	LabUi::EndCard();
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
 	DrawStats();
 }
 
 void PerfStatsWindow::DrawStats()
 {
+	const float em = LabUi::Em();
 	Model m = BuildModel();
 	ShareSymmetricValues(m.columns);
 	const Widths w = ComputeWidths();
-	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w.table);
 
-	if (!m.online && !m.spectating && !m.offlineTest)
+	if (!m.online && !m.spectating && !m.offline)
 	{
-		ImGui::TextDisabled("%s", L("Shows during an online match, for both players and for spectators: whether each PC keeps up, how good each connection is, and whose side any lag is on.").c_str());
-		ImGui::PopTextWrapPos();
+		// Nothing to measure: say when it shows, in a calm card with the window's mark.
+		LabUi::BeginCard("##perf_idle");
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float s = 34.0f * em;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddCircleFilled(ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), s * 0.5f, LabUi::Field(), 32);
+		LabUi::DrawIcon(draw, LabUi::Icon_Monitor, ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), 16.0f * em, LabUi::Soft());
+		ImGui::Dummy(ImVec2(s, s));
+		ImGui::SameLine(0.0f, 10.0f * em);
+		ImGui::BeginGroup();
+		ImGui::TextUnformatted(L("Not in a match").c_str());
+		LabUi::Hint(L("In a match offline it shows how your PC keeps up. Online it also shows the other player's PC, the connection between you and whose side any lag is on, for players and spectators.").c_str());
+		ImGui::EndGroup();
+		LabUi::EndCard();
 		return;
 	}
 
-	// ---- the headline: "If it lags, whose side is it on?"
-	ImGui::SeparatorText(L("If it lags, whose side is it on?").c_str());
-	const float answerTop = ImGui::GetCursorPosY();
-	if (m.hasVerdict)
+	if (m.offline)
 	{
-		ImGui::TextColored(HeadlineColor(m.verdict.kind), "%s", SideHeadline(m.verdict, m.who).c_str());
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
-			ImGui::SetTooltipWrapped(L(HowItIsDecided()).c_str());
-		std::string advice = *SideAdvice(m.verdict.kind) ? L(SideAdvice(m.verdict.kind)) : std::string(" ");
-		if (m.verdict.kind == Lag_Unstable && m.verdict.side >= 0 && m.verdict.side < (int)m.columns.size())
-		{
-			// The side whose messages arrive late: say whether it is on Wi-Fi.
-			const Report* r = ReportOf(m.columns[m.verdict.side]);
-			if (r && r->linkType == Link_WiFi)
-				advice = L("That side is on Wi-Fi: a cable will most likely fix it.");
-			else if (r && r->linkType == Link_Wired)
-				advice = L("That side is already wired, so it is the line itself or something else using it (downloads, streams, other devices).");
-		}
-		ImGui::TextDisabled("%s", advice.c_str());
-	}
-	else
-	{
-		ImGui::TextColored(kDim, "%s", m.offlineTest ? L("Offline test: your side only").c_str() : L("Checking... give it a few seconds of play.").c_str());
-		ImGui::TextDisabled(" ");
-	}
-	// Reserve three lines for the answer and its advice whatever their length, so the rows
-	// below (and the Details header) stay put when the answer changes.
-	{
-		const float used = ImGui::GetCursorPosY() - answerTop;
-		const float want = ImGui::GetTextLineHeightWithSpacing() * 3.0f;
-		if (used < want)
-			ImGui::Dummy(ImVec2(1.0f, want - used - ImGui::GetStyle().ItemSpacing.y));
+		DrawOfflineStats(m.columns.empty() ? nullptr : &m.columns[0], w);
+		return;
 	}
 
-	// ---- per player: PC and Connection in plain words
-	const ImGuiTableFlags simpleFlags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerH;
-	if (ImGui::BeginTable("##perf_simple", 1 + (int)m.columns.size(), simpleFlags, ImVec2(w.table, 0.0f)))
+	// ---- the headline: "If it lags, whose side is it on?" - a banner in the answer's colour
 	{
-		ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, w.label);
-		for (const PerfColumn& c : m.columns)
-			ImGui::TableSetupColumn(c.header.c_str(), ImGuiTableColumnFlags_WidthFixed, w.value);
-		ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
-		for (int i = 0; i <= (int)m.columns.size(); ++i)
+		const ImVec4 colour = m.hasVerdict ? HeadlineColor(m.verdict.kind) : DimC();
+		LabUi::BeginBanner("##perf_verdict", U32(ImVec4(colour.x, colour.y, colour.z, 0.13f)));
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float s = 34.0f * em;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddCircleFilled(ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), s * 0.5f, U32(ImVec4(colour.x, colour.y, colour.z, 0.22f)), 32);
+		LabUi::DrawIcon(draw, m.hasVerdict ? VerdictIcon(m.verdict.kind) : LabUi::Icon_Refresh,
+			ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), 16.0f * em, U32(colour));
+		ImGui::Dummy(ImVec2(s, s));
+		ImGui::SameLine(0.0f, 10.0f * em);
+		ImGui::BeginGroup();
+		const float top = ImGui::GetCursorPosY();
+		ImGui::TextDisabled("%s", L("If it lags, whose side is it on?").c_str());
+		if (m.hasVerdict)
 		{
-			ImGui::TableSetColumnIndex(i);
-			ImGui::TableHeader(i == 0 ? "" : m.columns[i - 1].header.c_str());
-			if (i > 0 && !m.columns[i - 1].headerTip.empty() && ImGui::IsItemHovered())
-				ImGui::SetTooltipWrapped(m.columns[i - 1].headerTip.c_str());
+			WrappedColored(colour, SideHeadline(m.verdict, m.who));
+			LabUi::ItemTip(L(HowItIsDecided()).c_str());
+			const std::string advice = VerdictAdvice(m);
+			if (!advice.empty() && advice != " ")
+				LabUi::Hint(advice.c_str());
 		}
-
-		ImGui::TableNextRow();
-		ImGui::TableSetColumnIndex(0);
-		ImGui::TextUnformatted(L("PC").c_str());
-		WrappedTip(L("Whether this PC runs the game at a full 60 frames per second. If one PC can't, the game slows down for both players.").c_str());
-		for (int i = 0; i < (int)m.columns.size(); ++i)
+		else
 		{
-			ImGui::TableSetColumnIndex(i + 1);
+			WrappedColored(colour, L("Checking... give it a few seconds of play."));
+		}
+		// At least the icon's height, and no more: four reserved lines left a gap under a short
+		// answer (Kam 2026-12-16).
+		(void)top;
+		ImGui::EndGroup();
+		LabUi::EndBanner();
+	}
+
+	// ---- per player: a card each with PC and Connection in plain words
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	{
+		const int n = (int)m.columns.size();
+		const float gap = 8.0f * em;
+		const float cardW = (ImGui::GetContentRegionAvail().x - gap * (n - 1)) / (float)n;
+		for (int i = 0; i < n; ++i)
+		{
+			if (i)
+				ImGui::SameLine(0.0f, gap);
 			const PerfColumn& c = m.columns[i];
+			ImGui::PushID(i);
+			LabUi::BeginCard("##perf_side", cardW);
+			const float inner = ImGui::GetContentRegionAvail().x;
+
+			// Who: "You" / "Opponent" / "P1", then their name (faint), the version in the tip.
+			{
+				const ImVec2 hp = ImGui::GetCursorScreenPos();
+				ImDrawList* draw = ImGui::GetWindowDrawList();
+				draw->AddText(hp, LabUi::Text(), c.header.c_str());
+				std::string sub;
+				if (m.who.spectator || !c.isLocal)
+				{
+					const std::string name = NameOf(c.view.steamId);
+					sub = name;
+				}
+				const float hx = hp.x + ImGui::CalcTextSize(c.header.c_str()).x + 8.0f * em;
+				if (!sub.empty())
+					LabUi::TextEllipsis(draw, ImVec2(hx, hp.y), hp.x + inner, sub.c_str(), LabUi::Faint());
+				ImGui::Dummy(ImVec2(inner, ImGui::GetTextLineHeight()));
+				if (!c.headerTip.empty())
+					LabUi::ItemTip(c.headerTip.c_str());
+				if (!c.isLocal)
+					SteamUserMenu::Attach(c.view.steamId, NameOf(c.view.steamId));
+			}
+			ImGui::Dummy(ImVec2(1.0f, 1.0f * em));
+			const float blockW = n == 1 ? (inner - gap) * 0.5f : inner;
+
+			const char* pcTip = "Whether this PC runs the game at a full 60 frames per second. If one PC can't, the game slows down for both players.";
 			if (!HasData(c))
 			{
-				ImGui::TextColored(kDim, "%s", L(OpponentStateLabel(c.view.state)).c_str());
 				const char* help = StateHelp(c.view.state);
-				if (*help)
-					WrappedTip(L(help).c_str());
-				continue;
+				RatingBlock("##pc", Block_Question, L("PC").c_str(), L(OpponentStateLabel(c.view.state)), DimC(), blockW,
+					*help ? L(help).c_str() : nullptr);
 			}
-			const PcRating r = RatePc(*ReportOf(c));
-			ImGui::TextColored(PcColor(r), "%s", PcText(r).c_str());
-		}
-
-		ImGui::TableNextRow();
-		ImGui::TableSetColumnIndex(0);
-		ImGui::TextUnformatted(L("Connection").c_str());
-		WrappedTip(L("Good: this player's messages arrive steadily and their line is quick. Unstable: their messages arrive with long pauses (often Wi-Fi or a busy line). Slow line: their internet is slow to reach even Valve's nearest server (measured by Steam), so it adds delay to every match.").c_str());
-		for (int i = 0; i < (int)m.columns.size(); ++i)
-		{
-			ImGui::TableSetColumnIndex(i + 1);
-			const PerfColumn& c = m.columns[i];
-			const Report* own = ReportOf(c);
-			// How late this player's messages arrive is measured at the other end.
-			const Report* other = m.columns.size() > 1 ? ReportOf(m.columns[1 - i]) : nullptr;
-			if (!own && !other)
+			else
 			{
-				ImGui::TextColored(kDim, "-");
-				continue;
+				const PcRating r = RatePc(*ReportOf(c));
+				RatingBlock("##pc", Block_Pc, L("PC").c_str(), PcText(r), PcColor(r), blockW, L(pcTip).c_str());
 			}
-			const ConnRating r = RateConnection(own, other);
-			ImGui::TextColored(ConnColor(r), "%s", ConnWithLink(ConnText(r), own).c_str());
+
+			if (n == 1)
+				ImGui::SameLine(0.0f, gap);
+
+			// How late this player's messages arrive is measured at the other end.
+			const Report* own = ReportOf(c);
+			const Report* other = n > 1 ? ReportOf(m.columns[1 - i]) : nullptr;
+			const char* netTip = "Good: this player's messages arrive steadily and their line is quick. Unstable: their messages arrive with long pauses (often Wi-Fi or a busy line). Slow line: their internet is slow to reach even Valve's nearest server (measured by Steam), so it adds delay to every match.";
+			if (!own && !other)
+				RatingBlock("##net", Block_Net, L("Connection").c_str(), "-", DimC(), blockW, L(netTip).c_str());
+			else
+			{
+				const ConnRating r = RateConnection(own, other);
+				RatingBlock("##net", Block_Net, L("Connection").c_str(), ConnWithLink(ConnText(r), own), ConnColor(r), blockW, L(netTip).c_str());
+			}
+			LabUi::EndCard();
+			ImGui::PopID();
 		}
-		ImGui::EndTable();
 	}
 
-	// ---- the shared numbers: ping and route
-	const Report* net = m.pingSource && HasNet(*m.pingSource) ? m.pingSource : nullptr;
-	if (net)
+	// ---- between the two: the ping, the route and the route check's recommendation
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	LabUi::BeginCard("##perf_between");
 	{
-		const unsigned ping = net->pingMs;
-		const char* distance = ping < 60 ? "close" : (ping < kHighPingMs ? "medium distance" : "far apart");
-		if (m.route.expectedMs > 0)
-			ImGui::Text("%s", FormatText(L("Ping between you: %u ms (%s) - your locations allow about %d ms").c_str(), ping, L(distance).c_str(), m.route.expectedMs).c_str());
+		const Report* net = m.pingSource && HasNet(*m.pingSource) ? m.pingSource : nullptr;
+		ImGui::BeginGroup();
+		ImGui::TextDisabled("%s", L("Ping").c_str());
+		ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 1.7f);
+		if (net)
+			ImGui::TextColored(PingColor(net->pingMs), "%u ms", (unsigned)net->pingMs);
 		else
-			ImGui::Text("%s", FormatText(L("Ping between you: %u ms (%s)").c_str(), ping, L(distance).c_str()).c_str());
-		WrappedTip(L("How long a message takes to go to the other player and back. Under about 60 ms feels local; over about 100 ms the game has to correct more often. The ping is shared by both players - the Connection row says whose line adds to it.").c_str());
-		ImGui::TextDisabled("%s", (net->flags & Flag_UsingRelay) ? L("Route: through Steam's servers (no direct connection)").c_str() : L("Route: direct").c_str());
-	}
-	else
-	{
-		ImGui::TextDisabled("%s", L("Ping between you: not measured yet").c_str());
-		ImGui::TextDisabled(" ");
-	}
+			ImGui::TextColored(DimC(), "--");
+		ImGui::PopFont();
+		ImGui::EndGroup();
+		LabUi::ItemTip(L("How long a message takes to go to the other player and back. Under about 60 ms feels local; over about 100 ms the game has to correct more often. The ping is shared by both players - the Connection row says whose line adds to it.").c_str());
 
-	// ---- the route check's recommendation: who should turn on a VPN
-	if (m.online || m.spectating)
-	{
-		const float recTop = ImGui::GetCursorPosY();
-		ImVec4 color = kDim;
-		const std::string rec = RecommendationText(m, &color);
-		ImGui::TextColored(color, "%s", rec.c_str());
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
-			ImGui::SetTooltipWrapped(L(RouteCheckExplained()).c_str());
-		const float used = ImGui::GetCursorPosY() - recTop;
-		const float want = ImGui::GetTextLineHeightWithSpacing() * 3.0f;
-		if (used < want)
-			ImGui::Dummy(ImVec2(1.0f, want - used - ImGui::GetStyle().ItemSpacing.y));
+		ImGui::SameLine(0.0f, 18.0f * em);
+		ImGui::BeginGroup();
+		if (net)
+		{
+			const unsigned ping = net->pingMs;
+			const char* distance = ping < 60 ? "close" : (ping < kHighPingMs ? "medium distance" : "far apart");
+			ImGui::Text("%s", L(distance).c_str());
+			if (m.route.expectedMs > 0)
+				ImGui::TextDisabled("%s", FormatText(L("your locations allow about %d ms").c_str(), m.route.expectedMs).c_str());
+			else
+				ImGui::TextDisabled(" ");
+			ImGui::TextDisabled("%s", (net->flags & Flag_UsingRelay) ? L("Route: through Steam's servers (no direct connection)").c_str() : L("Route: direct").c_str());
+		}
+		else
+		{
+			ImGui::TextDisabled("%s", L("not measured yet").c_str());
+			ImGui::TextDisabled(" ");
+			ImGui::TextDisabled(" ");
+		}
+		ImGui::EndGroup();
+
+		// Who should turn on a VPN, coloured by how much it matters.
+		if (m.online || m.spectating)
+		{
+			ImGui::Dummy(ImVec2(1.0f, 1.0f * em));
+			RowLine();
+			const float recTop = ImGui::GetCursorPosY();
+			ImVec4 colour = DimC();
+			const std::string rec = RecommendationText(m, &colour);
+			WrappedColored(colour, rec);
+			LabUi::ItemTip(L(RouteCheckExplained()).c_str());
+			(void)recTop;   // no reserved lines: they left a gap under a short recommendation
+		}
 	}
+	LabUi::EndCard();
 
 	// ---- the full table, for whoever wants the numbers
-	ImGui::SetNextItemOpen(g_detailsOpen, ImGuiCond_Always);
-	const bool details = ImGui::CollapsingHeader((L("Details") + "##perf_details").c_str());
-	if (details != g_detailsOpen)
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	if (DetailsToggle(g_detailsOpen))
 	{
-		g_detailsOpen = details;
+		g_detailsOpen = !g_detailsOpen;
 		ImGui::MarkIniSettingsDirty();
 	}
-	if (details)
+	if (g_detailsOpen)
 	{
-		const ImGuiTableFlags flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg;
-		if (ImGui::BeginTable("##perf_table", 1 + (int)m.columns.size(), flags, ImVec2(w.table, 0.0f)))
-		{
-			ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, w.label);
-			for (const PerfColumn& c : m.columns)
-				ImGui::TableSetupColumn(c.header.c_str(), ImGuiTableColumnFlags_WidthFixed, w.value);
-			ImGui::TableHeadersRow();
+		const int n = (int)m.columns.size();
+		LabUi::BeginCard("##perf_details");
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3.0f * em));
 
-			ImGui::TableNextRow();
-			ImGui::TableSetColumnIndex(0);
-			ImGui::TextUnformatted(L("Status").c_str());
-			WrappedTip(L("Whether each PC keeps up with 60 FPS (first line) and can absorb the rollbacks this connection produces without slowing down (second line).").c_str());
-			for (int i = 0; i < (int)m.columns.size(); ++i)
+		// The column names; the remote ones carry the name and version in their tooltip.
+		{
+			const float x0 = ImGui::GetCursorPosX();
+			ImGui::Dummy(ImVec2(w.label, ImGui::GetTextLineHeight()));
+			for (int i = 0; i < n; ++i)
 			{
-				ImGui::TableSetColumnIndex(i + 1);
+				ImGui::SameLine(x0 + w.label + w.gap + i * (w.value + w.gap));
+				ImGui::TextUnformatted(m.columns[i].header.c_str());
+				if (!m.columns[i].headerTip.empty())
+					LabUi::ItemTip(m.columns[i].headerTip.c_str());
+				if (!m.columns[i].isLocal)
+					SteamUserMenu::Attach(m.columns[i].view.steamId, NameOf(m.columns[i].view.steamId));
+			}
+		}
+
+		int index = 0;
+		RowLine();
+		DetailsRow(index++, L("Status").c_str(),
+			L("Whether each PC keeps up with 60 FPS (first line) and can absorb the rollbacks this connection produces without slowing down (second line).").c_str(),
+			w, n, [&](int i)
+			{
 				const PerfColumn& c = m.columns[i];
 				if (HasData(c))
 					StatusCell(*ReportOf(c), !c.isLocal || m.online);
 				else
 				{
-					ImGui::TextColored(kDim, "%s", L(OpponentStateLabel(c.view.state)).c_str());
+					ImGui::TextColored(DimC(), "%s", L(OpponentStateLabel(c.view.state)).c_str());
 					ImGui::TextUnformatted(" ");
 				}
-			}
+			});
 
-			const Row* const tables[2] = { kRows, kRouteRows };
-			const int counts[2] = { (int)(sizeof(kRows) / sizeof(kRows[0])), (int)(sizeof(kRouteRows) / sizeof(kRouteRows[0])) };
-			for (int t = 0; t < 2; ++t)
+		const Row* const tables[2] = { kRows, kRouteRows };
+		const int counts[2] = { (int)(sizeof(kRows) / sizeof(kRows[0])), (int)(sizeof(kRouteRows) / sizeof(kRouteRows[0])) };
+		for (int t = 0; t < 2; ++t)
+		{
+			for (int k = 0; k < counts[t]; ++k)
 			{
-				for (int k = 0; k < counts[t]; ++k)
+				const Row& row = tables[t][k];
+				RowLine();
+				DetailsRow(index++, L(row.label).c_str(), L(row.help).c_str(), w, n, [&](int i)
 				{
-					const Row& row = tables[t][k];
-					ImGui::TableNextRow();
-					ImGui::TableSetColumnIndex(0);
-					ImGui::TextUnformatted(L(row.label).c_str());
-					WrappedTip(L(row.help).c_str());
-					for (int i = 0; i < (int)m.columns.size(); ++i)
-					{
-						ImGui::TableSetColumnIndex(i + 1);
-						if (HasData(m.columns[i]))
-							row.fn(*ReportOf(m.columns[i]));
-						else
-							ImGui::TextColored(kDim, "%s", L(OpponentStateLabel(m.columns[i].view.state)).c_str());
-					}
-				}
+					if (HasData(m.columns[i]))
+						row.fn(*ReportOf(m.columns[i]));
+					else
+						ImGui::TextColored(DimC(), "%s", L(OpponentStateLabel(m.columns[i].view.state)).c_str());
+				});
 			}
-			ImGui::EndTable();
 		}
 
 		std::string ages;
@@ -1056,17 +1447,14 @@ void PerfStatsWindow::DrawStats()
 				ages += "   ";
 			ages += FormatText(L("%s's numbers: %.0f s ago").c_str(), c.header.c_str(), c.view.ageSeconds);
 		}
-		ImGui::TextDisabled("%s", ages.empty() ? " " : ages.c_str());
+		if (!ages.empty())
+		{
+			RowLine();
+			ImGui::TextDisabled("%s", ages.c_str());
+		}
+		ImGui::PopStyleVar();
+		LabUi::EndCard();
 	}
-
-	if (Settings::settingsIni.enableInDevelopmentFeatures && (m.offlineTest || IsSpectatorTestMode()))
-	{
-		bool test = IsSpectatorTestMode();
-		if (ImGui::Checkbox((L("Test: spectator view with fake players") + "##perf_spectest").c_str(), &test))
-			SetSpectatorTestMode(test);
-		WrappedTip(L("In-development check, offline only: shows the spectator layout fed by made-up player reports pushed through the same receive code as real ones. It cycles through ten situations every 6 seconds (the connection icons follow it too).").c_str());
-	}
-	ImGui::PopTextWrapPos();
 }
 
 std::string PerfStatsWindow::BuildStatsText() const

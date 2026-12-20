@@ -1,4 +1,5 @@
 #include "ReplayExtrasWindow.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include "Core/HotkeyManager.h"
 #include "Core/Localization.h"
@@ -13,6 +14,7 @@
 
 #include "imgui_internal.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace
@@ -29,6 +31,13 @@ namespace
 	bool IsSearchingForRanked()
 	{
 		return *(GetBbcfBaseAdress() + 0x8F7758) != 0;
+	}
+
+	// The width LabUi::KeyTag gives a key name.
+	float KeyTagWidth(const char* key)
+	{
+		const float em = LabUi::Em();
+		return (std::max)(20.0f * em, ImGui::CalcTextSize(key).x + 8.0f * em);
 	}
 
 	void* ReplayExtras_ReadOpen(ImGuiContext*, ImGuiSettingsHandler*, const char* name)
@@ -119,6 +128,40 @@ namespace ReplayExtras
 		g_interfaces.pReplayRewindManager->rewind_to_nearest();
 	}
 
+	float ToolButtonWidth(const char* label)
+	{
+		const float em = LabUi::Em();
+		return 10.0f * em + 16.0f * em + 6.0f * em + ImGui::CalcTextSize(label, nullptr, true).x + 10.0f * em;
+	}
+
+	bool ToolButton(const char* id, LabUi::Icon icon, const char* label, ImU32 iconColour,
+		bool accent, bool disabled)
+	{
+		if (accent)
+		{
+			return LabUi::IconTextButton(id, icon, label, true, disabled);
+		}
+		// IconTextButton's frame and spacing, with the icon in its own colour.
+		const float em = LabUi::Em();
+		const float h = ImGui::GetFrameHeight();
+		const float iconW = 16.0f * em;
+		const ImVec2 textSize = ImGui::CalcTextSize(label, nullptr, true);
+		const ImVec2 size(ToolButtonWidth(label), h);
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		if (disabled) { ImGui::BeginDisabled(); }
+		const bool pressed = ImGui::InvisibleButton(id, size);
+		if (disabled) { ImGui::EndDisabled(); }
+		const bool hovered = ImGui::IsItemHovered() && !disabled;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y),
+			hovered ? LabUi::FieldHover() : LabUi::Field(disabled ? 0.6f : 1.0f), 5.0f * em);
+		LabUi::DrawIcon(draw, icon, ImVec2(pos.x + 10.0f * em + iconW * 0.5f, pos.y + h * 0.5f), iconW * 0.85f,
+			disabled ? LabUi::Faint(0.6f) : iconColour);
+		draw->AddText(ImVec2(pos.x + 10.0f * em + iconW + 6.0f * em, pos.y + (h - textSize.y) * 0.5f),
+			disabled ? LabUi::Faint() : LabUi::Text(), label, ImGui::FindRenderedTextEnd(label));
+		return pressed && !disabled;
+	}
+
 	void DrawRewindBody(WindowContainer& container, const char* idScope, bool compact)
 	{
 		(void)container;
@@ -137,27 +180,26 @@ namespace ReplayExtras
 			return;
 		}
 
-		ImGui::BeginDisabled(!ready);
-		if (ImGui::Button(Messages.Rewind()) && ready)
-		{
-			g_interfaces.pReplayRewindManager->rewind_to_nearest();
-		}
-		ImGui::EndDisabled();
-
 		if (compact)
 		{
-			// No tooltip on the button itself while it works - that is the (?) marker's job,
-			// and having both meant the explanation followed the cursor around the row. The
-			// hover survives only while the button is disabled, where it is not describing
-			// the feature but saying why you cannot press it.
-			if (!ready)
+			// One row, like a transport bar: the button, how far one press goes, and the key.
+			// The explanation is the button's hover - and while it cannot be pressed, the
+			// hover says why first.
+			if (ToolButton("##rewind", LabUi::Icon_Rewind, Messages.Rewind(), LabUi::Accent(), false, !ready) && ready)
 			{
-				ImGui::HoverTooltipEvenDisabled(why);
+				g_interfaces.pReplayRewindManager->rewind_to_nearest();
 			}
-			ImGui::ShowHelpMarkerSameLine(Messages.Replay_rewind_help_tooltip());
+			LabUi::ItemTip(ready ? Messages.Replay_rewind_help_tooltip()
+				: (std::string(why) + "\n\n" + Messages.Replay_rewind_help_tooltip()).c_str());
 		}
 		else
 		{
+			ImGui::BeginDisabled(!ready);
+			if (ImGui::Button(Messages.Rewind()) && ready)
+			{
+				g_interfaces.pReplayRewindManager->rewind_to_nearest();
+			}
+			ImGui::EndDisabled();
 			ImGui::ShowHelpMarkerSameLine(Messages.Replay_rewind_help_tooltip());
 			ImGui::SameLineOrWrap(ImGui::CalcTextSize(Messages.Rewind_Interval()).x);
 			ImGui::TextUnformatted(Messages.Rewind_Interval());
@@ -166,30 +208,47 @@ namespace ReplayExtras
 
 		// How far back one press goes. Three radios rather than a number box: these are the
 		// only three answers anyone wants, and they fit on the same row as the button.
-		static int unusedStep = 60;
+		// Greyed out between replays, but still showing the remembered choice.
+		static int unusedStep = 540;
+		unusedStep = Settings::settingsIni.replayRewindIntervalFrames;
 		int* step = ready ? &g_interfaces.pReplayRewindManager->FRAME_STEP : &unusedStep;
 
-		ImGui::BeginDisabled(!ready);
+		// A segment (one of three) in the page's look; the hover gives the full explanation.
 		ImGui::SameLine();
-		ImGui::RadioButton(Messages._1s(), step, 60);
-		ImGui::SameLine();
-		ImGui::RadioButton(Messages._3s(), step, 180);
-		ImGui::SameLine();
-		ImGui::RadioButton(Messages._9s(), step, 540);
-		ImGui::EndDisabled();
-
-		if (compact)
+		const char* labels[] = { Messages._1s(), Messages._3s(), Messages._9s() };
+		const int frames[] = { 60, 180, 540 };
+		int picked = *step <= 60 ? 0 : *step <= 180 ? 1 : 2;
+		const bool stepChanged = LabUi::Segment("##rewind_interval", labels, 3, &picked, !ready);
+		if (stepChanged)
 		{
-			ImGui::ShowHelpMarkerSameLine(Messages.Rewind_interval_help_tooltip());
+			*step = frames[picked];
+		}
+		LabUi::ItemTip(Messages.Rewind_interval_help_tooltip());
+
+		// Remembered across boots, so the choice does not have to be made again per replay.
+		if (stepChanged && ready)
+		{
+			Settings::settingsIni.replayRewindIntervalFrames = *step;
+			Settings::changeSetting("ReplayRewindIntervalFrames", std::to_string(*step));
 		}
 
-		// What the key is, on the same row as the button it stands in for. Grey and last,
-		// because it is a label rather than a control - it is here so that nobody has to go
-		// looking through the Settings window to find out the rewind has a key at all.
-		ImGui::SameLine();
-		ImGui::TextDisabled("%s", FormatText(L("Hotkey: %s").c_str(),
-			HotkeyManager::DisplayString(
-				HotkeyManager::GetBinding(HotkeyManager::Hotkey_ReplayRewind)).c_str()).c_str());
+		// What the key is, on the same row as the button it stands in for, so that nobody has to
+		// go looking through the Settings window to find out the rewind has a key at all.
+		const std::string key = HotkeyManager::DisplayString(
+			HotkeyManager::GetBinding(HotkeyManager::Hotkey_ReplayRewind));
+		const std::string keyLine = FormatText(L("Hotkey: %s").c_str(), key.c_str());
+		if (compact)
+		{
+			// A keycap at the row's end; what it is for is its hover.
+			LabUi::SameLineRight(KeyTagWidth(key.c_str()));
+			LabUi::KeyTag(key.c_str());
+			LabUi::ItemTip(keyLine.c_str());
+		}
+		else
+		{
+			ImGui::SameLine();
+			ImGui::TextDisabled("%s", keyLine.c_str());
+		}
 	}
 
 	bool PauseHudApplies()
@@ -205,25 +264,47 @@ namespace ReplayExtras
 		(void)container;
 		(void)idScope;
 
-		// Read live rather than cached in a static: the same setting is on the Settings
+		// L() rather than a generated Messages accessor: the accessor name is the string, and
+		// for a sentence this long that is an unreadable 200-character identifier.
+		const std::string& why = L("Pausing a replay normally makes the game hide its input display - the button columns down both sides and the two stick-and-button panels. Turn this on to leave them on screen. Pausing still pauses.");
+		const std::string& hideWhy = L("Removes the scrolling input history down both sides of the screen. The live stick-and-button panels for each player stay.");
+
+		// Read live rather than cached in a static: the same settings are on the Settings
 		// window's Replays page, and a cached copy would leave the two showing different
 		// answers until a restart.
 		bool keep = Settings::settingsIni.showHudWhenReplayPaused;
+		bool hideHistory = Settings::settingsIni.hideReplayInputHistory;
+
+		if (compact)
+		{
+			// Two switch rows; resting the mouse on a row explains it.
+			if (LabUi::OptionSwitch("##keep_hud", &keep, Messages.Keep_input_display_on_replay_pause(), nullptr, why.c_str()))
+			{
+				Settings::settingsIni.showHudWhenReplayPaused = keep;
+				Settings::changeSetting("ShowHudWhenReplayPaused", keep ? "1" : "0");
+			}
+			if (LabUi::OptionSwitch("##hide_history", &hideHistory, L("Hide replay input history").c_str(), nullptr, hideWhy.c_str()))
+			{
+				Settings::settingsIni.hideReplayInputHistory = hideHistory;
+				Settings::changeSetting("HideReplayInputHistory", hideHistory ? "1" : "0");
+			}
+			return;
+		}
+
 		if (ImGui::CheckboxWrapped(Messages.Keep_input_display_on_replay_pause(), &keep))
 		{
 			Settings::settingsIni.showHudWhenReplayPaused = keep;
 			Settings::changeSetting("ShowHudWhenReplayPaused", keep ? "1" : "0");
 		}
-
-		// L() rather than a generated Messages accessor: the accessor name is the string, and
-		// for a sentence this long that is an unreadable 200-character identifier.
-		const std::string& why = L("Pausing a replay normally makes the game hide its input display - the button columns down both sides and the two stick-and-button panels. Turn this on to leave them on screen. Pausing still pauses.");
-
-		if (compact)
-		{
-			ImGui::HoverTooltip(why.c_str());
-		}
 		ImGui::ShowHelpMarkerSameLine(why.c_str());
+
+		// Its own row: hides only the scrolling history columns, never the stick panels.
+		if (ImGui::CheckboxWrapped(L("Hide replay input history").c_str(), &hideHistory))
+		{
+			Settings::settingsIni.hideReplayInputHistory = hideHistory;
+			Settings::changeSetting("HideReplayInputHistory", hideHistory ? "1" : "0");
+		}
+		ImGui::ShowHelpMarkerSameLine(hideWhy.c_str());
 	}
 
 	void DrawTakeoverBody(WindowContainer& container, const char* idScope, bool compact)
@@ -360,21 +441,42 @@ void ReplayExtrasWindow::BeforeDraw()
 	// straight away. Everything after ### is the identity, so ImGui still sees one window.
 	m_windowTitle = L("Replay Extras") + "###ReplayExtras";
 
-	// Fixed, not resizable. Every mode is laid out as exactly three rows, so there is one
-	// right size for this window and letting the user drag it to a wrong one only produces
-	// wrapped rows and empty space. Measured from the font rather than hard-coded in pixels,
-	// because the menu size setting scales it.
-	// Four rows while the replay-pause option is on offer, three otherwise. The height still
-	// does not change under the mouse: the row appears and disappears with the game mode, not
-	// with anything the window itself does.
-	const float rowCount = ReplayExtras::PauseHudApplies() ? 4.0f : 3.0f;
+	// Not resizable, and the width does not change with the mode: it is the widest row any
+	// mode draws, measured from the font (the menu size setting scales it) and the labels
+	// (a translation can be longer). The height fits whatever the mode shows, so it changes
+	// only when the mode does - never under the mouse while you aim at a button.
+	const float em = LabUi::Em();
+	const float gap = 6.0f * em;                          // LabUi::Scope's item spacing
+	const float frame = ImGui::GetFontSize() + 10.0f * em; // LabUi::Scope's frame height
+	const float padX = 9.0f * em;                          // LabUi::Segment's label padding
+	auto keyW = [&](HotkeyManager::Action hotkey) {
+		const std::string key = HotkeyManager::DisplayString(HotkeyManager::GetBinding(hotkey));
+		return (std::max)(20.0f * em, ImGui::CalcTextSize(key.c_str()).x + 8.0f * em);
+	};
+	const float segment = 4.0f * em + 4.0f * em + padX * 6.0f + ImGui::CalcTextSize(Messages._1s()).x +
+		ImGui::CalcTextSize(Messages._3s()).x + ImGui::CalcTextSize(Messages._9s()).x;
+	const float switchRow = 28.0f * em + 8.0f * em;
 
-	const ImGuiStyle& style = ImGui::GetStyle();
-	const float rows = ImGui::GetFrameHeight() * rowCount + style.ItemSpacing.y * (rowCount - 1.0f);
-	const float titleBar = ImGui::GetFrameHeight();
-	ImGui::SetNextWindowSize(
-		ImVec2(ImGui::GetFontSize() * 30.0f, titleBar + style.WindowPadding.y * 2.0f + rows),
-		ImGuiCond_Always);
+	const float rows[] = {
+		ReplayExtras::ToolButtonWidth(Messages.Rewind()) + gap + segment + gap * 2.0f + keyW(HotkeyManager::Hotkey_ReplayRewind),
+		ReplayExtras::ToolButtonWidth(L("Take over").c_str()) + gap + ReplayExtras::ToolButtonWidth(L("Capture inputs").c_str()),
+		ReplayExtras::ToolButtonWidth(L("Restart").c_str()) + gap + ReplayExtras::ToolButtonWidth(L("Back to replay").c_str()) +
+			gap + frame + gap * 2.0f + keyW(HotkeyManager::Hotkey_LoadReplayState),
+		ReplayExtras::ToolButtonWidth(L("Stop and Save...").c_str()) + gap + ReplayExtras::ToolButtonWidth(L("Cancel").c_str()),
+		switchRow + ImGui::CalcTextSize(Messages.Keep_input_display_on_replay_pause()).x,
+		switchRow + ImGui::CalcTextSize(L("Hide replay input history").c_str()).x,
+	};
+	float content = 240.0f * em;
+	for (float row : rows)
+	{
+		content = (std::max)(content, row);
+	}
+	const float width = content + 10.0f * em * 2.0f + ImGui::GetStyle().WindowPadding.x * 2.0f;
+	ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
+
+	// It sits over the match you are watching: solid enough to read, a touch of the game
+	// still showing through.
+	ImGui::SetNextWindowBgAlpha(0.97f);
 }
 
 void ReplayExtrasWindow::Draw()
@@ -384,36 +486,53 @@ void ReplayExtrasWindow::Draw()
 		return;
 	}
 
-	// Three rows for the controls, whatever mode this is in, so they never move out from
-	// under the mouse. No headings and no collapsing: a heading over a single row spends that
-	// row saying what the button next to it already says.
-	switch (ReplayExtras::CurrentMode(*m_pWindowContainer))
+	LabUi::Scope look;
+	WindowContainer& container = *m_pWindowContainer;
+
+	// The controls keep their places in every mode, so they never move out from under the
+	// mouse. No headings: a heading over a single row spends that row saying what the
+	// button next to it already says. Whatever is running - a takeover or a capture - is a
+	// tinted strip holding its own controls, the same strip the Replays page shows.
+	switch (ReplayExtras::CurrentMode(container))
 	{
 	case ReplayExtras::Mode::Takeover:
-		// Three rows of its own: what mode you are in, what you can do, and the hotkey.
-		// Rewinding and capturing both need the replay, which you are no longer watching.
-		ReplayExtras::DrawTakeoverBody(*m_pWindowContainer, "extras", true);
+		// The takeover's own panel. Rewinding and capturing both need the replay, which you
+		// are no longer watching.
+		LabUi::BeginBanner("##extras_takeover", LabUi::Accent(0.18f));
+		ReplayExtras::DrawTakeoverBody(container, "extras", true);
+		LabUi::EndBanner();
 		break;
 
 	case ReplayExtras::Mode::Capture:
-		// Two rows, plus rewind. Taking over is not offered: it would end the replay the
+		// The capture, plus rewind. Taking over is not offered: it would end the replay the
 		// capture is reading from.
-		ReplayExtras::DrawCaptureBody(*m_pWindowContainer, "extras", true);
-		ReplayExtras::DrawRewindBody(*m_pWindowContainer, "extras", true);
+		LabUi::BeginBanner("##extras_capture", LabUi::Bad(0.16f));
+		ReplayExtras::DrawCaptureBody(container, "extras", true);
+		LabUi::EndBanner();
+		LabUi::BeginCard("##extras_tools");
+		ReplayExtras::DrawRewindBody(container, "extras", true);
+		LabUi::EndCard();
 		break;
 
 	default:
-		ReplayExtras::DrawRewindBody(*m_pWindowContainer, "extras", true);
-		ReplayExtras::DrawTakeoverBody(*m_pWindowContainer, "extras", true);
-		ReplayExtras::DrawCaptureBody(*m_pWindowContainer, "extras", true);
+		// Rewind on top (the one people reach for most), the two that leave the plain
+		// replay below it.
+		LabUi::BeginCard("##extras_tools");
+		ReplayExtras::DrawRewindBody(container, "extras", true);
+		ReplayExtras::DrawTakeoverBody(container, "extras", true);
+		ImGui::SameLine();
+		ReplayExtras::DrawCaptureBody(container, "extras", true);
+		LabUi::EndCard();
 		break;
 	}
 
-	// Last, in every mode that has it, so the three controls people reach for keep the
-	// positions they have always had. This one is set once and then left alone.
+	// Last, in every mode that has it, so the controls people reach for keep their places.
+	// These are set once and then left alone.
 	if (ReplayExtras::PauseHudApplies())
 	{
-		ReplayExtras::DrawPauseHudBody(*m_pWindowContainer, "extras", true);
+		LabUi::BeginCard("##extras_display");
+		ReplayExtras::DrawPauseHudBody(container, "extras", true);
+		LabUi::EndCard();
 	}
 
 	DrawCloseConfirm();
@@ -434,32 +553,47 @@ void ReplayExtrasWindow::DrawCloseConfirm()
 	// has measured nothing on the frame it appears, so the pivot lands its top-left corner
 	// at the centre of the screen and ImGuiCond_Appearing never corrects it afterwards. That
 	// is the "modal spawns at the top middle" bug. See docs/ImGuiModalCentering.md.
+	const float em = LabUi::Em();
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
-	ImGui::SetNextWindowSize(ImVec2(430.0f, 165.0f), ImGuiCond_Appearing);
+	ImGui::SetNextWindowSize(ImVec2(400.0f * em, 150.0f * em), ImGuiCond_Appearing);
 	if (display.x > 0.0f && display.y > 0.0f)
 	{
 		ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
 			ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
 	}
 
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_NoResize))
+	{ ImVec4 bg = ImGui::ColorConvertU32ToFloat4(LabUi::Panel()); bg.w = 0.98f; ImGui::PushStyleColor(ImGuiCol_PopupBg, bg); }
+	const bool open = ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_NoResize);
+	ImGui::PopStyleColor();
+	if (!open)
 	{
 		return;
 	}
 
 	ImGui::TextWrapped("%s", L("Close the Replay Extras window? Rewind, takeover and capture all live in here.").c_str());
-	ImGui::VerticalSpacing(2);
-	ImGui::TextDisabledWrapped("%s", L("You can bring it back from the mod menu's Replays page, where the same controls also live.").c_str());
-	ImGui::VerticalSpacing(6);
+	ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
+	LabUi::Hint(L("You can bring it back from the mod menu's Replays page, where the same controls also live.").c_str());
 
-	if (ImGui::Button(L("Close it").c_str(), ImVec2(120, 0)))
+	// The buttons at the bottom right; keeping it is the safe answer, so it is the main one.
+	const std::string closeIt = L("Close it");
+	const std::string keepIt = L("Keep it open");
+	const ImGuiStyle& style = ImGui::GetStyle();
+	const float buttonsW = ImGui::CalcTextSize(closeIt.c_str()).x + ImGui::CalcTextSize(keepIt.c_str()).x +
+		style.FramePadding.x * 4.0f + style.ItemSpacing.x;
+	const float bottom = ImGui::GetWindowHeight() - style.WindowPadding.y - ImGui::GetFrameHeight();
+	if (ImGui::GetCursorPosY() < bottom)
+	{
+		ImGui::SetCursorPosY(bottom);
+	}
+	ImGui::SetCursorPosX((std::max)(style.WindowPadding.x, ImGui::GetWindowWidth() - style.WindowPadding.x - buttonsW));
+	if (LabUi::Button(closeIt.c_str()))
 	{
 		// Closes the popup before the window it belongs to goes away.
 		ImGui::CloseCurrentPopup();
 		ReplayExtras::SetWindowVisible(false);
 	}
 	ImGui::SameLine();
-	if (ImGui::Button(L("Keep it open").c_str(), ImVec2(120, 0)))
+	if (LabUi::Button(keepIt.c_str(), true))
 	{
 		ImGui::CloseCurrentPopup();
 	}

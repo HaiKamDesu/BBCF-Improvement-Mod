@@ -6,6 +6,8 @@
 #include "Core/logger.h"
 #include "Overlay/imgui_utils.h"
 
+#include "Overlay/Widget/LabUi.h"
+
 #include "imgui.h"
 #include "imgui_internal.h"
 
@@ -13,25 +15,33 @@ namespace ControllerSettings
 {
         void DrawControllerRefresh(ControllerOverrideManager& controllerManager, bool inDevelopmentFeaturesEnabled, bool steamInputLikely)
         {
-                ImGui::HorizontalSpacing();
-                if (ImGui::Button(Messages.Refresh_controllers()))
+                // One row, as on the new page's tools card: the automatic switch, then the buttons.
+                const float em = LabUi::Em();
+                bool autoRefreshEnabled = controllerManager.IsAutoRefreshEnabled();
+                if (LabUi::OptionSwitch("##auto_refresh", &autoRefreshEnabled, Messages.Auto_refresh(), "", Messages.Auto_refresh_warning()))
+                {
+                        controllerManager.SetAutoRefreshEnabled(autoRefreshEnabled);
+                        Settings::settingsIni.autoUpdateControllers = autoRefreshEnabled;
+                        Settings::changeSetting("AutomaticallyUpdateControllers", autoRefreshEnabled ? "1" : "0");
+                }
+                if (LabUi::IconTextButton("##refresh_controllers", LabUi::Icon_Refresh, Messages.Refresh_controllers()))
                 {
                         LOG(1, "MainWindow::DrawControllers - Refresh controllers clicked\n");
                         controllerManager.RefreshDevicesAndReinitializeGame();
                 }
-                ImGui::ShowHelpMarkerSameLine(Messages.Controller_refresh_help());
+                LabUi::ItemTip(Messages.Controller_refresh_help());
 
                 // Every step wraps: this row can hold three controls, and "Auto-refresh" is the
                 // last of them, so on a narrow menu it was simply pushed off the right edge.
                 if (inDevelopmentFeaturesEnabled)
                 {
-                        ImGui::SameLineOrWrap(ImGui::ButtonWidth(Messages.Open_Joy_cpl()));
+                        ImGui::SameLine(0.0f, 6.0f * em);
                         if (steamInputLikely)
                         {
                                 ImGui::BeginDisabled();
                         }
 
-                        if (ImGui::Button(Messages.Open_Joy_cpl()))
+                        if (LabUi::Button(Messages.Open_Joy_cpl()))
                         {
                                 LOG(1, "MainWindow::DrawControllers - Joy.cpl clicked\n");
                                 controllerManager.OpenControllerControlPanel();
@@ -43,20 +53,10 @@ namespace ControllerSettings
                         }
                 }
 
-                ImGui::SameLineOrWrap(ImGui::CheckboxWidth(Messages.Auto_refresh()));
-                bool autoRefreshEnabled = controllerManager.IsAutoRefreshEnabled();
-                if (ImGui::CheckboxWrapped(Messages.Auto_refresh(), &autoRefreshEnabled))
-                {
-                        controllerManager.SetAutoRefreshEnabled(autoRefreshEnabled);
-                        Settings::settingsIni.autoUpdateControllers = autoRefreshEnabled;
-                        Settings::changeSetting("AutomaticallyUpdateControllers", autoRefreshEnabled ? "1" : "0");
-                }
-                ImGui::ShowHelpMarkerSameLine(Messages.Auto_refresh_warning());
-
                 if (inDevelopmentFeaturesEnabled)
                 {
-                        ImGui::VerticalSpacing(3);
-                        ImGui::HorizontalSpacing();
+                        ImGui::SameLine(0.0f, 10.0f * em);
+                        ImGui::AlignTextToFramePadding();
                         ImGui::TextDisabled(Messages.STEAM_INPUT_s(), steamInputLikely ? Messages.ON() : Messages.OFF());
                 }
         }

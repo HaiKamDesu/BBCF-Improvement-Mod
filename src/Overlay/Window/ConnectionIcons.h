@@ -16,3 +16,8 @@ void DrawConnectionIconsStandalone(bool modMenuOpen);
 
 // The on/off and lock checkboxes, drawn in the PC & connection stats window.
 void DrawConnectionIconsControls();
+
+// The same two icons for one side (0 = P1, 1 = P2), drawn inline at the cursor at `size`
+// pixels, with the same colours and hover tooltip (the In-game window, next to each name).
+// Draws nothing and returns false outside an online match (as a player or a spectator).
+bool DrawConnectionIconsInline(int side, float size);

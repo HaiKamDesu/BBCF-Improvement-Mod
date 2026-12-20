@@ -1,5 +1,6 @@
 #include "hooks_bbcf.h"
 #include "Game/ReplayPauseHud.h"
+#include "Game/DesyncChecksumFix.h"
 
 #include "Core/crashdump.h"
 #include "Core/interfaces.h"
@@ -7,8 +8,15 @@
 #include "Core/Settings.h"
 #include "Core/utils.h"
 #include "Game/MatchState.h"
+#include "Core/Automation.h"
+#include "Game/ReplayAi/ReplaySim.h"
+#include "Core/OfflineMode.h"
+#include "Network/ConnectionBadgeMs.h"
 #include "Network/LobbyFixes.h"
 #include "Network/LobbyTrace.h"
+#include "Game/TrainingDummyGuard.h"
+#include "Game/BgmPanelOffsetGuard.h"
+#include "Game/HatRenderer.h"
 #include "Game/GlyphAtlasGuard.h"
 #include "Game/NetplayArenaKeeper.h"
 #include "Core/TestProbes.h"
@@ -20,6 +28,7 @@
 #include "Hooks/HookManager.h"
 #include "Hooks/RankedAutomationHarness.h"
 #include "Network/ProfileSync.h"
+#include "Network/SignInRetry.h"
 #include "Input/LocalInputManager.h"
 #include "Network/RankedListConnectionFilter.h"
 #include "Network/RoomManager.h"
@@ -8672,6 +8681,12 @@ int PassKeyboardInputToGame()
 		return 0;
 	}
 
+	// A mod screen covering the game (the replay database) or a bot build driving it.
+	if (LocalInput::Manager::Get().GameInputMuted())
+	{
+		return 0;
+	}
+
 	return 1;
 }
 
@@ -8999,6 +9014,12 @@ void __declspec(naked)SpectatorSyncInputErrorHookFunc()
 }
 
 DWORD GetStageSelectAddrJmpBackAddr = 0;
+// Bumped every time character select (re)builds its stage / music menu. DefaultSelections
+// moves the cursors to the player's default stage and song on the next frame, once the game
+// has finished putting back its own last choice (Game/DefaultSelections.h).
+unsigned int g_cssStageMenuBuilds = 0;
+unsigned int g_cssMusicMenuBuilds = 0;
+
 void __declspec(naked)GetStageSelectAddr()
 {
 	LOG_ASM(2, "GetStageSelectAddr\n");
@@ -9006,6 +9027,9 @@ void __declspec(naked)GetStageSelectAddr()
 	__asm
 	{
 		mov dword ptr[ecx + 0F54h], 0
+		pushfd   // the instructions this replaces leave the flags alone; so must we
+		inc g_cssStageMenuBuilds
+		popfd
 		pushad
 		mov eax, ecx
 		add eax, 0A0h
@@ -9033,6 +9057,9 @@ void __declspec(naked)GetMusicSelectAddr()
 	__asm
 	{
 		mov dword ptr[ecx + 4], 0
+		pushfd   // the instructions this replaces leave the flags alone; so must we
+		inc g_cssMusicMenuBuilds
+		popfd
 		mov g_gameVals.musicSelect_X, ecx
 		push eax
 		mov eax, ecx
@@ -9227,7 +9254,7 @@ void __declspec(naked)GameUpdatePause()
 		cmp g_gameVals.pGameMode, 0 //check for nullpointer
 		je ORIG_CODE
 
-		call isPaletteEditingEnabledInCurrentState
+		call isFramePauseEnabledInCurrentState
 		cmp al, 0
 		je ORIG_CODE
 
@@ -9836,6 +9863,10 @@ bool placeHooks_bbcf()
 	// on the profile upload (FUN_004A96D0). See src/Network/ProfileSync.h.
 	ProfileSync::InstallHooks();
 
+	// A failed sign-in at network entry asks Retry / Continue instead of going online signed
+	// out. See src/Network/SignInRetry.h.
+	SignInRetry::InstallHooks();
+
 	// Ranked row-click latch (FUN_004a89d0, VA 0x4A89D0). Hooked by direct
 	// address (RVA 0xA89D0) like the other ranked-flow hooks - the prologue
 	// (push ebp / mov ebp,esp / push ecx / push ebx) is too generic for a
@@ -9905,6 +9936,7 @@ bool placeHooks_bbcf()
 	// Not a hook: a one-byte branch flip, applied and removed by the setting. Located here
 	// because this is the first point at which the unpacked code is there to scan for.
 	ReplayPauseHud::Locate();
+	DesyncChecksumFix::Locate();   // a one-byte checksum mask, applied by the setting
 
 	GetIsHUDHiddenJmpBackAddr = HookManager::SetHook("GetIsHUDHidden", "\x83\x88\x78\x27\x00\x00\x00\x8B\x07\x8B\xCF\xFF\x50\x00\xB9\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x5F\xB8\x00\x00\x00\x00\x5B\xC3\x8B\x07\x8B\xCF\xFF\x50\x00\xB9\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x5F\xB8\x00\x00\x00\x00\x5B\xC3\x8B\x07",
 		"xxxxxx?xxxxxx?x????x????xx????xxxxxxxx?x????x????xx????xxxx", 7, GetIsHUDHidden);
@@ -10019,8 +10051,15 @@ bool placeHooks_bbcf()
 	// address space from boot and gives it to them only when they would otherwise throw.
 	InstallNetplayArenaKeeper();
 	InstallGlyphAtlasGuard();
+	InstallBgmPanelOffsetGuard();
+	TrainingDummyGuard::InstallGamePatches(); // proximity block / wake-up crouch for the training dummy
+	HatRenderer::InstallGamePatches();   // the hats on the characters, drawn by the sprite pass
 	LobbyTrace::InstallGameHooks();
 	LobbyFixes::InstallGamePatches();
+	ConnectionBadgeMs::InstallGamePatches();
+	Automation::InstallGamePatches();
+	ReplaySim::InstallGamePatches();
+	OfflineMode::InstallGamePatches();
 
 	//HookManager::RegisterHook
 	//UploadReplayToEndpointJmpBackAddr = HookManager::SetHook("UploadReplayToEndpoint", "\xA1\x40\x0C\x44\x01", "xxxxx", 5, UploadReplayToEndpoint);

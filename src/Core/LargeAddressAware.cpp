@@ -234,11 +234,28 @@ namespace LargeAddressAware
 		return nt && (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
 	}
 
+	bool HasLargeAddressSpace()
+	{
+		static int cached = -1;
+		if (cached < 0)
+		{
+			SYSTEM_INFO si{};
+			GetSystemInfo(&si);
+			cached = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress) > 0x80000000u ? 1 : 0;
+		}
+		return cached != 0;
+	}
+
+	bool IsLargeAddressSpaceFromPlatform()
+	{
+		return HasLargeAddressSpace() && !IsProcessLargeAddressAware();
+	}
+
 	void InstallD3DXEffectFlag()
 	{
 		BYTE* base = nullptr;
 		const IMAGE_NT_HEADERS32* nt = MainModuleHeaders(base);
-		g_processLaa = nt && (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
+		g_processLaa = nt && HasLargeAddressSpace();
 		if (!g_processLaa)
 			return;
 
@@ -270,6 +287,10 @@ namespace LargeAddressAware
 			ForceLog("[LAA] BBCF.exe is not large-address-aware (2 GB address space); D3DX effects created as vanilla.\n");
 			return;
 		}
+		if (IsLargeAddressSpaceFromPlatform())
+			ForceLog("[LAA] BBCF.exe has no 4 GB flag, but the platform runs it with 4 GB anyway (Wine/Proton: "
+				"WINE_LARGE_ADDRESS_AWARE=%s). Applying the 4 GB fixes.\n",
+				[] { static char v[16]; return GetEnvironmentVariableA("WINE_LARGE_ADDRESS_AWARE", v, sizeof(v)) ? v : "unset"; }());
 		if (g_installed)
 			ForceLog("[LAA] BBCF.exe is large-address-aware (4 GB). D3DXCreateEffect import now adds D3DXFX_LARGEADDRESSAWARE "
 				"(%ld effect(s) created so far, null-handle guards %s%s). Particle pointer fix-up patch: %s.\n",

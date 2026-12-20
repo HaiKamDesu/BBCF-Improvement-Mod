@@ -3,6 +3,8 @@
 #include <array>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <thread>
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
@@ -41,6 +43,9 @@ namespace
         std::array<CrashLogEntry, kCrashRingSize> g_crashLogRing{};
         size_t g_crashLogCount = 0;
         size_t g_crashLogWriteIndex = 0;
+        // Its own lock: g_logMutex is held by the log writer while the disk writes, and the
+        // ring is appended on every thread that logs (the game thread included).
+        std::mutex g_crashRingMutex;
         std::mutex g_logMutex;
 
         std::string FormatLogMessage(const char* message, va_list args)
@@ -125,7 +130,7 @@ namespace
                 entry.level = level;
                 entry.message = message;
 
-                const std::lock_guard<std::mutex> lock(g_logMutex);
+                const std::lock_guard<std::mutex> lock(g_crashRingMutex);
                 g_crashLogRing[g_crashLogWriteIndex] = std::move(entry);
                 g_crashLogWriteIndex = (g_crashLogWriteIndex + 1) % kCrashRingSize;
                 if (g_crashLogCount < kCrashRingSize)
@@ -156,7 +161,15 @@ namespace
 
         const wchar_t* DebugLogPathW()
         {
-                static const std::wstring path = GamePathW(L"BBCF_IM\\DEBUG.txt");
+                // A Replay AI worker copy of the game (BBCF_IM_WORKER=<n>, dev) logs to its own
+                // file: the main copy owns DEBUG.txt.
+                static const std::wstring path = []() {
+                        wchar_t worker[8] = {};
+                        const DWORD len = GetEnvironmentVariableW(L"BBCF_IM_WORKER", worker, 8);
+                        if (len > 0 && len < 8)
+                                return GamePathW((std::wstring(L"BBCF_IM\\DEBUG_worker") + worker + L".txt").c_str());
+                        return GamePathW(L"BBCF_IM\\DEBUG.txt");
+                }();
                 return path.c_str();
         }
 
@@ -245,6 +258,99 @@ namespace
                 fputs(outLine.c_str(), g_reFile);
                 fflush(g_reFile);
         }
+
+        // The log is written by one writer thread, not by whoever logs: a line written and
+        // flushed on the game thread waited for the disk, and on a hard drive busy reading a
+        // bot's recordings that was seconds - online, the match stalled and the room dropped the
+        // player (2026-11-22, write_text_ansi_nolock in the stall samples). Lines queue in memory
+        // and the writer, woken by each one, writes what has queued; idle, it sleeps untimed (no
+        // wake-ups when nothing is logged). The crash path and closeLogger write what is queued first.
+        std::mutex g_queueMutex;
+        std::condition_variable g_queueWake;
+        std::vector<std::pair<int, std::string>> g_queue;
+        size_t g_queueBytes = 0;
+        bool g_writerStarted = false;
+        constexpr size_t kQueueCap = 32u << 20;   // a writer stuck that long: drop rather than grow
+
+        // Caller holds g_logMutex.
+        void WriteBatch(std::vector<std::pair<int, std::string>>& batch)
+        {
+                if (!g_oFile || batch.empty())
+                        return;
+                for (const auto& e : batch)
+                {
+                        fputs(e.second.c_str(), g_oFile);
+                        WriteToReTraceIfEligible(e.first, e.second);
+                }
+                fflush(g_oFile);
+        }
+
+        std::vector<std::pair<int, std::string>> TakeQueue()
+        {
+                std::vector<std::pair<int, std::string>> batch;
+                std::lock_guard<std::mutex> lock(g_queueMutex);
+                batch.swap(g_queue);
+                g_queueBytes = 0;
+                return batch;
+        }
+
+        void LogWriter()
+        {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                for (;;)
+                {
+                        {
+                                std::unique_lock<std::mutex> lock(g_queueMutex);
+                                g_queueWake.wait(lock, [] { return !g_queue.empty(); });
+                        }
+                        std::vector<std::pair<int, std::string>> batch = TakeQueue();
+                        if (batch.empty())
+                                continue;
+                        const std::lock_guard<std::mutex> lock(g_logMutex);
+                        WriteBatch(batch);
+                }
+        }
+
+        void Enqueue(int level, const std::string& line)
+        {
+                {
+                        std::lock_guard<std::mutex> lock(g_queueMutex);
+                        if (g_queueBytes < kQueueCap)
+                        {
+                                g_queue.emplace_back(level, line);
+                                g_queueBytes += line.size();
+                        }
+                        if (!g_writerStarted)
+                        {
+                                g_writerStarted = true;
+                                std::thread(LogWriter).detach();
+                        }
+                }
+                g_queueWake.notify_one();
+        }
+}
+
+// Writes whatever is queued now, on this thread (crash handling, closing the log).
+static void FlushLogQueue(bool lockHeld)
+{
+        std::vector<std::pair<int, std::string>> batch;
+        if (g_queueMutex.try_lock())
+        {
+                batch.swap(g_queue);
+                g_queueBytes = 0;
+                g_queueMutex.unlock();
+        }
+        if (batch.empty())
+                return;
+        if (lockHeld)
+        {
+                WriteBatch(batch);
+                return;
+        }
+        const bool locked = g_logMutex.try_lock();
+        WriteBatch(batch);
+        if (locked)
+                g_logMutex.unlock();
 }
 
 bool IsLoggingEnabled()
@@ -309,12 +415,7 @@ void logger_with_level(int level, const char* message, ...)
                 return;
         }
 
-        {
-                const std::lock_guard<std::mutex> lock(g_logMutex);
-                fputs(line.c_str(), g_oFile);
-                fflush(g_oFile);
-                WriteToReTraceIfEligible(level, line);
-        }
+        Enqueue(level, line);
 
         AppendCrashLogEntry(level, line, timestamp, threadId);
 }
@@ -364,6 +465,7 @@ void ForceLogRaw(const char* line)
 	// report entirely, so take the lock if it is free and write anyway if it is not: an
 	// interleaved line is a far better outcome than no crash bundle.
 	const bool locked = g_logMutex.try_lock();
+	FlushLogQueue(true);   // what was logged before this line goes first
 	fputs(line, g_oFile);
 	fflush(g_oFile);
 	if (locked)
@@ -396,6 +498,7 @@ void ForceLog(const char* message, ...)
 	if (g_oFile)
 	{
 	const std::lock_guard<std::mutex> lock(g_logMutex);
+	FlushLogQueue(true);   // in order: the queued lines first
 	fputs(line.c_str(), g_oFile);
 	fflush(g_oFile);
         WriteToReTraceIfEligible(0, line);
@@ -486,6 +589,8 @@ static void RotateSessionLogFile(const wchar_t* logPath, const wchar_t* stem, co
 // Preserve the previous session's DEBUG.txt before CREATE_ALWAYS truncates it.
 static void RotatePreviousSessionLog()
 {
+    if (GetEnvironmentVariableW(L"BBCF_IM_WORKER", nullptr, 0) > 0)
+        return;   // worker copies keep no history
     RotateSessionLogFile(DebugLogPathW(), L"DEBUG", L".txt");
 }
 
@@ -545,6 +650,28 @@ void AppendToSessionLog(const wchar_t* fileName, const char* message)
     CloseHandle(hFile);
 }
 
+// Builds before 2025-12-23 (ac5bcfa7) wrote DEBUG.txt in the game folder itself; since then it
+// is BBCF_IM\DEBUG.txt and nothing touched the old one again. It stayed in the game folder with
+// its last date forever, and it is the DEBUG.txt players find first, so bug reports kept arriving
+// with a log from 2023 or 2025. Delete it when it is one of ours (our header).
+static void RemoveStaleRootDebugLog()
+{
+    if (GetEnvironmentVariableW(L"BBCF_IM_WORKER", nullptr, 0) > 0)
+        return;
+    const std::wstring root = GamePathW(L"DEBUG.txt");
+    if (_wcsicmp(root.c_str(), DebugLogPathW()) == 0)
+        return;
+    HANDLE h = CreateFileW(root.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    char head[16] = {};
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, head, sizeof(head) - 1, &got, nullptr);
+    CloseHandle(h);
+    if (ok && got >= 14 && strncmp(head, "BBCF_FIX START", 14) == 0)
+        DeleteFileW(root.c_str());
+}
+
 void openLogger()
 {
     if (g_oFile)
@@ -552,6 +679,7 @@ void openLogger()
         return;
     }
 
+    RemoveStaleRootDebugLog();
     EnsureLogDirectory();
 
     RotatePreviousSessionLog();
@@ -684,6 +812,7 @@ void ConfigureReTraceLogging(bool enabled, int level, int maxFileMb, int maxBack
 
 void closeLogger()
 {
+        FlushLogQueue(false);
         if (g_oFile)
         {
                 char* time = getFullDate();
@@ -809,7 +938,7 @@ void logD3DPParams(D3DPRESENT_PARAMETERS* pPresentationParameters, bool isOrigin
 
 std::string GetRecentLogs()
 {
-        const std::lock_guard<std::mutex> lock(g_logMutex);
+        const std::lock_guard<std::mutex> lock(g_crashRingMutex);
         if (g_crashLogCount == 0)
         {
                 return std::string();

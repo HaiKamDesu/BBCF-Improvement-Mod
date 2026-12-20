@@ -47,6 +47,11 @@ namespace AudioDecode
                     std::vector<unsigned char>& outPcm,
                     std::string* err);
 
+    // The game's own music file (.pac: xWMA or 16-bit PCM wave bank) to interleaved s16 PCM, for
+    // sharing a player's version of a game song (DecodeFile sends .pac files here too).
+    bool DecodeGamePac(const std::string& path, unsigned int targetRate, unsigned int targetChannels,
+                       std::vector<unsigned char>& outPcm, std::string* err);
+
     // Scales `pcm` in place by `gainDb`, holding peaks under full scale with a
     // look-ahead limiter.
     //

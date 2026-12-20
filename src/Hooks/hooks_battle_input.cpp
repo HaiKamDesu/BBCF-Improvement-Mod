@@ -7,6 +7,7 @@
 #include "Game/gamestates.h"
 
 #include <array>
+#include "Game/TrainingTools.h"
 
 namespace
 {
@@ -113,8 +114,10 @@ namespace
         const bool bypassWhileFrozen =
             Settings::settingsIni.trainingInputDelayIgnoreWhenFrozen && g_gameVals.isFrameFrozen;
 
+        // The Training page's master switch (TrainingTools.h): off, the delay stands still.
         const bool eligible =
             configured > 0 &&
+            TrainingTools::Enabled() &&
             !bypassWhileFrozen &&
             g_gameVals.pFrameCount != nullptr &&
             g_gameVals.pGameMode != nullptr &&

@@ -1,3 +1,4 @@
+#include "Overlay/Seasonal.h"
 #include "UnlimitedReplayTakeoverWindow.h"
 
 #include "Game/ReplayTakeover/UnlimitedReplayTakeoverManager.h"
@@ -412,7 +413,7 @@ void DrawUnlimitedReplayTakeoverSetupDelayIndicatorStandalone() {
             if (progress < 0.0f) progress = 0.0f;
             if (progress > 1.0f) progress = 1.0f;
             ImGui::Text("Setup delay...");
-            ImGui::ProgressBar(progress, ImVec2(-1.0f, 0.0f));
+            Seasonal::ProgressBar(progress, ImVec2(-1.0f, 0.0f));
         }
         ImGui::EndPopup();
     }

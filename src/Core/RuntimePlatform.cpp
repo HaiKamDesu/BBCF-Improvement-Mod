@@ -44,7 +44,14 @@ bool IsWineOrProton()
 
 bool IsSafeToUseControllerHooks()
 {
-        return !IsWineOrProton();
+        // True everywhere since 2026-12-20. Under Wine/Proton this used to return false and switch
+        // every controller feature off, a guard put in without a diagnosis. Measured in a Linux
+        // Steam + Proton 11 test distro with virtual pads (docs/Research/LinuxWineCompatibility.md
+        // 13.9): Xbox 360, DualShock 4, DualSense and a generic DirectInput pad were each listed once
+        // (Proton exposes them through XInput and the DirectInput copy is skipped as such), hotplug,
+        // P1/P2 assignment, moving a pad between sides and the device page all worked, and the game
+        // starts normally with the hooks on.
+        return true;
 }
 
 bool IsControllerHooksRuntimeAllowed()
@@ -66,3 +73,40 @@ bool IsControllerHooksRuntimeAllowed()
         return Settings::settingsIni.EnableControllerHooks;
 }
 
+const char* EnsureWineDinput8Override()
+{
+        if (!IsWineOrProton())
+        {
+                return nullptr;
+        }
+
+        const wchar_t* keyPath = L"Software\\Wine\\AppDefaults\\BBCF.exe\\DllOverrides";
+        const wchar_t* wanted = L"native,builtin";
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, keyPath, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        {
+                return "could not open HKCU\\Software\\Wine\\AppDefaults\\BBCF.exe\\DllOverrides";
+        }
+
+        wchar_t current[64] = {};
+        DWORD size = sizeof(current) - sizeof(wchar_t);
+        DWORD type = 0;
+        const bool has = RegQueryValueExW(key, L"dinput8", nullptr, &type, reinterpret_cast<BYTE*>(current), &size) == ERROR_SUCCESS && type == REG_SZ;
+        const char* result;
+        if (has && (current[0] == L'n' || current[0] == L'N'))
+        {
+                // Already native first ("native", "native,builtin", "n,b"): someone's choice, kept.
+                result = "already set (native first)";
+        }
+        else if (RegSetValueExW(key, L"dinput8", 0, REG_SZ, reinterpret_cast<const BYTE*>(wanted),
+                static_cast<DWORD>((wcslen(wanted) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS)
+        {
+                result = has ? "replaced a builtin-first value with native,builtin" : "written: native,builtin";
+        }
+        else
+        {
+                result = "write failed";
+        }
+        RegCloseKey(key);
+        return result;
+}

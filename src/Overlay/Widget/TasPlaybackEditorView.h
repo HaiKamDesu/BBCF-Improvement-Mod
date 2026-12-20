@@ -33,6 +33,12 @@ public:
 	void Close();
 
 	bool IsOpen() const { return m_document.IsOpen(); }
+
+	// Live: every edit is saved the moment it is made (Draw returns Outcome::Saved on that
+	// frame), so a slot or an action plays the new frames while the editor stays open - edit,
+	// try it, edit again. Offered as a checkbox in the footer once a host turns it on; hosts
+	// whose Save hands frames to a dialog above (the library entry) leave it off.
+	void SetLiveApply(bool on) { m_liveAllowed = on; m_live = on; }
 	bool IsDirty() const { return m_document.IsDirty(); }
 
 	// Draws the source bar, the frame list and the footer into the current content region.
@@ -49,4 +55,8 @@ private:
 	TasPlaybackDocument m_document;
 	TasFrameListView m_list;
 	std::string m_status;
+	bool m_liveAllowed = false;
+	bool m_live = false;
+	bool m_closeAfterRevert = false;
+	float m_footerHeight = 0.0f;   // measured each frame (the list takes the rest)
 };

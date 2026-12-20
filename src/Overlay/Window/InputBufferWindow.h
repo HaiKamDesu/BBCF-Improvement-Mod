@@ -26,6 +26,9 @@ public:
 	std::vector<std::pair<std::string, int8_t*>> input_buffer_map_left = {};
 
 protected:
+	void BeforeDraw() override;
 	void Draw() override;
 	int player_number;
+	// The character the buffer maps point into (see Draw).
+	CharData* m_mapsBuiltFor = nullptr;
 };

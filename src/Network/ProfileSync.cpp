@@ -9,13 +9,16 @@
 #include "Core/SaveDataSafety.h"
 #include "Game/GhidraDefs.h"
 #include "Game/NetworkStallDiagnostics.h"
+#include "Game/characters.h"
 #include "Hooks/HookManager.h"
+#include "Network/TestLink.h"
 #include "Overlay/NotificationBar/NotificationBar.h"
 #include "SteamApiWrapper/SteamUserWrapper.h"
 
 #include <Windows.h>
 #include <wincrypt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +28,9 @@
 #include <vector>
 
 #pragma comment(lib, "advapi32.lib")
+
+// WindowManager::Render stamps it every overlay frame: a question can only be asked while it moves.
+extern unsigned int g_overlayLastRenderTick;
 
 namespace
 {
@@ -46,11 +52,12 @@ namespace
 	constexpr size_t kTaskDialogExtra = 0xC8;
 	constexpr size_t kTaskDlcChecked = 0x414;
 
-	// Inner states. 1, 3 and 4 do not exist in the game either.
+	// Inner states. 1, 3 and 4 do not exist in the game; 3 is the mod's own.
 	enum SyncState : int32_t
 	{
 		State_Start = 0,
 		State_InitError = 2,      // "could not connect", then leave network mode
+		State_AskRollback = 3,    // [mod] the download looks wiped or rolled back; the overlay asks
 		State_Fetch = 5,          // download the own profile
 		State_Upload = 6,         // upload the own profile
 		State_AskCreate = 7,      // the destructive vanilla prompt; never entered any more
@@ -87,6 +94,7 @@ namespace
 	constexpr int32_t kPollFailed = 100;
 
 	// Own profile loader states (sub-object at blob+0x68A0, +0xCC).
+	constexpr int32_t kLoaderReset = 0;        // reset to the default blob, nothing loaded since
 	constexpr int32_t kLoaderFromServer = 3;
 	constexpr int32_t kLoaderDefault = 4;
 	constexpr int32_t kLoaderFailed = 6;
@@ -205,6 +213,7 @@ namespace
 		Own_Failed,           // download failed; the buffer is the zeroed default
 		Own_RestoredBackup,
 		Own_CreatedByPlayer,  // Create New, confirmed twice
+		Own_AwaitingChoice,   // downloaded, looks wiped or rolled back; the player is being asked
 	};
 
 	std::atomic<int> g_own{ Own_Unknown };
@@ -220,6 +229,7 @@ namespace
 		case Own_Failed:          return "failed";
 		case Own_RestoredBackup:  return "restored from backup";
 		case Own_CreatedByPlayer: return "created by the player";
+		case Own_AwaitingChoice:  return "awaiting the player's choice";
 		default:                  return "?";
 		}
 	}
@@ -563,6 +573,651 @@ namespace
 	std::mutex g_pendingMutex;
 	std::vector<uint8_t> g_pendingUpload;
 
+	// ---- Wiped / rolled-back download check ----
+	//
+	// The backup above (bbdc_<id>.dat) is the last profile the server confirmed, refreshed by
+	// every trusted download and every confirmed upload. Each download is compared with it
+	// before it may replace it. The fields compared only ever grow in the game's code (see
+	// OFFSET_ProfileCharRows in GhidraDefs.h), so a lower value means the server sent a
+	// wiped or rolled-back profile. Then nothing is overwritten and the player is asked.
+	//
+	// Besides that backup, the last three trusted downloads are kept as bbdc_<id>.1/.2/.3.dat
+	// (same format; .1 newest; the file time is when it was downloaded), so a choice is left
+	// even if the newest copy is itself not what the player wants.
+	//
+	// Nothing here sends anything. The only upload is the game's own, after the player chose to
+	// restore, through State_Upload and the upload guard - the path the "server has no data"
+	// restore already takes.
+
+	using ProfileSync::RollbackDrop;
+	using ProfileSync::RollbackQuestion;
+	constexpr int kRingSize = 3;
+	constexpr int kNoAnswer = -2;
+	constexpr size_t kCompareFrom = 4; // past the checksum: the rest is the profile's content
+
+	std::wstring RingPath(uint64_t steamId, int slot)
+	{
+		wchar_t name[80];
+		swprintf_s(name, L"BBCF_IM\\ProfileBackup\\bbdc_%llu.%d.dat", static_cast<unsigned long long>(steamId), slot);
+		return GamePathW(name);
+	}
+
+	bool SameContent(const std::vector<uint8_t>& a, const uint8_t* b)
+	{
+		return a.size() == kProfileSize && memcmp(a.data() + kCompareFrom, b + kCompareFrom, kProfileSize - kCompareFrom) == 0;
+	}
+
+	// A trusted download joins the ring. The same profile as the newest copy only refreshes it
+	// (entering network mode three times without playing would otherwise push every older copy
+	// out with three identical ones).
+	void PushRing(const uint8_t* profile)
+	{
+		const uint64_t steamId = SteamId();
+		if (!Settings::settingsIni.profileBackup || steamId == 0)
+		{
+			return;
+		}
+		std::vector<uint8_t> newest;
+		if (!ReadProfileFile(RingPath(steamId, 1), &newest, nullptr) || !SameContent(newest, profile))
+		{
+			const std::lock_guard<std::mutex> lock(g_backupMutex);
+			DeleteFileW(RingPath(steamId, kRingSize).c_str());
+			for (int slot = kRingSize - 1; slot >= 1; --slot)
+			{
+				// A rename keeps the file time, which is the time it was downloaded.
+				MoveFileExW(RingPath(steamId, slot).c_str(), RingPath(steamId, slot + 1).c_str(), MOVEFILE_REPLACE_EXISTING);
+			}
+		}
+		WriteProfileFile(RingPath(steamId, 1), profile, steamId);
+	}
+
+	uint16_t ReadU16(const uint8_t* p, size_t offset) { uint16_t v; memcpy(&v, p + offset, sizeof(v)); return v; }
+	uint32_t ReadU32(const uint8_t* p, size_t offset) { uint32_t v; memcpy(&v, p + offset, sizeof(v)); return v; }
+
+	// Every value that only grows. perChar per character row; total = the per-character ones
+	// summed (Counter_BestCharStreak has no total), then the two global values.
+	struct Counters
+	{
+		uint64_t perChar[COUNT_ProfileCharRows][ProfileSync::Counter_PerCharacterCount] = {};
+		uint64_t total[ProfileSync::Counter_Count] = {};
+	};
+	static_assert(OFFSET_ProfileCharRows + COUNT_ProfileCharRows * SIZE_ProfileCharRow <= SIZE_ProfileBlob, "rows inside the blob");
+
+	void ReadCounters(const uint8_t* blob, Counters* out)
+	{
+		*out = Counters();
+		constexpr int kOpponents = 64; // u16 [64] each, FUN_004A11F0
+		for (int c = 0; c < COUNT_ProfileCharRows; ++c)
+		{
+			const uint8_t* const row = blob + OFFSET_ProfileCharRows + c * SIZE_ProfileCharRow;
+			uint64_t* const v = out->perChar[c];
+			for (int o = 0; o < kOpponents; ++o)
+			{
+				v[ProfileSync::Counter_RankedMatches] += ReadU16(row, OFFSET_CharRowRankedMatchesVs + o * 2);
+				v[ProfileSync::Counter_RankedWins] += ReadU16(row, OFFSET_CharRowRankedWinsVs + o * 2);
+			}
+			v[ProfileSync::Counter_PlayerMatches] = ReadU32(row, OFFSET_CharRowPlayerMatches);
+			v[ProfileSync::Counter_PlayerWins] = ReadU32(row, OFFSET_CharRowPlayerWins);
+			v[ProfileSync::Counter_OtherMatches] = ReadU32(row, OFFSET_CharRowOtherMatches);
+			v[ProfileSync::Counter_OtherWins] = ReadU32(row, OFFSET_CharRowOtherWins);
+			v[ProfileSync::Counter_BestCharStreak] = ReadU32(row, OFFSET_CharRowBestWinStreak);
+			for (int k = 0; k < ProfileSync::Counter_BestCharStreak; ++k)
+			{
+				out->total[k] += v[k];
+			}
+		}
+		out->total[ProfileSync::Counter_RankedScore] = ReadU32(blob, OFFSET_ProfileRankedScore);
+		out->total[ProfileSync::Counter_BestStreak] = ReadU32(blob, OFFSET_ProfileBestWinStreak);
+	}
+
+	uint64_t Played(const Counters& c, int character)
+	{
+		const uint64_t* const v = c.perChar[character];
+		return v[ProfileSync::Counter_RankedMatches] + v[ProfileSync::Counter_PlayerMatches] + v[ProfileSync::Counter_OtherMatches];
+	}
+
+	// Everything that is lower in `after` than in `before`: the totals and global values
+	// first, then per character, the most played character first.
+	std::vector<RollbackDrop> FindDrops(const uint8_t* before, const uint8_t* after)
+	{
+		Counters b;
+		Counters a;
+		ReadCounters(before, &b);
+		ReadCounters(after, &a);
+		std::vector<RollbackDrop> drops;
+		for (int k = 0; k < ProfileSync::Counter_Count; ++k)
+		{
+			if (k != ProfileSync::Counter_BestCharStreak && a.total[k] < b.total[k])
+			{
+				drops.push_back({ -1, k, b.total[k], a.total[k] });
+			}
+		}
+		std::vector<int> order;
+		for (int c = 0; c < COUNT_ProfileCharRows; ++c)
+		{
+			order.push_back(c);
+		}
+		std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return Played(b, x) > Played(b, y); });
+		for (int c : order)
+		{
+			for (int k = 0; k < ProfileSync::Counter_PerCharacterCount; ++k)
+			{
+				if (a.perChar[c][k] < b.perChar[c][k])
+				{
+					drops.push_back({ c, k, b.perChar[c][k], a.perChar[c][k] });
+				}
+			}
+		}
+		return drops;
+	}
+
+	std::string DropText(const RollbackDrop& drop)
+	{
+		static const char* const kNames[ProfileSync::Counter_Count] = {
+			"ranked matches", "ranked wins", "player matches", "player wins", "other matches", "other wins",
+			"best win streak", "ranked score", "best ranked win streak" };
+		char text[160];
+		snprintf(text, sizeof(text), "%s %s %llu -> %llu",
+			drop.character < 0 ? "total" : getCharacterNameByIndexA(drop.character).c_str(),
+			kNames[drop.counter], static_cast<unsigned long long>(drop.before), static_cast<unsigned long long>(drop.after));
+		return text;
+	}
+
+	std::string FormatLocal(const SYSTEMTIME& t)
+	{
+		char when[32];
+		snprintf(when, sizeof(when), "%04u-%02u-%02u %02u:%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+		return when;
+	}
+
+	// ---- Incidents: each one is asked about once ----
+	//
+	// An incident is this download against this backup: a hash of both. Answering records it in
+	// BBCF_IM\ProfileBackup\incidents_<id>.txt ("keep" at once, "restore" once the server
+	// confirmed the upload, so a restore that never arrived asks again). A later drop is a
+	// different download or a different backup, so a new incident.
+
+	std::wstring IncidentsPath(uint64_t steamId, bool test)
+	{
+		if (test)
+		{
+			return GamePathW(L"BBCF_IM\\ProfileBackup\\incidents_test.txt");
+		}
+		wchar_t name[80];
+		swprintf_s(name, L"BBCF_IM\\ProfileBackup\\incidents_%llu.txt", static_cast<unsigned long long>(steamId));
+		return GamePathW(name);
+	}
+
+	std::string IncidentId(const uint8_t* downloaded, const uint8_t* reference)
+	{
+		std::vector<uint8_t> both;
+		both.reserve((kProfileSize - kCompareFrom) * 2);
+		both.insert(both.end(), downloaded + kCompareFrom, downloaded + kProfileSize);
+		both.insert(both.end(), reference + kCompareFrom, reference + kProfileSize);
+		uint8_t hash[64] = {};
+		Sha512(both.data(), static_cast<DWORD>(both.size()), hash);
+		char hex[17];
+		for (int i = 0; i < 8; ++i)
+		{
+			snprintf(hex + i * 2, 3, "%02x", hash[i]);
+		}
+		return hex;
+	}
+
+	// The answer recorded for this incident, or empty.
+	std::string IncidentAnswer(const std::wstring& path, const std::string& id)
+	{
+		HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+		{
+			return std::string();
+		}
+		std::string content;
+		char buffer[4096];
+		DWORD read = 0;
+		while (ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0 && content.size() < (1u << 20))
+		{
+			content.append(buffer, read);
+		}
+		CloseHandle(file);
+		size_t at = 0;
+		while (at < content.size())
+		{
+			size_t end = content.find('\n', at);
+			if (end == std::string::npos) end = content.size();
+			const std::string line = content.substr(at, end - at);
+			if (line.compare(0, id.size(), id) == 0 && line.size() > id.size() && line[id.size()] == ' ')
+			{
+				const size_t space = line.find(' ', id.size() + 1);
+				return line.substr(id.size() + 1, space == std::string::npos ? std::string::npos : space - id.size() - 1);
+			}
+			at = end + 1;
+		}
+		return std::string();
+	}
+
+	void RecordIncident(const std::wstring& path, const std::string& id, const char* answer)
+	{
+		CreateDirectoryW(GamePathW(L"BBCF_IM").c_str(), nullptr);
+		CreateDirectoryW(GamePathW(L"BBCF_IM\\ProfileBackup").c_str(), nullptr);
+		HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] rollback incident %s: answer not recorded (error %lu)\n", id.c_str(), GetLastError());
+			return;
+		}
+		SYSTEMTIME now = {};
+		GetLocalTime(&now);
+		const std::string line = id + " " + answer + " " + FormatLocal(now) + "\r\n";
+		DWORD written = 0;
+		WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+		CloseHandle(file);
+	}
+
+	// ---- The question ----
+
+	struct BackupCopy
+	{
+		std::vector<uint8_t> profile;
+		SYSTEMTIME savedLocal = {};
+		const char* source = "";   // for the log
+	};
+
+	struct PendingRollback
+	{
+		bool active = false;
+		bool test = false;
+		RollbackQuestion question;
+		std::vector<BackupCopy> backups;   // parallel to question.backups
+		std::string incident;
+		std::wstring incidentsPath;
+	};
+
+	std::mutex g_rollbackMutex;
+	PendingRollback g_rollback;
+	std::atomic<int> g_rollbackAnswer{ kNoAnswer };
+	// A restore that was chosen and is being uploaded: recorded once the upload is confirmed.
+	std::string g_restoreIncident;
+	std::wstring g_restoreIncidentPath;
+
+	ULONGLONG FileTimeValue(const SYSTEMTIME& local)
+	{
+		FILETIME ft = {};
+		SystemTimeToFileTime(&local, &ft);
+		return (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+	}
+
+	// Fills g_rollback for `downloaded`, which dropped against `copies[0]` (the reference).
+	// The choices are the copies that hold more than the download, newest first and without
+	// duplicates. Returns false when there is none (nothing sensible to offer).
+	bool PrepareQuestion(const uint8_t* downloaded, std::vector<BackupCopy> copies, std::vector<RollbackDrop> drops,
+		const std::string& incident, const std::wstring& incidentsPath, bool test)
+	{
+		static int s_serial = 0;
+		PendingRollback pending;
+		pending.question.referenceWhen = FormatLocal(copies[0].savedLocal);
+		pending.question.serial = ++s_serial;
+		std::stable_sort(copies.begin(), copies.end(), [](const BackupCopy& x, const BackupCopy& y) {
+			return FileTimeValue(x.savedLocal) > FileTimeValue(y.savedLocal); });
+		pending.test = test;
+		pending.incident = incident;
+		pending.incidentsPath = incidentsPath;
+		pending.question.test = test;
+		pending.question.drops = std::move(drops);
+		for (BackupCopy& copy : copies)
+		{
+			bool duplicate = false;
+			for (const BackupCopy& kept : pending.backups)
+			{
+				duplicate = duplicate || SameContent(kept.profile, copy.profile.data());
+			}
+			if (duplicate || FindDrops(copy.profile.data(), downloaded).empty())
+			{
+				continue;
+			}
+			Counters c;
+			ReadCounters(copy.profile.data(), &c);
+			ProfileSync::RollbackBackup entry;
+			entry.when = FormatLocal(copy.savedLocal);
+			entry.rankedMatches = c.total[ProfileSync::Counter_RankedMatches];
+			entry.playerMatches = c.total[ProfileSync::Counter_PlayerMatches];
+			entry.newest = pending.backups.empty();
+			pending.question.backups.push_back(entry);
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync]   choice %zu: %s saved %s (%llu ranked, %llu player matches)\n",
+				pending.backups.size() + 1, copy.source, entry.when.c_str(),
+				static_cast<unsigned long long>(entry.rankedMatches), static_cast<unsigned long long>(entry.playerMatches));
+			pending.backups.push_back(std::move(copy));
+		}
+		if (pending.backups.empty())
+		{
+			return false;
+		}
+		g_rollbackAnswer = kNoAnswer;
+		const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+		pending.active = true;
+		g_rollback = std::move(pending);
+		return true;
+	}
+
+	void LogDrops(const std::vector<RollbackDrop>& drops)
+	{
+		for (const RollbackDrop& drop : drops)
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync]   %s\n", DropText(drop).c_str());
+		}
+	}
+
+	bool OverlayCanAsk()
+	{
+		return g_overlayLastRenderTick != 0 && GetTickCount() - g_overlayLastRenderTick < 2000;
+	}
+
+	enum DownloadCheck
+	{
+		Check_Trusted,   // becomes the backup and joins the ring
+		Check_Accepted,  // the player already kept it: becomes the backup only
+		Check_Ask,       // g_rollback is ready; the task waits for the answer
+		Check_Untouched, // suspicious and nobody to ask: keep every backup as it is
+	};
+
+	DownloadCheck CheckDownload(const uint8_t* blob)
+	{
+		const uint64_t steamId = SteamId();
+		if (!Settings::settingsIni.profileBackup || steamId == 0)
+		{
+			return Check_Trusted; // nothing kept, nothing to compare with
+		}
+		std::vector<BackupCopy> copies(1);
+		copies[0].source = "backup";
+		if (!ReadBackup(&copies[0].profile, &copies[0].savedLocal))
+		{
+			copies[0].source = "download copy 1";
+			if (!ReadProfileFile(RingPath(steamId, 1), &copies[0].profile, &copies[0].savedLocal))
+			{
+				NetworkStallDiagnostics::IncidentLog("[ProfileSync] download not checked: no backup of this account on this PC yet\n");
+				return Check_Trusted;
+			}
+		}
+		const std::string referenceWhen = FormatLocal(copies[0].savedLocal);
+		std::vector<RollbackDrop> drops = FindDrops(copies[0].profile.data(), blob);
+		if (drops.empty())
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] download checked against the %s saved %s: nothing went down\n",
+				copies[0].source, referenceWhen.c_str());
+			return Check_Trusted;
+		}
+
+		const std::string incident = IncidentId(blob, copies[0].profile.data());
+		NetworkStallDiagnostics::IncidentLog("[ProfileSync] !!! the downloaded profile is lower than the %s saved %s in %zu value(s), incident %s:\n",
+			copies[0].source, referenceWhen.c_str(), drops.size(), incident.c_str());
+		LogDrops(drops);
+		const std::wstring incidentsPath = IncidentsPath(steamId, false);
+		const std::string answered = IncidentAnswer(incidentsPath, incident);
+		if (!answered.empty())
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] incident %s was already answered (%s); not asked again, the server's profile is kept\n",
+				incident.c_str(), answered.c_str());
+			return Check_Accepted;
+		}
+		if (!OverlayCanAsk())
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] the overlay is not drawing, so the player cannot be asked; the server's profile is used and every backup is left as it was\n");
+			return Check_Untouched;
+		}
+		for (int slot = 1; slot <= kRingSize; ++slot)
+		{
+			BackupCopy copy;
+			static const char* const kNames[] = { "", "download copy 1", "download copy 2", "download copy 3" };
+			copy.source = kNames[slot];
+			if (ReadProfileFile(RingPath(steamId, slot), &copy.profile, &copy.savedLocal))
+			{
+				copies.push_back(std::move(copy));
+			}
+		}
+		if (!PrepareQuestion(blob, std::move(copies), std::move(drops), incident, incidentsPath, false))
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] no backup holds more than the download; the server's profile is used\n");
+			return Check_Untouched;
+		}
+		NetworkStallDiagnostics::IncidentLog("[ProfileSync] asking the player; the sync waits on its connecting screen, uploads are held\n");
+		return Check_Ask;
+	}
+
+	// The player chose a backup. Called on the task's thread, with the downloaded profile in the
+	// blob. True when the backup is in the blob, validated, and the caller should upload it.
+	bool RestoreChosenBackup(int index, void* netManager)
+	{
+		BackupCopy chosen;
+		std::string incident;
+		std::wstring incidentsPath;
+		{
+			const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+			if (index < 0 || index >= static_cast<int>(g_rollback.backups.size()))
+			{
+				return false;
+			}
+			chosen = g_rollback.backups[index];
+			incident = g_rollback.incident;
+			incidentsPath = g_rollback.incidentsPath;
+		}
+		const uint64_t steamId = SteamId();
+		uint8_t* const blob = OwnBlob(netManager);
+		const std::string when = FormatLocal(chosen.savedLocal);
+
+		// What the server sent is kept first, as the snapshot restore does.
+		SYSTEMTIME now = {};
+		GetLocalTime(&now);
+		wchar_t name[96];
+		swprintf_s(name, L"BBCF_IM\\ProfileBackup\\replaced\\profile_%llu_%04u%02u%02u-%02u%02u%02u.dat",
+			static_cast<unsigned long long>(steamId), now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+		CreateDirectoryW(GamePathW(L"BBCF_IM\\ProfileBackup\\replaced").c_str(), nullptr);
+		if (steamId == 0 || !WriteProfileFile(GamePathW(name), blob, steamId))
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] restore of the backup saved %s not done: the server's profile could not be saved first\n", when.c_str());
+			return false;
+		}
+
+		std::vector<uint8_t> downloaded(blob, blob + kProfileSize);
+		memcpy(blob, chosen.profile.data(), kProfileSize);
+		if (Game<BlobIntFn>(ADDR_DCodePayloadValidator)(blob) == 0 || LoaderState(blob) != kLoaderFromServer)
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] the backup saved %s was rejected by the game's validator; the server's profile is put back\n", when.c_str());
+			memcpy(blob, downloaded.data(), kProfileSize);
+			Game<BlobIntFn>(ADDR_DCodePayloadValidator)(blob);
+			return false;
+		}
+		{
+			const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+			g_restoreIncident = incident;
+			g_restoreIncidentPath = incidentsPath;
+		}
+		NetworkStallDiagnostics::IncidentLog("[ProfileSync] rollback incident %s: restored the %s saved %s (the server's profile is in %ls); uploading it\n",
+			incident.c_str(), chosen.source, when.c_str(), name);
+		char text[512];
+		snprintf(text, sizeof(text), L("Your network profile was restored from the backup saved %s and is being uploaded.").c_str(), when.c_str());
+		Notify(text);
+		return true;
+	}
+
+	// The player kept what the server sent (or the restore could not be done). Nothing is
+	// uploaded here; the download becomes the backup only when that was the player's answer.
+	void KeepServerProfile(bool chosen)
+	{
+		std::string incident;
+		std::wstring incidentsPath;
+		{
+			const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+			incident = g_rollback.incident;
+			incidentsPath = g_rollback.incidentsPath;
+		}
+		TusLatch() = 0;
+		SetOwn(Own_FromServer, chosen ? "the player kept the server's profile" : "restore not possible");
+		if (chosen)
+		{
+			if (g_gameVals.playerAvatarBaseAddr != 0)
+			{
+				WriteBackup(reinterpret_cast<const uint8_t*>(g_gameVals.playerAvatarBaseAddr), "the player kept the server's profile");
+			}
+			RecordIncident(incidentsPath, incident, "keep");
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] rollback incident %s: the player kept the server's profile; nothing uploaded, the older download copies stay\n",
+				incident.c_str());
+		}
+		else
+		{
+			Notify(L("Couldn't restore your network profile. The server's profile is used for now; you will be asked again next time."));
+		}
+	}
+
+	void ClearQuestion()
+	{
+		const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+		g_rollback = PendingRollback();
+	}
+
+	// ---- Dev preview (TestLink copies only): the question with fake or file data ----
+	//
+	//   profilerollback.test [rollback|wipe]          a made-up profile and a damaged download
+	//   profilerollback.test <download.bin> <backup.bin>  two plain 0x6800-byte profiles
+	//   profilerollback.answer <choice index|keep>     answers it; only logs what would happen
+	//   profilerollback.forget                         forgets the test incidents
+	// Nothing reads or writes the game's blob, the backups or the network.
+
+#ifdef BBCF_DEV_TOOLS
+	void SetRow(std::vector<uint8_t>& p, int character, uint32_t ranked, uint32_t rankedWins, uint32_t player, uint32_t playerWins)
+	{
+		uint8_t* const row = p.data() + OFFSET_ProfileCharRows + character * SIZE_ProfileCharRow;
+		for (int o = 0; o < 36; ++o)
+		{
+			const uint16_t m = static_cast<uint16_t>(ranked / 36 + (o < static_cast<int>(ranked % 36) ? 1 : 0));
+			const uint16_t w = static_cast<uint16_t>(rankedWins / 36 + (o < static_cast<int>(rankedWins % 36) ? 1 : 0));
+			memcpy(row + OFFSET_CharRowRankedMatchesVs + o * 2, &m, 2);
+			memcpy(row + OFFSET_CharRowRankedWinsVs + o * 2, &w, 2);
+		}
+		memcpy(row + OFFSET_CharRowPlayerMatches, &player, 4);
+		memcpy(row + OFFSET_CharRowPlayerWins, &playerWins, 4);
+	}
+
+	std::vector<uint8_t> FakeProfile(int lessMatches)
+	{
+		std::vector<uint8_t> p(kProfileSize, 0);
+		const uint32_t version = 0x10001;
+		memcpy(p.data() + 8, &version, 4);
+		SetRow(p, CharIndex_Kokonoe, 1240 - lessMatches, 655 - lessMatches / 2, 2310, 1104);
+		SetRow(p, CharIndex_Ragna, 152, 71, 402, 211);
+		SetRow(p, CharIndex_Noel, 0, 0, 64, 59);
+		const uint32_t score = 2450000 - lessMatches * 1000;
+		const uint32_t best = 14;
+		memcpy(p.data() + OFFSET_ProfileRankedScore, &score, 4);
+		memcpy(p.data() + OFFSET_ProfileBestWinStreak, &best, 4);
+		Reseal(p.data());
+		return p;
+	}
+
+	bool ReadPlainFile(const std::string& path, std::vector<uint8_t>* out)
+	{
+		HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+		{
+			return false;
+		}
+		out->assign(kProfileSize, 0);
+		DWORD read = 0;
+		const bool ok = ReadFile(file, out->data(), static_cast<DWORD>(kProfileSize), &read, nullptr) && read == kProfileSize;
+		CloseHandle(file);
+		return ok;
+	}
+
+	SYSTEMTIME HoursAgo(int hours)
+	{
+		FILETIME ft = {};
+		GetSystemTimeAsFileTime(&ft);
+		ULARGE_INTEGER v;
+		v.LowPart = ft.dwLowDateTime;
+		v.HighPart = ft.dwHighDateTime;
+		v.QuadPart -= static_cast<ULONGLONG>(hours) * 3600ull * 10000000ull;
+		ft.dwLowDateTime = v.LowPart;
+		ft.dwHighDateTime = v.HighPart;
+		FILETIME local = {};
+		FileTimeToLocalFileTime(&ft, &local);
+		SYSTEMTIME st = {};
+		FileTimeToSystemTime(&local, &st);
+		return st;
+	}
+
+	void TestQuestion(const std::string& args)
+	{
+		std::vector<uint8_t> downloaded;
+		std::vector<BackupCopy> copies(1);
+		copies[0].source = "test backup";
+		copies[0].savedLocal = HoursAgo(2);
+		const size_t space = args.find(' ');
+		if (space != std::string::npos)
+		{
+			if (!ReadPlainFile(args.substr(0, space), &downloaded) || !ReadPlainFile(args.substr(space + 1), &copies[0].profile))
+			{
+				NetworkStallDiagnostics::IncidentLog("[ProfileSync] TEST: could not read %s\n", args.c_str());
+				return;
+			}
+		}
+		else
+		{
+			copies[0].profile = FakeProfile(0);
+			BackupCopy older;
+			older.source = "test download copy 2";
+			older.profile = FakeProfile(25);
+			older.savedLocal = HoursAgo(27);
+			copies.push_back(older);
+			older.source = "test download copy 3";
+			older.profile = FakeProfile(61);
+			older.savedLocal = HoursAgo(75);
+			copies.push_back(older);
+			downloaded = args == "wipe" ? std::vector<uint8_t>(kProfileSize, 0) : FakeProfile(340);
+		}
+		std::vector<RollbackDrop> drops = FindDrops(copies[0].profile.data(), downloaded.data());
+		const std::string incident = IncidentId(downloaded.data(), copies[0].profile.data());
+		NetworkStallDiagnostics::IncidentLog("[ProfileSync] TEST (%s): %zu value(s) lower than the backup, incident %s\n",
+			args.empty() ? "rollback" : args.c_str(), drops.size(), incident.c_str());
+		LogDrops(drops);
+		if (drops.empty())
+		{
+			return;
+		}
+		const std::wstring path = IncidentsPath(0, true);
+		const std::string answered = IncidentAnswer(path, incident);
+		if (!answered.empty())
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] TEST: incident %s was already answered (%s); not asked again\n",
+				incident.c_str(), answered.c_str());
+			return;
+		}
+		if (!PrepareQuestion(downloaded.data(), std::move(copies), std::move(drops), incident, path, true))
+		{
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] TEST: no backup holds more than the download\n");
+		}
+	}
+
+#endif
+
+	void RegisterDevCommands()
+	{
+#ifdef BBCF_DEV_TOOLS
+		static bool s_done = false;
+		if (s_done || !TestLink::Active())
+		{
+			return;
+		}
+		s_done = true;
+		TestLink::RegisterCommand("profilerollback.test", [](const std::string& args) { TestQuestion(args); });
+		TestLink::RegisterCommand("profilerollback.answer", [](const std::string& args) {
+			ProfileSync::AnswerRollback(args == "keep" ? -1 : atoi(args.c_str()));
+		});
+		TestLink::RegisterCommand("profilerollback.forget", [](const std::string&) {
+			DeleteFileW(IncidentsPath(0, true).c_str());
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] TEST: test incidents forgotten\n");
+		});
+#endif
+	}
+
 	// ---- The failure path ----
 
 	enum FetchOutcome
@@ -687,6 +1342,9 @@ namespace
 		}
 		SetOwn(Own_RestoredBackup, "pre-update snapshot");
 		TusLatch() = 0;
+		// The player asked for these lower numbers: they are the new baseline of the rollback
+		// check, even if the confirmation of the upload below never reaches us.
+		WriteBackup(blob, "pre-update snapshot restored by the player");
 		NetworkStallDiagnostics::IncidentLog("[ProfileSync] restored the network profile from the snapshot taken before %s; the replaced one is in %ls; uploading\n",
 			version.c_str(), name);
 		char text[512];
@@ -849,7 +1507,26 @@ namespace
 						Field(task, kTaskScreen) = kScreenFetching;
 						return;
 					}
-					WriteBackup(blob, "downloaded from the server");
+					// [mod] a download that went down against the backup must not replace it.
+					switch (CheckDownload(blob))
+					{
+					case Check_Ask:
+						TusLatch() = 1; // as while a download fails: nothing uploads meanwhile
+						SetOwn(Own_AwaitingChoice, "looks wiped or rolled back");
+						ResetRetries();
+						GoTo(task, State_AskRollback);
+						Field(task, kTaskScreen) = kScreenFetching;
+						return;
+					case Check_Accepted:
+						WriteBackup(blob, "downloaded; the player kept this profile before");
+						break;
+					case Check_Untouched:
+						break;
+					default:
+						WriteBackup(blob, "downloaded from the server");
+						PushRing(blob);
+						break;
+					}
 				}
 				else
 				{
@@ -910,6 +1587,29 @@ namespace
 				GoTo(task, result < kPollFailed ? State_Done : State_InitError);
 			}
 			Field(task, kTaskScreen) = kScreenUploading;
+			return;
+		}
+
+		case State_AskRollback:
+		{
+			// [mod] the overlay asks; ProfileSync::AnswerRollback hands the answer over.
+			Field(task, kTaskScreen) = kScreenFetching;
+			const int answer = g_rollbackAnswer.exchange(kNoAnswer);
+			if (answer == kNoAnswer)
+			{
+				return;
+			}
+			if (answer >= 0 && RestoreChosenBackup(answer, netManager))
+			{
+				SetOwn(Own_RestoredBackup, "the player chose a backup over a rolled-back download");
+				TusLatch() = 0;
+				ClearQuestion();
+				GoTo(task, State_Upload);
+				return;
+			}
+			KeepServerProfile(answer < 0);
+			ClearQuestion();
+			GoTo(task, State_Done);
 			return;
 		}
 
@@ -1229,12 +1929,22 @@ bool ProfileSync::OwnProfileSafeToUpload()
 		return true;
 	}
 	const int own = g_own.load();
-	if (own == Own_Loading || own == Own_Failed)
+	if (own == Own_Loading || own == Own_Failed || own == Own_AwaitingChoice)
 	{
 		return false;
 	}
 	const int32_t loader = LoaderState(reinterpret_cast<const uint8_t*>(g_gameVals.playerAvatarBaseAddr));
 	if (loader == kLoaderFailed)
+	{
+		return false;
+	}
+	// Every network entry resets the own blob to the default profile with the loader at 0
+	// (NetData_ResetAll 0x004A0C50) before signing in. When the sign-in fails the game goes
+	// online without running the sync at all, so the blob stays that default while the own
+	// state still reads unknown, or "from server" from an earlier entry. The game guards it
+	// with the TUS latch ("online, no saves"); clearing that latch and uploading would put a
+	// blank profile, rank included, over the real one (2026-12-16, crippov).
+	if (loader == kLoaderReset)
 	{
 		return false;
 	}
@@ -1262,6 +1972,20 @@ void ProfileSync::OnProfileUploadConfirmed()
 				reinterpret_cast<const uint8_t*>(g_gameVals.playerAvatarBaseAddr) + kProfileSaveTime, sizeof(uint64_t));
 		}
 		WriteBackup(copy.data(), "upload confirmed by the server");
+
+		// A restore the player chose over a rolled-back download has reached the server.
+		std::string incident;
+		std::wstring path;
+		{
+			const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+			incident.swap(g_restoreIncident);
+			path.swap(g_restoreIncidentPath);
+		}
+		if (!incident.empty())
+		{
+			RecordIncident(path, incident, "restore");
+			NetworkStallDiagnostics::IncidentLog("[ProfileSync] rollback incident %s: the restored profile is on the server\n", incident.c_str());
+		}
 	}
 }
 
@@ -1302,4 +2026,68 @@ std::string ProfileSync::PendingSnapshotRestore()
 bool ProfileSync::IsInstalled()
 {
 	return g_installed;
+}
+
+bool ProfileSync::PendingRollbackQuestion(RollbackQuestion* out)
+{
+	RegisterDevCommands();
+	const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+	if (!g_rollback.active)
+	{
+		return false;
+	}
+	if (out != nullptr)
+	{
+		*out = g_rollback.question;
+	}
+	return true;
+}
+
+void ProfileSync::AnswerRollback(int backup)
+{
+	const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+	if (!g_rollback.active || backup >= static_cast<int>(g_rollback.backups.size()))
+	{
+		return;
+	}
+	g_rollback.active = false; // the question goes away; the task acts on its next tick
+	const char* const prefix = g_rollback.test ? "TEST: " : "";
+	if (backup >= 0)
+	{
+		NetworkStallDiagnostics::IncidentLog("[ProfileSync] %srollback incident %s: the player chose to restore the %s saved %s\n",
+			prefix, g_rollback.incident.c_str(), g_rollback.backups[backup].source, FormatLocal(g_rollback.backups[backup].savedLocal).c_str());
+	}
+	else
+	{
+		NetworkStallDiagnostics::IncidentLog("[ProfileSync] %srollback incident %s: the player chose to keep the server's profile\n",
+			prefix, g_rollback.incident.c_str());
+	}
+	if (g_rollback.test)
+	{
+		// What the real answer would do, without doing it.
+		NetworkStallDiagnostics::IncidentLog(backup >= 0
+			? "[ProfileSync] TEST: for real, the server's profile would be saved to ProfileBackup\\replaced, this backup put in the profile and uploaded by the game, and the incident recorded once the upload is confirmed. Nothing was changed or sent.\n"
+			: "[ProfileSync] TEST: for real, the server's profile would become the backup and the incident be recorded. Nothing is uploaded. Nothing was changed.\n");
+		RecordIncident(g_rollback.incidentsPath, g_rollback.incident, backup >= 0 ? "restore" : "keep");
+		g_rollback = PendingRollback();
+		return;
+	}
+	g_rollbackAnswer = backup;
+}
+
+std::string ProfileSync::RollbackCounterName(int counter)
+{
+	switch (counter)
+	{
+	case Counter_RankedMatches:  return L("ranked matches");
+	case Counter_RankedWins:     return L("ranked wins");
+	case Counter_PlayerMatches:  return L("player matches");
+	case Counter_PlayerWins:     return L("player match wins");
+	case Counter_OtherMatches:   return L("other online matches");
+	case Counter_OtherWins:      return L("other online wins");
+	case Counter_BestCharStreak: return L("best win streak");
+	case Counter_RankedScore:    return L("ranked score");
+	case Counter_BestStreak:     return L("best ranked win streak");
+	default:                     return std::string();
+	}
 }

@@ -16,5 +16,4 @@ public:
 protected:
 	void BeforeDraw() override;
 	void Draw() override;
-	void AfterDraw() override;
 };

@@ -8,6 +8,9 @@
 #include "Core/utils.h"
 #include "Game/gamestates.h"
 #include "Game/Room/RoomMemberEntry.h"
+#include "Network/TestLink.h"
+#include "Overlay/Seasonal.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include <imgui_internal.h> // ShadeVertsLinearColorGradientKeepAlpha
 
@@ -767,34 +770,31 @@ namespace
 	{
 		const ImVec4 fill = GetNetColorVec4(value);
 		const ImVec2 p1 = ImVec2(p0.x + size, p0.y + size);
-		drawList->AddRectFilled(p0, p1, ImGui::GetColorU32(fill), 3.0f);
-		drawList->AddRect(p0, p1, ImGui::GetColorU32(ImVec4(0.05f, 0.05f, 0.06f, 1.0f)), 3.0f);
+		const float rounding = 4.0f * LabUi::Em();
+		drawList->AddRectFilled(p0, p1, ImGui::GetColorU32(fill), rounding);
+		drawList->AddRect(p0, p1, LabUi::Line(), rounding);
 	}
 
-	void DrawColorSwatchSized(uint8_t value, float size)
+	// Who and what colour: the square and the player's name, centred (the sizes of v8.9.3).
+	// The colour's name shows on hover.
+	void DrawCurrentPlayerRow(uint8_t color, float alpha)
 	{
-		const ImVec2 p0 = ImGui::GetCursorScreenPos();
-		DrawColorSwatchAt(ImGui::GetWindowDrawList(), p0, size, value);
-		ImGui::Dummy(ImVec2(size, size));
-	}
-
-	void DrawCenteredCurrentPlayerRow(uint8_t color, float alpha)
-	{
-		const float swatchSize = 20.0f;
+		const float em = LabUi::Em();
+		const float swatchSize = 20.0f * em;
+		const float gap = 8.0f * em;
+		const float lineH = ImGui::GetTextLineHeight();
+		const float rowHeight = (std::max)(swatchSize, lineH);
 		const std::string name = GetLocalPersonaName();
-		const ImVec2 nameSize = ImGui::CalcTextSize(name.c_str());
-		const float rowWidth = swatchSize + ImGui::GetStyle().ItemSpacing.x + nameSize.x;
-		const float rowHeight = swatchSize;
-		const float offset = (ImGui::GetContentRegionAvail().x - rowWidth) * 0.5f;
 		const ImVec2 rowStart = ImGui::GetCursorScreenPos();
-		const float startX = rowStart.x + (offset > 0.0f ? offset : 0.0f);
+		const float width = ImGui::GetContentRegionAvail().x;
+		const float nameW = (std::min)(ImGui::CalcTextSize(name.c_str()).x, (std::max)(0.0f, width - swatchSize - gap));
+		const float startX = rowStart.x + (std::max)(0.0f, (width - (swatchSize + gap + nameW)) * 0.5f);
 		ImDrawList* const drawList = ImGui::GetWindowDrawList();
-		DrawColorSwatchAt(drawList, ImVec2(startX, rowStart.y), swatchSize, color);
-		drawList->AddText(
-			ImVec2(startX + swatchSize + ImGui::GetStyle().ItemSpacing.x, rowStart.y + ((rowHeight - nameSize.y) * 0.5f)),
-			ImGui::GetColorU32(WithAlpha(ImGui::GetStyleColorVec4(ImGuiCol_Text), alpha)),
-			name.c_str());
-		ImGui::Dummy(ImVec2(rowWidth, rowHeight));
+		DrawColorSwatchAt(drawList, ImVec2(startX, rowStart.y + (rowHeight - swatchSize) * 0.5f), swatchSize, color);
+		const float textY = rowStart.y + (rowHeight - lineH) * 0.5f;
+		LabUi::TextEllipsis(drawList, ImVec2(startX + swatchSize + gap, textY), rowStart.x + width, name.c_str(), LabUi::Text(alpha));
+		ImGui::Dummy(ImVec2(width, rowHeight));
+		LabUi::ItemTip(L(NetColorName(color).c_str()).c_str());
 	}
 
 	// Fills [x0, x1] of the bar rect with a horizontal two-stop gradient.
@@ -844,10 +844,10 @@ namespace
 	{
 		const ImVec2 p1 = ImVec2(p0.x + size.x, p0.y + size.y);
 		const float midX = p0.x + (size.x * 0.5f);
-		const float rounding = 4.0f;
+		const float rounding = size.y * 0.5f;
 		ImDrawList* const drawList = ImGui::GetWindowDrawList();
-		const ImU32 bgColor = ImGui::GetColorU32(ImVec4(0.13f, 0.14f, 0.16f, 0.96f));
-		const ImU32 borderColor = ImGui::GetColorU32(ImVec4(0.36f, 0.37f, 0.41f, 1.0f));
+		const ImU32 bgColor = LabUi::Field();
+		const ImU32 midColor = LabUi::Faint(0.8f);
 
 		drawList->AddRectFilled(p0, p1, bgColor, rounding);
 		const float fillWidth = size.x * (std::max)(0.0f, (std::min)(1.0f, progress));
@@ -862,7 +862,8 @@ namespace
 			DrawShadedBarSpan(drawList, p0, p1, rounding, midX, p1.x, colCurrent, colNext, ImDrawFlags_RoundCornersRight);
 			drawList->PopClipRect();
 		}
-		drawList->AddRect(p0, p1, borderColor, rounding, ImDrawFlags_RoundCornersAll, 1.0f);
+		// The middle of the bar: score 0, where the square has just changed colour.
+		drawList->AddLine(ImVec2(midX, p0.y - 2.0f * LabUi::Em()), ImVec2(midX, p1.y + 2.0f * LabUi::Em()), midColor, 1.0f);
 	}
 
 	void DrawGradientProgressBar(uint8_t previousColor, uint8_t currentColor, uint8_t nextColor, float progress, const ImVec2& size)
@@ -916,6 +917,7 @@ namespace
 
 	void DrawNetworkSquareColorContentForState(const NetworkSquareColorState& state, float alpha)
 	{
+		const float em = LabUi::Em();
 		if (!state.localColorAvailable)
 		{
 			ImGui::TextDisabled("%s", L("Offline or unavailable").c_str());
@@ -931,66 +933,68 @@ namespace
 		const int displayedScore = counterValid ? GetAnimatedScore(targetScore, &deltaAlpha) : 0;
 		const float progress = counterValid ? ScoreToProgress(displayedScore) : 0.0f;
 
-		DrawCenteredCurrentPlayerRow(currentColor, alpha);
-		ImGui::Dummy(ImVec2(1.0f, 4.0f));
+		DrawCurrentPlayerRow(currentColor, alpha);
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-		const float fullWidth = (std::max)(320.0f, ImGui::GetContentRegionAvail().x);
-		const float swatchSize = 22.0f;
-		const float barHeight = 18.0f;
-		const float spacing = ImGui::GetStyle().ItemSpacing.x;
-		const float barWidth = (std::max)(180.0f, fullWidth - (swatchSize * 2.0f) - (spacing * 2.0f));
+		// [previous colour] ==== bar ==== [next colour]
+		const float fullWidth = ImGui::GetContentRegionAvail().x;
+		// The sizes of v8.9.3: 22 px squares and an 18 px bar.
+		const float swatchSize = 22.0f * em;
+		const float barHeight = 18.0f * em;
+		const float gap = 8.0f * em;
+		const float barWidth = (std::max)(180.0f * em, fullWidth - swatchSize * 2.0f - gap * 2.0f);
 		const ImVec2 rowStart = ImGui::GetCursorScreenPos();
 		ImDrawList* const drawList = ImGui::GetWindowDrawList();
-
+		const float barX = rowStart.x + swatchSize + gap;
 		DrawColorSwatchAt(drawList, rowStart, swatchSize, previousColor);
-		DrawGradientProgressBarAt(
-			previousColor,
-			currentColor,
-			nextColor,
-			progress,
-			ImVec2(rowStart.x + swatchSize + spacing, rowStart.y + ((swatchSize - barHeight) * 0.5f)),
-			ImVec2(barWidth, barHeight));
-		DrawColorSwatchAt(drawList, ImVec2(rowStart.x + swatchSize + spacing + barWidth + spacing, rowStart.y), swatchSize, nextColor);
+		DrawGradientProgressBarAt(previousColor, currentColor, nextColor, progress,
+			ImVec2(barX, rowStart.y + (swatchSize - barHeight) * 0.5f), ImVec2(barWidth, barHeight));
+		DrawColorSwatchAt(drawList, ImVec2(barX + barWidth + gap, rowStart.y), swatchSize, nextColor);
 		ImGui::Dummy(ImVec2(fullWidth, swatchSize));
+		if (IsRankedColor(currentColor))
+		{
+			LabUi::ItemTip(FormatText(L("At +10 your square turns %s; at -10 it goes back to %s. It moves after each online match.").c_str(),
+				L(NetColorName(nextColor).c_str()).c_str(), L(NetColorName(previousColor).c_str()).c_str()).c_str());
+		}
 
-		const float labelY = rowStart.y + swatchSize + 4.0f;
+		// -10 under the left square, the score in the middle, +10 under the right square.
+		const float labelY = ImGui::GetCursorScreenPos().y - 2.0f * em;
 		const float labelHeight = ImGui::GetTextLineHeight();
-		const ImU32 previousTextColor = ImGui::GetColorU32(WithAlpha(GetNetColorVec4(previousColor), alpha));
-		drawList->AddText(ImVec2(rowStart.x, labelY), previousTextColor, "-10");
-
-		char currentBuffer[64] = {};
-		std::snprintf(currentBuffer, sizeof(currentBuffer), "Current: %d", displayedScore);
-		const float currentWidth = ImGui::CalcTextSize(currentBuffer).x;
-		const ImU32 currentTextColor = ImGui::GetColorU32(WithAlpha(ScoreToGradientColor(previousColor, currentColor, nextColor, displayedScore), alpha));
-		const ImVec2 currentTextPos(rowStart.x + swatchSize + spacing + ((barWidth - currentWidth) * 0.5f), labelY);
-		drawList->AddText(currentTextPos, currentTextColor, currentBuffer);
+		drawList->AddText(ImVec2(rowStart.x, labelY), LabUi::Faint(alpha), "-10");
+		const std::string currentText = FormatText(L("Current: %d").c_str(), displayedScore);
+		const float currentWidth = ImGui::CalcTextSize(currentText.c_str()).x;
+		const ImVec2 currentTextPos(barX + (barWidth - currentWidth) * 0.5f, labelY);
+		drawList->AddText(currentTextPos, LabUi::Faint(alpha), currentText.c_str());   // as -10 and +10
 
 		if (counterValid && g_networkSquareAnimation.delta != 0 && deltaAlpha > 0.0f)
 		{
 			char deltaBuffer[32] = {};
 			std::snprintf(deltaBuffer, sizeof(deltaBuffer), "%+d", g_networkSquareAnimation.delta);
-			const ImVec4 baseColor = g_networkSquareAnimation.delta > 0
-				? ImVec4(0.35f, 1.00f, 0.38f, alpha * deltaAlpha)
-				: ImVec4(1.00f, 0.30f, 0.30f, alpha * deltaAlpha);
-			drawList->AddText(
-				ImVec2(currentTextPos.x + currentWidth + spacing, labelY),
-				ImGui::GetColorU32(baseColor),
-				deltaBuffer);
+			const ImU32 deltaColor = g_networkSquareAnimation.delta > 0 ? LabUi::Good(alpha * deltaAlpha) : LabUi::Bad(alpha * deltaAlpha);
+			drawList->AddText(ImVec2(currentTextPos.x + currentWidth + 6.0f * em, labelY), deltaColor, deltaBuffer);
 		}
 
 		const char* rightLabel = "+10";
 		const float rightWidth = ImGui::CalcTextSize(rightLabel).x;
-		const ImU32 nextTextColor = ImGui::GetColorU32(WithAlpha(GetNetColorVec4(nextColor), alpha));
-		drawList->AddText(
-			ImVec2(rowStart.x + swatchSize + spacing + barWidth + spacing + swatchSize - rightWidth, labelY),
-			nextTextColor,
-			rightLabel);
-		ImGui::Dummy(ImVec2(fullWidth, labelHeight));
+		drawList->AddText(ImVec2(rowStart.x + fullWidth - rightWidth, labelY), LabUi::Faint(alpha), rightLabel);
+		ImGui::Dummy(ImVec2(fullWidth, labelHeight - 2.0f * em));
 	}
+
+	// Developer preview (TestLink "dev.netsquare <colour> <counter>", dev builds only): shows
+	// these values instead of the profile's, and the standalone window off the Network menu.
+	// colour -1 turns it off.
+	int g_devNetColor = -1;
+	int g_devNetCounter = 50;
 
 	void DrawNetworkSquareColorContent(float alpha)
 	{
-		const NetworkSquareColorState state = CaptureNetworkSquareColorState();
+		NetworkSquareColorState state = CaptureNetworkSquareColorState();
+		if (g_devNetColor >= 0)
+		{
+			state.localColorAvailable = state.localCounterAvailable = true;
+			state.localColor = static_cast<uint8_t>(g_devNetColor);
+			state.localCounter = static_cast<uint8_t>(g_devNetCounter);
+		}
 		LogNetworkSquareColorDiagnostics(state);
 		DrawNetworkSquareColorContentForState(state, alpha);
 	}
@@ -1004,7 +1008,9 @@ ImVec4 GetNetColorVec4(uint8_t value)
 
 void NetworkSquareColorWindow::BeforeDraw()
 {
-	ImGui::SetNextWindowSize(ImVec2(430.0f, 112.0f), ImGuiCond_FirstUseEver);
+	// A fixed width (v8.9.3's) and the height of its three lines.
+	ImGui::SetNextWindowSize(ImVec2(430.0f * LabUi::Em(), 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowBgAlpha(0.97f);
 }
 
 namespace
@@ -1018,6 +1024,7 @@ namespace
 			{
 				RequestSteamUploadsDialog();
 			}
+			LabUi::ItemTip(L("What the server last saved of your rank and net colour, against what you have now.").c_str());
 			ImGui::EndPopup();
 		}
 	}
@@ -1025,6 +1032,7 @@ namespace
 
 void NetworkSquareColorWindow::Draw()
 {
+	LabUi::Scope look;
 	DrawNetworkSquareColorContextMenu();
 	DrawNetworkSquareColorContent(1.0f);
 	DrawSteamUploadsDialog();
@@ -1066,15 +1074,35 @@ void DrawNetworkSquareColorProgressStandalone()
 		return;
 	}
 
+	static bool s_devCommands = false;
+	if (!s_devCommands && TestLink::Active())
+	{
+		s_devCommands = true;
+		TestLink::RegisterCommand("dev.netsquare", [](const std::string& a) {
+			int color = -1, counter = 50;
+			sscanf_s(a.c_str(), "%d %d", &color, &counter);
+			g_devNetColor = color;
+			g_devNetCounter = counter;
+		});
+	}
+
 	NetworkSquareColorState state{};
 	int targetScore = 0;
-	const bool hasLocalScore = TryCaptureLocalSquareScore(&state, &targetScore);
+	bool hasLocalScore = TryCaptureLocalSquareScore(&state, &targetScore);
+	if (g_devNetColor >= 0)
+	{
+		state.localColorAvailable = state.localCounterAvailable = true;
+		state.localColor = static_cast<uint8_t>(g_devNetColor);
+		state.localCounter = static_cast<uint8_t>(g_devNetCounter);
+		targetScore = CounterToScore(state.localCounter);
+		hasLocalScore = true;
+	}
 	if (hasLocalScore)
 	{
 		GetAnimatedScore(targetScore, nullptr);
 	}
 
-	const bool networkContextVisible = IsNetworkSquareContextActive();
+	const bool networkContextVisible = IsNetworkSquareContextActive() || g_devNetColor >= 0;
 	const bool scoreChangeVisible = hasLocalScore && IsNetworkSquarePopupActive();
 	const bool visible = networkContextVisible || scoreChangeVisible;
 	if (!visible)
@@ -1096,28 +1124,32 @@ void DrawNetworkSquareColorProgressStandalone()
 		alpha *= ComputeNetworkSquarePopupAlpha();
 	}
 	ImGui::SetNextWindowPos(ImVec2(360.0f, 152.0f), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowSizeConstraints(ImVec2(430.0f, 108.0f), ImVec2(10000.0f, 150.0f));
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.06f, 0.08f, 0.92f * alpha));
+	// Over the menu: a fixed width (v8.9.3's), the height of its three lines.
+	ImGui::SetNextWindowSize(ImVec2(430.0f * LabUi::Em(), 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowBgAlpha(0.95f);
 	ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
 
 	bool open = true;
 	if (ImGui::Begin((L("Network Square Color") + "###NetworkSquareColorProgress").c_str(), &open, ImGuiWindowFlags_NoCollapse))
 	{
-		ImGui::SetWindowSize(ImVec2(430.0f, 112.0f), ImGuiCond_FirstUseEver);
-		DrawNetworkSquareColorContextMenu();
-		if (hasLocalScore)
+		Seasonal::WindowBack();   // no-ops unless a seasonal look is on
 		{
-			LogNetworkSquareColorDiagnostics(state);
-			DrawNetworkSquareColorContentForState(state, alpha);
+			LabUi::Scope look;
+			DrawNetworkSquareColorContextMenu();
+			if (hasLocalScore)
+			{
+				LogNetworkSquareColorDiagnostics(state);
+				DrawNetworkSquareColorContentForState(state, alpha);
+			}
+			else
+			{
+				DrawNetworkSquareColorContent(alpha);
+			}
 		}
-		else
-		{
-			DrawNetworkSquareColorContent(alpha);
-		}
+		Seasonal::WindowFront();
 	}
 	ImGui::End();
 	ImGui::PopStyleVar();
-	ImGui::PopStyleColor();
 	DrawSteamUploadsDialog();
 
 	if (!open)

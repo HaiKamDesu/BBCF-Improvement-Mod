@@ -2,71 +2,85 @@
 
 #include "Audio/MusicManager.h"
 #include "Core/HotkeyManager.h"
+#include "Core/interfaces.h"
 #include "Core/Localization.h"
+#include "Core/Settings.h"
 #include "Core/utils.h"
 #include "Game/gamestates.h"
 #include "Overlay/imgui_utils.h"
 #include "Overlay/WindowContainer/WindowContainer.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Widget/JukeboxNowPlaying.h"
+#include "Audio/JukeboxLibrary.h"
 #include "Overlay/Window/PaletteEditorWindow.h"
 #include "Overlay/Window/PalettesConfigWindow.h"
 
 #include "imgui.h"
 
+// Look & Sound in the redesigned look (2026-12-13): a Palettes card (your palette and theirs as
+// two cards, Reload and the palette manager in its header) and a Music card with the two windows
+// as tiles.
 namespace MainMenu
 {
 	void DrawLookAndSoundPage(const PageContext& ctx)
 	{
+		LabUi::Scope look;
+		const float em = LabUi::Em();
 		PaletteEditorWindow* editor = ctx.container->GetWindow<PaletteEditorWindow>(WindowType_PaletteEditor);
 
-		GroupLabel(Look_Palettes);
-
-		if (!isInMatch())
+		Anchor(Look_Palettes);
+		LabUi::BeginCard("##palettes");
+		LabUi::CardTitle(L("Palettes").c_str(), isInMatch() ? nullptr : L("pick one in a match").c_str());
 		{
-			Unavailable(L("Choosing a palette per character needs a match in progress."));
+			const std::string reload = L("Reload");
+			const std::string manage = L("Manage palettes");
+			const float reloadW = 10.0f * em + 16.0f * em + 6.0f * em + ImGui::CalcTextSize(reload.c_str()).x + 10.0f * em;
+			const float manageW = 10.0f * em + 16.0f * em + 6.0f * em + ImGui::CalcTextSize(manage.c_str()).x + 10.0f * em;
+			LabUi::SameLineRight(reloadW + 6.0f * em + manageW);
+			if (LabUi::IconTextButton("##reload_palettes", LabUi::Icon_Refresh, reload.c_str()))
+			{
+				g_interfaces.pPaletteManager->EnsurePalettesReady();
+				g_interfaces.pPaletteManager->ReloadAllPalettes();
+			}
+			LabUi::ItemTip(L("Rescan the palette files on disk.").c_str());
+			ImGui::SameLine(0.0f, 6.0f * em);
+			if (LabUi::IconTextButton("##manage_palettes", LabUi::Icon_Grid, manage.c_str()) && ctx.palettesConfigWindow)
+			{
+				ctx.palettesConfigWindow->Open();
+			}
+			LabUi::ItemTip(L("Manage the palette files on disk: which colour each one replaces, importing, exporting, editing, making new ones, and blocked palettes.").c_str());
 		}
-		else
+		if (isInMatch())
 		{
-			ImGui::HorizontalSpacing();
+			editor->SetMenuLook(true);
 			editor->ShowAllPaletteSelections("Main");
+			editor->SetMenuLook(false);
 		}
-
-		ImGui::VerticalSpacing(8);
-		ImGui::HorizontalSpacing();
-		editor->ShowReloadAllPalettesButton();
-
-		// Editing palettes lives in the Palettes window now (Edit palette / New palette),
-		// which works outside a match; the old in-match editor window is no longer offered.
 		if (ctx.palettesConfigWindow)
 		{
-			ImGui::VerticalSpacing(4);
-			ImGui::HorizontalSpacing();
-			ctx.palettesConfigWindow->DrawOpenButton();
-			ImGui::ShowHelpMarkerSameLine(L("Manage the palette files on disk: which ones are loaded, importing, and sharing.").c_str());
 			ctx.palettesConfigWindow->DrawModal();
 		}
+		LabUi::EndCard();
 
-		ImGui::VerticalSpacing(10);
-		GroupLabel(Look_Music);
-
-		// Deliberately just the two doors. Every music control lives in the window it belongs
-		// to - rotation and the playlist in the Jukebox, swaps in Music Replacement.
-		ImGui::HorizontalSpacing();
-		if (ImGui::Button(L("Open Jukebox").c_str()))
+		// One door: the Jukebox is every music control since 2026-12-14 (it took in Music
+		// Replacement): your songs, the soundtrack, playlists and what plays in place of what.
+		Anchor(Look_Music);
+		LabUi::BeginCard("##music");
+		LabUi::CardTitle(L("Music").c_str());
+		// The Now playing control's big button opens the Jukebox (the old tile above it went).
+		// Pinned, it lives at the bottom of the menu instead (MainWindow), on every page.
+		if (JukeboxLibrary::Ui().pinned)
 		{
-			GetMusicManager().StartCustomMusicDiscovery();
-			ctx.container->GetWindow(WindowType_Jukebox)->ToggleOpen();
+			LabUi::Hint(L("Now playing is pinned to the bottom of the menu.").c_str());
+			ImGui::SameLine();
+			if (LabUi::Button(L("Unpin").c_str()))
+			{
+				JukeboxLibrary::Ui().pinned = false;
+				JukeboxLibrary::SaveSoon();
+			}
 		}
-		ImGui::ShowHelpMarkerSameLine(L("Choose which songs play during a match and how it moves between them.").c_str());
-
-		ImGui::SameLineOrWrap(ImGui::ButtonWidth(L("Replace songs...").c_str()));
-		if (ImGui::Button(L("Replace songs...").c_str()))
-		{
-			ctx.container->GetWindow(WindowType_BgmReplacement)->ToggleOpen();
-		}
-		ImGui::ShowHelpMarkerSameLine(L("Swap any song in the game for one of your own.").c_str());
-
-		Hint(FormatText(L("Shortcuts: %s opens the Jukebox, %s skips to the next song.").c_str(),
-			HotkeyManager::DisplayString(HotkeyManager::GetBinding(HotkeyManager::Hotkey_ToggleJukebox)).c_str(),
-			HotkeyManager::DisplayString(HotkeyManager::GetBinding(HotkeyManager::Hotkey_JukeboxNextTrack)).c_str()));
+		else
+			JukeboxUi::NowPlaying("menu_now", true, 0.0f, true);
+		LabUi::EndCard();
 	}
 }

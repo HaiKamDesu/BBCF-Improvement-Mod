@@ -46,4 +46,14 @@ namespace Branding
 	const Logo& Oceanya();
 	const Logo& Laboratories();
 	const Logo& OMark();
+
+	// A clean in-match screenshot (versus, 16:9) for arranging on-screen widgets outside a
+	// match. Decoded on first call; released with the other textures on a device reset.
+	const Logo& MatchBackdrop();
+	// The same match at the shape closest to 'aspect' (16:9, 16:10, 5:3 or 4:3), else the 16:9 one.
+	const Logo& MatchBackdropFor(float aspect);
+
+	// The replay database's logo: the website's, top left of the replay database window as it
+	// is on the site. Decoded on first call.
+	const Logo& ReplayDbLogo();
 }

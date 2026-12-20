@@ -165,8 +165,23 @@ void OnlinePaletteManager::OnMatchInit()
 	m_playerVoiceChoices[0] = -1;
 	m_playerVoiceChoices[1] = -1;
 	m_matchInitPending = true;
+	m_sentThisMatch = false;
 	m_loggedMatchInitWait = false;
 	OnUpdate();
+}
+
+void OnlinePaletteManager::OnLateIMPlayer(uint64_t steamId)
+{
+	if (!m_sentThisMatch || !m_pRoomManager->IsRoomFunctional() || m_pRoomManager->IsThisPlayerSpectator())
+		return;
+	for (const IMPlayer& player : m_pRoomManager->GetIMPlayersInCurrentMatchNonSpec())
+	{
+		if (player.steamID.ConvertToUint64() != steamId)
+			continue;
+		LOG(1, "[OnlinePalette] %s answered as a mod user after our palettes went out: sending them again\n", player.steamName.c_str());
+		SendPalettePackets();
+		return;
+	}
 }
 
 void OnlinePaletteManager::OnUpdate()
@@ -211,6 +226,7 @@ void OnlinePaletteManager::OnUpdate()
 		LOG(1, "[OnlinePalette] Local palette handle became ready; sending match-init palette packets\n");
 		SendPalettePackets();
 		m_matchInitPending = false;
+		m_sentThisMatch = true;
 		m_loggedMatchInitWait = false;
 	}
 

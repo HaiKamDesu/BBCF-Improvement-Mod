@@ -5,20 +5,20 @@
 #include "Core/Settings.h"
 #include "Overlay/imgui_utils.h"
 
+#include "Overlay/Widget/LabUi.h"
+
 #include "imgui.h"
 
 namespace ControllerSettings
 {
         void DrawKeyboardSeparation(ControllerOverrideManager& controllerManager)
         {
-                ImGui::HorizontalSpacing();
                 bool controllerPositionSwapped = controllerManager.IsKeyboardControllerSeparated();
-                if (ImGui::CheckboxWrapped(Messages.Swap_P1_Controller_to_P2(), &controllerPositionSwapped))
+                if (LabUi::OptionSwitch("##swap_p1_controller", &controllerPositionSwapped, Messages.Swap_P1_Controller_to_P2(),
+                        "", Messages.Controller_swap_hint()))
                 {
                         controllerManager.SetControllerPosSwap(controllerPositionSwapped);
                         Settings::settingsIni.swapControllerPos = controllerPositionSwapped;
                 }
-                ImGui::SameLine();
-ImGui::ShowHelpMarker(Messages.Controller_swap_hint());
         }
 }

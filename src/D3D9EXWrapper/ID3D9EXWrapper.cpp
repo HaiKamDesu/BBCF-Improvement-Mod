@@ -1,3 +1,4 @@
+#include "Game/ReplayAi/BotFarm.h"
 #include "ID3D9EXWrapper.h"
 
 #include "ID3D9EXWrapper_Device.h"
@@ -225,7 +226,30 @@ HRESULT APIENTRY Direct3D9ExWrapper::CreateDeviceEx(UINT Adapter, D3DDEVTYPE Dev
 
 	logD3DPParams(pPresentationParameters, true);
 
-	HRESULT hRet = Direct3D9Ex->CreateDeviceEx(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, pFullscreenDisplayMode, ppReturnedDeviceInterface);
+	HRESULT hRet = E_FAIL;
+	bool nullDevice = false;
+	if (BotFarm::Headless() && pPresentationParameters)
+	{
+		// A hidden Replay AI worker never shows a frame: it gets Direct3D's null device, which
+		// accepts every call and renders nothing. No display driver is involved at all - with
+		// real devices, several copies starting together froze or crashed inside the driver
+		// (nvgpucomp32 / nvd3dum, 2026-11-13) or failed to get a device.
+		D3DPRESENT_PARAMETERS pp = *pPresentationParameters;
+		pp.Windowed = TRUE;
+		pp.FullScreen_RefreshRateInHz = 0;
+		pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+		pp.MultiSampleQuality = 0;
+		pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+		const DWORD flags = (BehaviorFlags & ~(D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MIXED_VERTEXPROCESSING | D3DCREATE_PUREDEVICE))
+			| D3DCREATE_SOFTWARE_VERTEXPROCESSING;
+		hRet = Direct3D9Ex->CreateDeviceEx(Adapter, D3DDEVTYPE_NULLREF, hFocusWindow, flags, &pp, nullptr, ppReturnedDeviceInterface);
+		nullDevice = SUCCEEDED(hRet);
+		LOG(1, "[BotFarm] null graphics device: %s (0x%08X)\n", nullDevice ? "created" : "refused, using the real one", (unsigned)hRet);
+		if (nullDevice)
+			*pPresentationParameters = pp;
+	}
+	if (!nullDevice)
+		hRet = Direct3D9Ex->CreateDeviceEx(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, pFullscreenDisplayMode, ppReturnedDeviceInterface);
 
 	if (SUCCEEDED(hRet))
 	{

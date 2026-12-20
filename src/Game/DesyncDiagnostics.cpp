@@ -5,10 +5,12 @@
 #include "Core/logger.h"
 #include "Core/utils.h"
 #include "Game/GhidraDefs.h"
+#include "Game/gamestates.h"
 #include "Network/RoomManager.h"
 
 #include <Windows.h>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace
@@ -276,6 +278,47 @@ namespace
 	}
 }
 
+namespace
+{
+	// The burst-hit flag (docs/Decompilation/DesyncChecker.md, "Why a burst into blue beat shows
+	// DESYNC DETECTED"): bit 0x80000 of a character's +0x260, set at 0x005C1FEF on the defender of
+	// a burst's first hit ONLY when the burster is this machine's human side, cleared at combo end
+	// (0x005CA4D2). It is in the desync checksum, so while it is set the two peers hash different
+	// values. Logged on every change, with the frame, so a report shows whether it was up when a
+	// mismatch was logged.
+	constexpr uint32_t kBurstHitFlag = 0x80000;
+	uint32_t g_burstFlagSeen[2] = {};
+	bool g_inBurst[2] = {};
+	void WatchBurstHitFlag()
+	{
+		// Only in a battle, and only through the null check: GetData dereferences the game's
+		// pointer slot, which is not valid during boot and scene changes. (The flag is never set
+		// in Training or replays: Engine_IsLocalHumanSide answers 0 in those modes.)
+		const bool inBattle = g_gameVals.pGameState && *g_gameVals.pGameState == GameState_InMatch;
+		Player* players[2] = { &g_interfaces.player1, &g_interfaces.player2 };
+		CharData* chars[2] = {};
+		for (int i = 0; i < 2; ++i)
+			chars[i] = (inBattle && !players[i]->IsCharDataNullPtr()) ? players[i]->GetData() : nullptr;
+		for (int i = 0; i < 2; ++i)
+		{
+			// A burst starting, with the other side's hit count: the flag is set on its first hit.
+			const bool burst = chars[i] && (strncmp(chars[i]->currentAction, "CmnActBurstBegin", 16) == 0 ||
+				strncmp(chars[i]->currentAction, "CmnActAirBurstBegin", 19) == 0);
+			if (burst && !g_inBurst[i])
+				LOG(1, "[Desync] P%d burst (%s); P%d hit count %d\n", i + 1, chars[i]->currentAction, 2 - i,
+					chars[1 - i] ? chars[1 - i]->hitCount : -1);
+			g_inBurst[i] = burst;
+
+			const uint32_t flag = chars[i] ? (*reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(chars[i]) + 0x260) & kBurstHitFlag) : 0;
+			if (flag != g_burstFlagSeen[i] && chars[i])
+				LOG(1, "[Desync] P%d burst-hit flag (+0x260 & 0x80000) %s at session frame %d, game frame %d\n",
+					i + 1, flag ? "SET (local burster: hashed only on this side)" : "cleared",
+					DesyncDiagnostics::GetSessionFrame(), g_gameVals.pFrameCount ? *g_gameVals.pFrameCount : -1);
+			g_burstFlagSeen[i] = flag;
+		}
+	}
+}
+
 namespace DesyncDiagnostics
 {
 	void NoteMatchInitRole(bool spectator, int matchPlayerIndex)
@@ -287,6 +330,7 @@ namespace DesyncDiagnostics
 
 	void Tick()
 	{
+		WatchBurstHitFlag();
 		// Once per GGPO session, independent of the checker (a spectator may have none).
 		GameSeatView seat;
 		if (!ReadGameSeat(&seat))

@@ -30,6 +30,13 @@ namespace DeviceArt
 	// other buttons as chips. Reserves its own space (ImGui::Dummy).
 	void DrawGameInput(uint32_t buttons, float height);
 
+	// One game input as a small button prompt in the same look as DrawGameInput, for lists of
+	// bindings: a direction is the gate with the ball pushed that way, A B C D (and the A+B..
+	// macros) are the game-coloured face buttons side by side, anything else a chip with its
+	// short name (AP, SP, FN1, FN2, RST). `pos` is the top-left of a `height` tall row; `held`
+	// rings it in the activity colour. Draws only; returns the width it used.
+	float DrawInputGlyph(ImDrawList* draw, ImVec2 pos, float height, uint32_t buttons, bool held = false);
+
 	// The device with its controls lit and named as printed on it (DeviceModels.h), each
 	// labelled with the game button it sends, sized to `width`. Reserves its own space.
 	void DrawDevice(const LocalInput::DeviceView& device, const LocalInput::Mapping& mapping, float width);

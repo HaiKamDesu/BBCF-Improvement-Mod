@@ -31,7 +31,11 @@
 #include "Hooks/RankedAutomationHarness.h"
 #include "Hooks/hooks_system_input.h"
 #include "Core/ControllerOverrideManager.h"
+#ifdef BBCF_DEV_TOOLS
+#include "Network/TestLink.h"
+#endif
 
+#include <cstdlib>
 #include <cstring>
 
 namespace LocalInput
@@ -42,6 +46,7 @@ namespace LocalInput
 		constexpr uintptr_t kSystemManagerPtrRva = 0x008929C8;   // [VA 0x00C929C8] = AASTEAM_SystemManager*
 
 		DWORD g_buildJmpBack = 0;
+		BattleWordSource g_battleWordSource = nullptr;
 		DWORD g_connectedJmpBack = 0;
 		constexpr uintptr_t kIsControllerIdConnectedRva = 0x0007F480;
 		constexpr uintptr_t kActiveControllerIdRva = 0x008929A0;   // engine+0x25F0, VA 0x00C929A0
@@ -74,6 +79,24 @@ namespace LocalInput
 			return Role_None;
 		}
 
+		// One bit per system-manager controller slot (+0x0C..+0x28), so Tick can tell the
+		// game's next tick from another controller of the same tick. Roles are not enough:
+		// two slots share Role_Pad0Menu.
+		uint32_t ControllerBit(void* controller)
+		{
+			uint8_t* const* const holder = reinterpret_cast<uint8_t* const*>(
+				reinterpret_cast<uintptr_t>(GetBbcfBaseAdress()) + kSystemManagerPtrRva);
+			const uint8_t* const sysMgr = *holder;
+			if (!sysMgr || !controller)
+				return 0;
+			for (size_t i = 0; i < 8; ++i)
+			{
+				if (*reinterpret_cast<void* const*>(sysMgr + 0x0C + i * 4) == controller)
+					return 1u << i;
+			}
+			return 0;
+		}
+
 		SystemControllerSlot LegacySlot(ControllerRole role)
 		{
 			switch (role)
@@ -93,17 +116,43 @@ namespace LocalInput
 			return word;
 		}
 
+#ifdef BBCF_DEV_TOOLS
+		// "dev.menupress <hex bits> [ticks]" (TestLink): Player 1's menu word gets those bits for
+		// that many ticks (default 6), so a test can press Confirm (0x1000) or Cancel (0x2000) on a
+		// menu without the keyboard focus. Developer builds only.
+		uint32_t g_devMenuBits = 0;
+		int g_devMenuTicks = 0;
+
+		void RegisterDevCommands()
+		{
+			static bool done = false;
+			if (done || !TestLink::Active())
+				return;
+			done = true;
+			TestLink::RegisterCommand("dev.menupress", [](const std::string& a) {
+				char* end = nullptr;
+				g_devMenuBits = (uint32_t)strtoul(a.c_str(), &end, 16);
+				const int ticks = end ? atoi(end) : 0;
+				g_devMenuTicks = ticks > 0 ? ticks : 6;
+				LOG(1, "[LocalInput] dev.menupress 0x%X for %d ticks\n", g_devMenuBits, g_devMenuTicks);
+			});
+		}
+#endif
+
 		// Returns true and the word for one of our controllers.
 		bool __cdecl TryOurWord(void* controller, uint32_t* word)
 		{
 			Manager& manager = Manager::Get();
+#ifdef BBCF_DEV_TOOLS
+			RegisterDevCommands();
+#endif
 			if (!manager.IsActive())
 				return false;
 			const ControllerRole role = RoleOf(controller);
 			if (role == Role_None)
 				return false;
 
-			manager.Tick(true);
+			manager.Tick(true, ControllerBit(controller));
 
 			// Player 1 is always "the" local player: menus, single-player modes and netplay all
 			// follow the active controller id, so it stays 0 (pad slot 0 = Player 1). Without
@@ -126,12 +175,25 @@ namespace LocalInput
 			uint32_t value = 0;
 			switch (role)
 			{
-			case Role_Pad0Menu: value = manager.PlayerWord(Side_P1, false); break;
+			case Role_Pad0Menu:
+				value = manager.PlayerWord(Side_P1, false);
+#ifdef BBCF_DEV_TOOLS
+				if (g_devMenuTicks > 0)
+				{
+					--g_devMenuTicks;
+					value |= g_devMenuBits;
+				}
+#endif
+				break;
 			case Role_Pad1Menu: value = manager.PlayerWord(Side_P2, false); break;
 			case Role_Pad0Battle: value = manager.PlayerWord(Side_P1, true); break;
 			case Role_Pad1Battle: value = manager.PlayerWord(Side_P2, true); break;
 			default: value = 0; break; // keyboards arrive through a player
 			}
+
+			uint32_t sourced = 0;
+			if (role == Role_Pad0Battle && g_battleWordSource && g_battleWordSource(&sourced))
+				value = sourced;
 
 			// The ranked automation harness drives menus by substituting these words; it keeps
 			// working on top of the local input system.
@@ -286,6 +348,11 @@ namespace LocalInput
 		if (g_connectedJmpBack == 0)
 			LOG(1, "[LocalInput] controller-connected query not hooked; join screens use the game's own answer\n");
 		return true;
+	}
+
+	void SetBattleWordSource(BattleWordSource source)
+	{
+		g_battleWordSource = source;
 	}
 
 	bool ResolveControllerWord(void* controller, uint32_t* word)

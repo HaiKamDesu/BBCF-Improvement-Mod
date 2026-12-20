@@ -78,7 +78,8 @@ private:
 	void DrawToolbar();
 	void DrawCanvas(float width, float height);
 	void DrawEffectGrid();
-	void DrawCanvasHelp(const ImVec2& origin);
+	// The (?) at the canvas' top left; true while hovered.
+	bool DrawCanvasHelp(const ImVec2& origin);
 	// The "Show color grid" toggle over the canvas' top-right corner; true while hovered.
 	bool DrawGridToggle(const ImVec2& canvasMin, const ImVec2& canvasMax, bool clicked);
 	// The grid (when shown) and, while a colour is open, the picker under it.
@@ -223,6 +224,7 @@ private:
 	// gradient generator).
 	bool m_rampOn = false;
 	bool m_forceSingleTab = false; // a new click opens on the One color tab
+	int m_pickTab = 0;             // the picker's tab: 0 One color, 1 Range / gradient
 
 	// The screen eyedropper, while one is running: the colour it writes into, and what that
 	// colour was before, for when it is cancelled.

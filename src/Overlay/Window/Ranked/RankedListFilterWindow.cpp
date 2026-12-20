@@ -3,14 +3,22 @@
 #include "Core/Localization.h"
 #include "Core/logger.h"
 #include "Core/Settings.h"
+#include "Core/utils.h"
 #include "Network/RankedListConnectionFilter.h"
+#include "Network/TestLink.h"
 #include "Overlay/imgui_utils.h"
+#include "Overlay/Seasonal.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Widget/SteamUserMenu.h"
 #include "Overlay/Window/NetworkSquareColorWindow.h"
 #include "Overlay/Window/Ranked/RankedProgressWindow.h"
 
 #include <imgui.h>
 
+#include <algorithm>
+#include <cfloat>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,11 +40,51 @@ namespace
 		}
 	}
 
-	void DrawSquare(ImDrawList* drawList, const ImVec2& p0, float size, const ImVec4& fill)
+	// Developer preview (TestLink "dev.listfilter <0|1|2>", dev builds only): 1 keeps the ranked
+	// list's window open off the list, 2 the player room list's, both with made-up hidden rows,
+	// so their look can be checked without searching online.
+	int g_devPreview = 0;
+
+	void RegisterDevCommands()
 	{
-		const ImVec2 p1 = ImVec2(p0.x + size, p0.y + size);
-		drawList->AddRectFilled(p0, p1, ImGui::GetColorU32(fill), 3.0f);
-		drawList->AddRect(p0, p1, ImGui::GetColorU32(ImVec4(0.08f, 0.08f, 0.08f, 1.0f)), 3.0f);
+		static bool s_done = false;
+		if (s_done || !TestLink::Active())
+			return;
+		s_done = true;
+		TestLink::RegisterCommand("dev.listfilter", [](const std::string& a) { g_devPreview = atoi(a.c_str()); });
+	}
+
+	void FakeHiddenPeers(bool rooms, std::vector<RankedListConnectionFilter::HiddenPeerInfo>* out)
+	{
+		using R = RankedListConnectionFilter::HiddenReason;
+		struct Row { const char* name; R reason; uint8_t color; int rank; int delay; int rtt; int members; };
+		const Row ranked[] = {
+			{ "Kamuy", R::Unreachable, 3, 23, 2, 96, -1 },
+			{ "night_owl", R::NetworkFilter, 6, 8, 1, 141, -1 },
+			{ "Ragna Main 2009", R::Requirement, 1, 33, 3, 61, -1 },
+			{ "zz", R::ConnectionFailed, 0xFF, -1, -1, -1, -1 },
+		};
+		const Row room[] = {
+			{ "Casuals, all welcome", R::RoomFull, 4, -1, 3, 58, 6 },
+			{ "Tager-only lobby", R::RoomStuck, 2, -1, 2, 102, 3 },
+			{ "EU late night", R::NetworkFilter, 7, -1, 0, 260, 2 },
+		};
+		const Row* rows = rooms ? room : ranked;
+		const int count = rooms ? 3 : 4;
+		for (int i = 0; i < count; ++i)
+		{
+			RankedListConnectionFilter::HiddenPeerInfo p;
+			p.steamId = 76561190000000000ull + i;
+			p.name = rows[i].name;
+			p.reason = rows[i].reason;
+			p.netColor = rows[i].color;
+			p.rank = rows[i].rank;
+			p.delayDigit = rows[i].delay;
+			p.rttMs = rows[i].rtt;
+			p.members = rows[i].members;
+			p.memberMax = rows[i].members >= 0 ? 8 : -1;
+			out->push_back(p);
+		}
 	}
 }
 
@@ -71,9 +119,10 @@ void RankedListFilterWindow::UpdateAutoVisibility()
 	// whenever the ranked list is open regardless of whether the filter is
 	// currently on - otherwise a user who disabled the filter inside it could
 	// never bring it back from here.
+	RegisterDevCommands();
 	const bool shouldShow =
 		ShowWindowSetting() &&
-		RankedListConnectionFilter::GetInstance().IsListOpen(m_kind);
+		(RankedListConnectionFilter::GetInstance().IsListOpen(m_kind) || g_devPreview == (IsPlayerRooms() ? 2 : 1));
 
 	if (shouldShow && !IsOpen())
 	{
@@ -135,91 +184,130 @@ void RankedListFilterWindow::DrawSortCombo()
 	{
 		sortMode = 0;
 	}
-	ImGui::PushItemWidth(260.0f);
-	const std::string comboLabel = IsPlayerRooms() ? L("Sort room list") : L("Sort ranked list");
-	if (ImGui::Combo(comboLabel.c_str(), &sortMode, items.data(), count))
+	ImGui::SetNextItemWidth(-FLT_MIN);
+	if (ImGui::Combo("##sort", &sortMode, items.data(), count))
 	{
 		setting = sortMode;
 		Settings::changeSetting(IniKey("RankedListSortMode", "PlayerRoomListSortMode"), std::to_string(sortMode));
 	}
-	ImGui::PopItemWidth();
-	ImGui::SameLine();
-	if (IsPlayerRooms())
-	{
-		ImGui::ShowHelpMarker(L("Reorders the player room list itself. Connection order matches the list's own Delay rating (0-4) once the game has measured it for a room, updating as it changes. Player counts are the ones the list itself shows, as of the last search.").c_str());
-	}
-	else
-	{
-		ImGui::ShowHelpMarker(L("Reorders the ranked search list itself. Connection order matches the list's own Delay rating (0-4) once the game has measured it for a player, updating as it changes; falls back to the mod's own reachability check timing as a rough estimate until then. Level order uses each player's advertised rank.").c_str());
-	}
+	LabUi::ItemTip(IsPlayerRooms()
+		? L("Reorders the player room list itself. Connection order matches the list's own Delay rating (0-4) once the game has measured it for a room, updating as it changes. Player counts are the ones the list itself shows, as of the last search.").c_str()
+		: L("Reorders the ranked search list itself. Connection order matches the list's own Delay rating (0-4) once the game has measured it for a player, updating as it changes; falls back to the mod's own reachability check timing as a rough estimate until then. Level order uses each player's advertised rank.").c_str());
+}
+
+void RankedListFilterWindow::BeforeDraw()
+{
+	// Fits its content the first time; then the player can resize it, down to the width its
+	// rows need and the height of the one-row sort card plus the hide card's title (the rest
+	// scrolls).
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(360.0f * em, 0.0f), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSizeConstraints(ImVec2(330.0f * em, 100.0f * em), ImVec2(FLT_MAX, FLT_MAX));
+	ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowBgAlpha(0.97f);
 }
 
 void RankedListFilterWindow::Draw()
 {
 	RankedListConnectionFilter& filter = RankedListConnectionFilter::GetInstance();
+	LabUi::Scope look;
+	const float em = LabUi::Em();
 
-	// --- Sorting (independent of the filters) ---
+	// ---- The order of the list (independent of the filters): one row, the label and its choice ----
+	LabUi::BeginCard("##lf_sort");
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(L("Sort").c_str());
+	ImGui::SameLine(0.0f, 10.0f * em);
 	DrawSortCombo();
+	LabUi::EndCard();
 
-	ImGui::Separator();
+	// ---- What to hide ----
+	LabUi::BeginCard("##lf_hide");
+	LabUi::CardTitle(L("Hide from the list").c_str());
 
-	// --- Filtering section ---
-
-	// Network filter: minimum Delay rating a row must show to stay listed.
-	const std::string networkFilterLabels[5] = {
-		L("All"),
-		L("1 and above"),
-		L("2 and above"),
-		L("3 and above"),
-		L("4 only"),
-	};
-	const char* networkFilterItems[5];
-	for (int i = 0; i < 5; ++i)
+	// Connection filter, in the units the lists show (Kam 2026-12-18): with the game's 0-4 tags
+	// the minimum tag a row must show; with ms (ConnectionBadgeShowsMs) the highest ping, typed.
+	const RoomListKind kind = IsPlayerRooms() ? RoomListKind::PlayerRooms : RoomListKind::Ranked;
+	if (Settings::settingsIni.connectionBadgeShowsMs)
 	{
-		networkFilterItems[i] = networkFilterLabels[i].c_str();
+		int& limitSetting = IsPlayerRooms() ? Settings::settingsIni.playerRoomListMaxPingMs : Settings::settingsIni.rankedListMaxPingMs;
+		int limit = (std::max)(0, limitSetting);
+		const std::string pingTip = IsPlayerRooms()
+			? L("Hides rooms whose ping to you is above this many milliseconds. 0 shows every room. Rooms whose ping hasn't been measured yet stay visible until it is; rows are hidden and restored live as the ping changes.")
+			: L("Hides players whose ping to you is above this many milliseconds. 0 shows everyone. Players whose ping hasn't been measured yet stay visible until it is; rows are hidden and restored live as the ping changes.");
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(L("Ping at most").c_str());
+		LabUi::ItemTip(pingTip.c_str());
+		const std::string unit = limit > 0 ? std::string("ms") : L("ms (no limit)");
+		const float boxW = 56.0f * em;
+		LabUi::SameLineRight(boxW + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(L("ms (no limit)").c_str()).x);
+		ImGui::SetNextItemWidth(boxW);
+		// Live while typing; written to settings.ini once the box is left.
+		if (ImGui::InputInt("##lf_ping", &limit, 0, 0))
+			limitSetting = (std::max)(0, (std::min)(limit, 999));
+		if (ImGui::IsItemDeactivatedAfterEdit())
+			Settings::changeSetting(IniKey("RankedListMaxPingMs", "PlayerRoomListMaxPingMs"), std::to_string(limitSetting));
+		LabUi::ItemTip(pingTip.c_str());
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextDisabled("%s", unit.c_str());
 	}
-	int networkFilter = NetworkFilterSetting();
-	if (networkFilter < 0 || networkFilter > 4)
+	else
 	{
-		networkFilter = 0;
+		// Minimum Delay rating a row must show to stay listed.
+		int networkFilter = NetworkFilterSetting();
+		if (networkFilter < 0 || networkFilter > 4)
+		{
+			networkFilter = 0;
+		}
+		const std::string allLabel = L("All");
+		const char* networkFilterItems[5] = { allLabel.c_str(), "1+", "2+", "3+", "4" };
+		const char* networkTip = IsPlayerRooms()
+			? "Hides rooms whose Delay rating (0-4) is below the selected level. Rooms whose rating hasn't been measured yet stay visible until it resolves; rows are hidden and restored live as ratings change."
+			: "Hides players whose Delay rating (0-4) is below the selected level. Players whose rating hasn't been measured yet stay visible until it resolves; rows are hidden and restored live as ratings change.";
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(L("Connection at least").c_str());
+		LabUi::ItemTip(L(networkTip).c_str());
+		float segmentWidth = 4.0f * em;
+		for (const char* label : networkFilterItems)
+			segmentWidth += ImGui::CalcTextSize(label).x + 18.0f * em + 2.0f * em;
+		LabUi::SameLineRight(segmentWidth);
+		if (LabUi::Segment("##lf_network", networkFilterItems, 5, &networkFilter))
+		{
+			NetworkFilterSetting() = networkFilter;
+			Settings::changeSetting(IniKey("RankedListNetworkFilter", "PlayerRoomListNetworkFilter"), std::to_string(networkFilter));
+		}
+		LabUi::ItemTip(L(networkTip).c_str());
 	}
-	ImGui::PushItemWidth(260.0f);
-	if (ImGui::Combo(L("Network Filter").c_str(), &networkFilter, networkFilterItems, 5))
-	{
-		NetworkFilterSetting() = networkFilter;
-		Settings::changeSetting(IniKey("RankedListNetworkFilter", "PlayerRoomListNetworkFilter"), std::to_string(networkFilter));
-	}
-	ImGui::PopItemWidth();
-	ImGui::SameLine();
-	ImGui::ShowHelpMarker(IsPlayerRooms()
-		? L("Hides rooms whose Delay rating (0-4) is below the selected level. Rooms whose rating hasn't been measured yet stay visible until it resolves; rows are hidden and restored live as ratings change.").c_str()
-		: L("Hides players whose Delay rating (0-4) is below the selected level. Players whose rating hasn't been measured yet stay visible until it resolves; rows are hidden and restored live as ratings change.").c_str());
+	const bool connectionFilterOn = RankedListConnectionFilter::ConnectionFilterOn(kind);
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
 	// Reachability probing is ranked-only (it opens P2P sessions to the hosts),
 	// so the player room list has no "hide unreachable" switch.
 	bool enableFilter = !IsPlayerRooms() && Settings::settingsIni.enableRankedListConnectionFilter;
 	if (!IsPlayerRooms())
 	{
-		if (ImGui::Checkbox(L("Hide unreachable players from ranked list").c_str(), &enableFilter))
+		if (LabUi::OptionSwitch("##lf_unreachable", &enableFilter, L("Unreachable players").c_str(), L("checked again every 15 s").c_str(),
+				L("Checks in the background whether listed players are actually reachable and hides confirmed-unreachable ones from the ranked search list. Everyone (hidden players included) is re-checked every 15 seconds, so players whose connection recovers reappear on their own. Click the hidden counter below to see and restore hidden players manually.").c_str()))
 		{
 			Settings::settingsIni.enableRankedListConnectionFilter = enableFilter;
 			Settings::changeSetting("EnableRankedListConnectionFilter", enableFilter ? "1" : "0");
 		}
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Checks in the background whether listed players are actually reachable and hides confirmed-unreachable ones from the ranked search list. Everyone (hidden players included) is re-checked every 15 seconds, so players whose connection recovers reappear on their own. Click the hidden counter below to see and restore hidden players manually.").c_str());
 	}
 
 	bool hideUnmet = HideUnmetSetting();
-	if (ImGui::Checkbox(L("Hide rooms with unmet network requirements").c_str(), &hideUnmet))
+	if (LabUi::OptionSwitch("##lf_unmet", &hideUnmet, L("Rooms you can't enter").c_str(), L("their connection requirement").c_str(),
+			L("Some rooms require a minimum connection quality and show \"The room's connectivity requirements are not met\" when you try to enter. This hides those rooms once your Delay rating to them is measured, so everything left in the list is actually joinable.").c_str()))
 	{
 		HideUnmetSetting() = hideUnmet;
 		Settings::changeSetting(IniKey("HideUnmetRequirementRooms", "PlayerRoomListHideUnmetRequirement"), hideUnmet ? "1" : "0");
 	}
-	ImGui::SameLine();
-	ImGui::ShowHelpMarker(L("Some rooms require a minimum connection quality and show \"The room's connectivity requirements are not met\" when you try to enter. This hides those rooms once your Delay rating to them is measured, so everything left in the list is actually joinable.").c_str());
+	LabUi::EndCard();
 
-	// --- Status line (any filtering feature can hide rows) ---
-	if (!enableFilter && networkFilter == 0 && !hideUnmet)
+	if (g_devPreview)
+		m_showHiddenPopup = true;
+	// ---- What the last search hid (any filtering feature can hide rows) ----
+	if (!enableFilter && !connectionFilterOn && !hideUnmet && !g_devPreview)
 	{
 		if (m_showHiddenPopup)
 		{
@@ -232,30 +320,11 @@ void RankedListFilterWindow::Draw()
 	size_t hiddenCount = 0;
 	filter.GetLastListCounts(&shownCount, &hiddenCount);
 
-	char shownText[96];
-	snprintf(shownText, sizeof(shownText), L("Last search: %d shown,").c_str(),
-		static_cast<int>(shownCount));
-	ImGui::TextDisabled("%s", shownText);
-	ImGui::SameLine();
-
-	// "N hidden" is a link: underlined on hover, click opens the hidden-
-	// players window.
-	char hiddenText[64];
-	snprintf(hiddenText, sizeof(hiddenText), L("%d hidden").c_str(),
-		static_cast<int>(hiddenCount));
-	ImGui::TextDisabled("%s", hiddenText);
-	if (ImGui::IsItemHovered())
-	{
-		// (This ImGui version has no hand cursor - the underline is the
-		// clickability affordance.)
-		const ImVec2 rectMin = ImGui::GetItemRectMin();
-		const ImVec2 rectMax = ImGui::GetItemRectMax();
-		ImGui::GetWindowDrawList()->AddLine(
-			ImVec2(rectMin.x, rectMax.y),
-			ImVec2(rectMax.x, rectMax.y),
-			ImGui::GetColorU32(ImGuiCol_TextDisabled));
-	}
-	if (ImGui::IsItemClicked())
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextDisabled("%s", FormatText(L("Last search: %d shown").c_str(), static_cast<int>(shownCount)).c_str());
+	const std::string hiddenLabel = FormatText(L("Hidden (%d)").c_str(), static_cast<int>(hiddenCount));
+	LabUi::SameLineRight(ImGui::CalcTextSize(hiddenLabel.c_str()).x + 40.0f * em);
+	if (LabUi::IconTextButton("##lf_hidden", LabUi::Icon_Eye, hiddenLabel.c_str(), m_showHiddenPopup))
 	{
 		m_showHiddenPopup = !m_showHiddenPopup;
 		ShowHiddenPopupSetting() = m_showHiddenPopup;
@@ -267,6 +336,8 @@ void RankedListFilterWindow::Draw()
 		// visible whenever there are hidden players to show.
 		m_showHiddenPopup = true;
 	}
+	LabUi::ItemTip(IsPlayerRooms() ? L("The rooms the filters took out of the list, and why. Restore any of them from there.").c_str()
+		: L("The players the filters took out of the list, and why. Restore any of them from there.").c_str());
 
 	if (m_showHiddenPopup)
 	{
@@ -284,128 +355,159 @@ void RankedListFilterWindow::Draw()
 void RankedListFilterWindow::DrawHiddenPlayersPopup()
 {
 	RankedListConnectionFilter& filter = RankedListConnectionFilter::GetInstance();
+	const float em = LabUi::Em();
 
-	ImGui::SetNextWindowSize(ImVec2(380.0f, 260.0f), ImGuiCond_FirstUseEver);
+	std::vector<RankedListConnectionFilter::HiddenPeerInfo> hiddenPeers;
+	if (g_devPreview)
+		FakeHiddenPeers(IsPlayerRooms(), &hiddenPeers);
+	else
+		filter.GetHiddenPeers(&hiddenPeers);
+
+	// Resizable (Kam 2026-12-17: to show more of the list and make it wider). The first time it
+	// opens it is as tall as its rows, up to about eight of them; past the window's height the
+	// list scrolls.
+	const float rowH = 44.0f * em;
+	const float firstListH = (std::max)(1.0f, (std::min)(8.0f, static_cast<float>(hiddenPeers.size()))) * rowH + 2.0f * em;
+	ImGui::SetNextWindowSize(ImVec2(400.0f * em, ImGui::GetFrameHeight() + 96.0f * em + firstListH), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSizeConstraints(ImVec2(320.0f * em, 150.0f * em), ImVec2(FLT_MAX, FLT_MAX));
+	ImGui::SetNextWindowBgAlpha(0.97f);
 	// Separate ImGui ids so the two lists' popups keep their own position/size.
 	const std::string popupTitle = IsPlayerRooms()
 		? L("Hidden rooms") + "###PlayerRoomListHidden"
 		: L("Hidden players") + "###RankedListHidden";
-	if (!ImGui::Begin(popupTitle.c_str(), &m_showHiddenPopup))
+	if (!ImGui::Begin(popupTitle.c_str(), &m_showHiddenPopup, ImGuiWindowFlags_NoCollapse))
 	{
 		ImGui::End();
 		return;
 	}
-
-	std::vector<RankedListConnectionFilter::HiddenPeerInfo> hiddenPeers;
-	filter.GetHiddenPeers(&hiddenPeers);
+	Seasonal::WindowBack();   // no-ops unless a seasonal look is on
+	std::unique_ptr<LabUi::Scope> look;   // popped before ImGui::End
+	look.reset(new LabUi::Scope());
 
 	if (hiddenPeers.empty())
 	{
-		ImGui::TextDisabled("%s", IsPlayerRooms()
-			? L("No rooms are currently hidden.").c_str()
-			: L("No players are currently hidden.").c_str());
+		LabUi::BeginCard("##hidden_empty");
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float s = 30.0f * em;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddCircleFilled(ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), s * 0.5f, LabUi::Field(), 32);
+		LabUi::DrawIcon(draw, LabUi::Icon_Eye, ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), 15.0f * em, LabUi::Soft());
+		ImGui::Dummy(ImVec2(s, s));
+		ImGui::SameLine(0.0f, 10.0f * em);
+		ImGui::BeginGroup();
+		ImGui::TextUnformatted(IsPlayerRooms() ? L("No rooms are currently hidden.").c_str() : L("No players are currently hidden.").c_str());
+		LabUi::Hint(L("Rows the filters take out of the list show here, with the reason.").c_str());
+		ImGui::EndGroup();
+		LabUi::EndCard();
+		look.reset();
+		Seasonal::WindowFront();
 		ImGui::End();
 		return;
 	}
 
+	// Head: how many, what brings them back, and Restore all.
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(FormatText(L("%d hidden").c_str(), static_cast<int>(hiddenPeers.size())).c_str());
 	if (hiddenPeers.size() > 1)
 	{
-		if (ImGui::SmallButton(L("Restore all").c_str()))
+		const std::string restoreAll = L("Restore all");
+		LabUi::SameLineRight(ImGui::CalcTextSize(restoreAll.c_str()).x + 40.0f * em);
+		if (LabUi::IconTextButton("##restore_all", LabUi::Icon_Reset, restoreAll.c_str()))
 		{
 			filter.RestoreAllPeers();
 		}
-		ImGui::Separator();
 	}
+	LabUi::Hint(L("They come back on their own when the reason goes away. Restore brings one back now.").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-	// Scrollable region so a long list never grows the window off screen.
-	if (ImGui::BeginChild("hidden_players_scroll", ImVec2(0.0f, 0.0f), false))
+	// The rest of the window, scrolling when the rows don't fit.
+	ImGui::BeginChild("hidden_players_scroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+	for (const RankedListConnectionFilter::HiddenPeerInfo& peer : hiddenPeers)
 	{
-		const float squareSize = 16.0f;
-		for (const RankedListConnectionFilter::HiddenPeerInfo& peer : hiddenPeers)
+		const char* reason = "unreachable";
+		switch (peer.reason)
 		{
-			std::string reasonText;
-			switch (peer.reason)
-			{
-			case RankedListConnectionFilter::HiddenReason::ConnectionFailed:
-				reasonText = L("connection failed");
-				break;
-			case RankedListConnectionFilter::HiddenReason::NetworkFilter:
-				reasonText = L("below network filter");
-				break;
-			case RankedListConnectionFilter::HiddenReason::Requirement:
-				reasonText = L("network requirements not met");
-				break;
-			case RankedListConnectionFilter::HiddenReason::RoomClosed:
-				reasonText = L("room closed");
-				break;
-			case RankedListConnectionFilter::HiddenReason::RoomFull:
-				reasonText = L("room full");
-				break;
-			case RankedListConnectionFilter::HiddenReason::RoomBroken:
-				reasonText = L("room broken (host stuck)");
-				break;
-			case RankedListConnectionFilter::HiddenReason::RoomStuck:
-				reasonText = L("stuck room (says full, lobby has a free slot)");
-				break;
-			default:
-				reasonText = L("unreachable");
-				break;
-			}
-
-			ImGui::PushID(static_cast<int>(peer.steamId & 0xFFFFFFFFu));
-
-			// Square color (native row icon).
-			ImDrawList* const drawList = ImGui::GetWindowDrawList();
-			ImVec2 p0 = ImGui::GetCursorScreenPos();
-			p0.y += (ImGui::GetTextLineHeight() - squareSize) * 0.5f;
-			DrawSquare(drawList, p0, squareSize, GetNetColorVec4(peer.netColor));
-			ImGui::Dummy(ImVec2(squareSize, squareSize));
-			ImGui::SameLine();
-
-			// Name.
-			ImGui::TextUnformatted(peer.name.empty() ? "???" : peer.name.c_str());
-			ImGui::SameLine();
-
-			// Rank, colored the same way as the ranked progress overlay.
-			if (peer.rank >= 0)
-			{
-				const uint32_t visibleRank = InternalRankToVisibleRank(static_cast<uint32_t>(peer.rank), false);
-				const std::string rankLabel = FormatVisibleRankLabel(visibleRank, false);
-				ImGui::TextColored(GetVisibleRankColor(visibleRank, false), "%s", rankLabel.c_str());
-				ImGui::SameLine();
-			}
-
-			// Room occupancy (player rooms only).
-			if (peer.members >= 0 && peer.memberMax > 0)
-			{
-				ImGui::TextDisabled("%d/%d", peer.members, peer.memberMax);
-				ImGui::SameLine();
-			}
-
-			// Connection tag (0-4 Delay digit), colored per spec.
-			if (peer.delayDigit >= 0)
-			{
-				char connLabel[4];
-				snprintf(connLabel, sizeof(connLabel), "%d", peer.delayDigit);
-				ImGui::TextColored(GetConnectionTagColor(peer.delayDigit), "%s", connLabel);
-				ImGui::SameLine();
-			}
-
-			// Reason + restore, on their own trailing line so the header row
-			// above stays uncluttered.
-			ImGui::TextDisabled("- %s", reasonText.c_str());
-			ImGui::SameLine();
-			if (ImGui::SmallButton(L("Restore").c_str()))
-			{
-				filter.RestorePeer(peer.steamId);
-			}
-
-			ImGui::PopID();
-			ImGui::Separator();
+		case RankedListConnectionFilter::HiddenReason::ConnectionFailed: reason = "connection failed"; break;
+		case RankedListConnectionFilter::HiddenReason::NetworkFilter:
+			reason = Settings::settingsIni.connectionBadgeShowsMs ? "ping above your limit" : "below network filter";
+			break;
+		case RankedListConnectionFilter::HiddenReason::Requirement:      reason = "network requirements not met"; break;
+		case RankedListConnectionFilter::HiddenReason::RoomClosed:       reason = "room closed"; break;
+		case RankedListConnectionFilter::HiddenReason::RoomFull:         reason = "room full"; break;
+		case RankedListConnectionFilter::HiddenReason::RoomBroken:       reason = "room broken (host stuck)"; break;
+		case RankedListConnectionFilter::HiddenReason::RoomStuck:        reason = "stuck room (says full, lobby has a free slot)"; break;
+		default: break;
 		}
+
+		ImGui::PushID(static_cast<int>(peer.steamId & 0xFFFFFFFFu));
+		const ImVec2 start = ImGui::GetCursorScreenPos();
+		const float w = ImGui::GetContentRegionAvail().x;
+		const float h = rowH - 4.0f * em;
+		ImDrawList* const draw = ImGui::GetWindowDrawList();
+		const bool hovered = ImGui::IsMouseHoveringRect(start, ImVec2(start.x + w, start.y + h)) && ImGui::IsWindowHovered();
+		draw->AddRectFilled(start, ImVec2(start.x + w, start.y + h), hovered ? LabUi::RowHover() : LabUi::Row(), 7.0f * em);
+
+		// The row's own square (as the game's list draws it), then name and the details.
+		const float square = 14.0f * em;
+		const float lineH = ImGui::GetTextLineHeight();
+		const float line1 = start.y + 5.0f * em;
+		const float line2 = line1 + lineH + 3.0f * em;
+		const ImVec2 sq(start.x + 9.0f * em, line1 + (lineH - square) * 0.5f);
+		draw->AddRectFilled(sq, ImVec2(sq.x + square, sq.y + square), ImGui::GetColorU32(GetNetColorVec4(peer.netColor)), 3.0f * em);
+		draw->AddRect(sq, ImVec2(sq.x + square, sq.y + square), LabUi::Line(), 3.0f * em);
+
+		const std::string restore = L("Restore");
+		const float buttonW = ImGui::CalcTextSize(restore.c_str()).x + 16.0f * em;
+		const float textRight = start.x + w - buttonW - 14.0f * em;
+		float x = sq.x + square + 8.0f * em;
+		const std::string name = peer.name.empty() ? "???" : peer.name;
+		LabUi::TextEllipsis(draw, ImVec2(x, line1), textRight, name.c_str(), LabUi::Text());
+		x += (std::min)(ImGui::CalcTextSize(name.c_str()).x, textRight - x) + 8.0f * em;
+
+		// Rank, coloured the same way as the ranked progress overlay.
+		if (peer.rank >= 0 && x < textRight)
+		{
+			const uint32_t visibleRank = InternalRankToVisibleRank(static_cast<uint32_t>(peer.rank), false);
+			const std::string rankLabel = FormatVisibleRankLabel(visibleRank, false);
+			draw->AddText(ImVec2(x, line1), ImGui::GetColorU32(GetVisibleRankColor(visibleRank, false)), rankLabel.c_str());
+			x += ImGui::CalcTextSize(rankLabel.c_str()).x + 8.0f * em;
+		}
+		// Room occupancy (player rooms only).
+		if (peer.members >= 0 && peer.memberMax > 0 && x < textRight)
+		{
+			const std::string members = FormatText("%d/%d", peer.members, peer.memberMax);
+			LabUi::DrawIcon(draw, LabUi::Icon_People, ImVec2(x + 6.0f * em, line1 + lineH * 0.5f), 12.0f * em, LabUi::Faint());
+			draw->AddText(ImVec2(x + 14.0f * em, line1), LabUi::Soft(), members.c_str());
+			x += 14.0f * em + ImGui::CalcTextSize(members.c_str()).x + 8.0f * em;
+		}
+		// Connection tag (0-4 Delay digit), coloured per spec. Shown as the ping instead when
+		// ConnectionBadgeShowsMs is on, matching what the game's list draws then.
+		if (peer.delayDigit >= 0 && x < textRight)
+		{
+			char connLabel[16];
+			if (Settings::settingsIni.connectionBadgeShowsMs && peer.rttMs >= 0)
+				snprintf(connLabel, sizeof(connLabel), "%dms", peer.rttMs);
+			else
+				snprintf(connLabel, sizeof(connLabel), "%d", peer.delayDigit);
+			draw->AddText(ImVec2(x, line1), ImGui::GetColorU32(GetConnectionTagColor(peer.delayDigit)), connLabel);
+		}
+		LabUi::TextEllipsis(draw, ImVec2(sq.x + square + 8.0f * em, line2), textRight, L(reason).c_str(), LabUi::Faint());
+		SteamUserMenu::AttachWhen(hovered, peer.steamId, peer.name);
+
+		ImGui::SetCursorScreenPos(ImVec2(start.x + w - buttonW - 6.0f * em, start.y + (h - ImGui::GetFrameHeight()) * 0.5f));
+		if (LabUi::Button(restore.c_str()))
+		{
+			filter.RestorePeer(peer.steamId);
+		}
+		// The next row starts rowH below this one (the dummy adds the item spacing).
+		ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + rowH - ImGui::GetStyle().ItemSpacing.y));
+		ImGui::Dummy(ImVec2(0.0f, 0.0f));
+		ImGui::PopID();
 	}
 	ImGui::EndChild();
 
+	look.reset();
+	Seasonal::WindowFront();
 	ImGui::End();
 }
 

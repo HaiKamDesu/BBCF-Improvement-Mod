@@ -92,11 +92,13 @@ public:
 	void Assign(int tableIndex, const std::string& mp3Path, const float* gainDb = nullptr);
 
 	// Assign the shipped file of `sourceTableIndex` as the replacement for `tableIndex`.
-	// Both must be installed tracks; a no-op otherwise.
-	void AssignFromVanilla(int tableIndex, int sourceTableIndex);
+	// Both must be installed tracks; a no-op otherwise. `gainDb`: the source song's own
+	// volume (SetTrackVolume); at 0 dB its audio is transplanted as it is, otherwise it is
+	// decoded and converted at that volume.
+	void AssignFromVanilla(int tableIndex, int sourceTableIndex, const float* gainDb = nullptr);
 
-	// True when this assignment came from a .pac rather than a user audio file, so its
-	// audio was transplanted and there is no gain stage to offer.
+	// True when this assignment came from a .pac rather than a user audio file. Such a
+	// source is transplanted as it is at 0 dB, and converted only to change its volume.
 	bool IsPacSource(int tableIndex) const;
 
 	// Gain is baked into the converted .pac, because the game plays it through its own
@@ -112,6 +114,10 @@ public:
 	// A replacement can be switched off without being forgotten: the original plays, and
 	// switching it back on is instant because the converted file is kept.
 	bool IsEnabled(int tableIndex) const;
+	// bgm_replacements.ini was last written by a build before 9.0 (it drops the stamp section
+	// this build writes): its replacements were changed there, after this build's last save.
+	bool EditedByOlderBuild() const { return m_fileLoaded && !m_stampSeen; }
+	void Restamp() { Save(); m_stampSeen = true; }   // written again in this build's format
 	void SetEnabled(int tableIndex, bool enabled);
 
 	// Restores the pointer, forgets the assignment and deletes the converted file.
@@ -198,8 +204,9 @@ public:
 	std::string AddVanillaToLibrary(int sourceTableIndex);
 	// Removes a song, undoing every replacement it was used for.
 	void RemoveFromLibrary(const std::string& path);
-	// Makes `path` the song for this track, whichever kind of song it is.
-	void AssignSong(int tableIndex, const std::string& path);
+	// Makes `path` the song for this track, whichever kind of song it is. `gainDb` as in Assign
+	// (a user's audio file only; a game track keeps the volume it had).
+	void AssignSong(int tableIndex, const std::string& path, const float* gainDb = nullptr);
 	// Takes every song that replaces nothing out of the list, except those in `keep` (a
 	// song whose tracks are being chosen right now). The list is the replacements, not a
 	// shelf: a song with no tracks has no reason to be in it. Returns how many went.
@@ -249,9 +256,51 @@ public:
 	// is correct but silent until the next launch.
 	bool IsLiveNow(int tableIndex) const;
 
+	// For now only, point a shipped track's entry at another file (relative to the track's
+	// folder, like a replacement's relPath) - Rebellion III standing in for Rebellion II for
+	// one match (Audio/RebellionIII.h). ClearOverride puts back whatever applies normally:
+	// the user's own replacement, or the shipped file. The file must keep the track's cue.
+	bool SetOverride(const std::string& fileName, const std::string& relPath);
+	void ClearOverride(const std::string& fileName);
+	bool HasOverride(const std::string& fileName) const;
+	// What the game's table points at for that file right now (tests).
+	std::string CurrentTablePath(const std::string& fileName) const;
+	std::string OverrideOf(const std::string& fileName) const;   // "" = none
+	// The user's own replacement of Rebellion III (relative to the BGM folder, with .pac), ""
+	// when it plays as made.
+	std::string RebellionIIIReplacementRelPath() const;
+
+	// ---- A game song's own volume (2026-12-18) --------------------------------------
+	// Every CD on the Jukebox's shelf has one volume, the user's songs and the game's alike
+	// (Kam: "ALL cds that are actually playable"). The game plays its songs through XACT with
+	// no per-song gain the mod can reach, so a game song's volume is baked into a copy of its
+	// .pac, made like a user's song (decoded, levelled, encoded again) and kept next to the
+	// replacements: <its folder>/BBCFIM_Volume/<file>.pac, with the dB it was made at in
+	// <file>.gain beside it. No shipped file is touched.
+	//
+	// While the song has a volume and its copy is made, the copy is the song: the table entry
+	// points at it whenever nothing else stands in for the song (a replacement or an override
+	// takes over as before), and everything that asks GetActiveReplacementPlayPath or
+	// TrackPlayPath plays it (the Jukebox in menus and matches, music sharing on this side).
+	// Until it is made (a few seconds, in the background) the shipped file plays.
+	// Tracks are keyed by their catalogue index; Rebellion III has one too.
+	bool CanHaveTrackVolume(int tableIndex) const;
+	// 0 = as shipped (the copy is deleted). Saved by the caller (music_preferences.ini
+	// [CustomTrackVolume] "ost:<name>", read back here at Initialize, before the game's boot).
+	void SetTrackVolume(int tableIndex, float gainDb);
+	float GetTrackVolume(int tableIndex) const;
+	bool IsTrackVolumeBuilding(int tableIndex) const;
+	// Why the copy could not be made ("" when it was, or is being made).
+	std::string TrackVolumeError(int tableIndex) const;
+	// The file that plays for this track as itself (full path): its volume copy once made,
+	// otherwise the shipped file. "" when the track is not installed.
+	std::string TrackPlayPath(int tableIndex) const;
+	// The volume copy, relative to the BGM folder with no extension; "" while there is none.
+	std::string VolumeCopyRelNoExt(int tableIndex) const;
+
 private:
 	BgmReplacementManager() = default;
-	~BgmReplacementManager() = default;
+	~BgmReplacementManager();
 
 	struct Assignment
 	{
@@ -284,6 +333,7 @@ private:
 		std::string outPac;
 		float gainDb = 0.0f;
 		int attempts = 0;   // conversions already tried; one that ran out of memory goes again
+		bool volumeCopy = false;   // a game song's volume copy (tableIndex = the track), not a replacement
 	};
 
 	struct JobResult
@@ -294,13 +344,40 @@ private:
 		float       headroomDb = -1000.0f;
 		float       tagGainDb = 0.0f;
 		bool        hasTagGain = false;
+		bool        volumeCopy = false;
+		float       gainDb = 0.0f;
+	};
+
+	// A game song's volume copy (SetTrackVolume).
+	struct TrackVolume
+	{
+		float gainDb = 0.0f;           // what the user chose
+		bool  ready = false;           // the copy on disk is usable (made at builtDb; remade when that differs)
+		float builtDb = 0.0f;          // what the copy on disk was made at
+		bool  waitingForSource = false;   // Rebellion III's own file is not made yet
+		bool  appliedBeforeBoot = false;
+		std::string error;
 	};
 
 	void BuildCatalogue();
 	bool SnapshotTable();
 	bool WritePointer(int tableIndex, const char* value);
 	bool ApplyPointer(int tableIndex);
+	bool ApplyPointerOwn(int tableIndex);
+	bool RestorePointerOwn(int tableIndex);
+	bool ReassertOverride(int tableIndex);
 	bool RestorePointer(int tableIndex);
+	// What an entry points at when nothing stands in for its song: the volume copy once made,
+	// else the shipped string.
+	const char* DefaultPointer(int tableIndex) const;
+	// The catalogue index of a table entry (205_abyss.pac's second entry -> its first).
+	int CatalogueIndexOf(int tableIndex) const;
+	// The entry's own replacement is what the table holds now (switched on and made).
+	bool AssignmentHoldsEntry(int tableIndex) const;
+	std::string VolumeCopyPath(const BgmReplaceableTrack& track) const;   // full path
+	void QueueVolumeCopy(int tableIndex);
+	void FinishVolumeJob(const JobResult& result);
+	void LoadTrackVolumes();
 	void StartNextJob();
 	// True when the file exists and is big enough to be a real .pac.
 	static bool LooksLikeUsablePac(const std::string& path);
@@ -327,6 +404,9 @@ private:
 	uintptr_t   m_tableAddr = 0;
 	const char* m_original[175] = {};
 	std::string m_owned[175];
+	std::string m_override[175];   // SetOverride's path per entry, "" = none
+	std::string m_volumeRel[176];  // each track's volume copy as the table holds it (stable while pointed at)
+	std::map<int, TrackVolume> m_trackVolume;   // catalogue index -> its volume (only non-zero ones)
 
 	std::vector<BgmReplaceableTrack> m_tracks;
 	std::map<int, Assignment>        m_assignments;
@@ -337,6 +417,8 @@ private:
 	std::shared_ptr<MusicPackage::Progress> m_packProgress;
 	std::string m_packPath;
 	bool        m_importReplace = false;
+	bool        m_fileLoaded = false;   // bgm_replacements.ini was there at load
+	bool        m_stampSeen = false;    // with this build's [Jukebox] stamp
 	std::string m_packMessage;
 	bool        m_packMessageOk = true;
 	bool        m_hasPackMessage = false;

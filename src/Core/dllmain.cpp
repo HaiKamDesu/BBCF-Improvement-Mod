@@ -1,6 +1,7 @@
 #include "Core/SaveDataSafety.h"
 #include "Input/LocalInputManager.h"
 #include "Audio/BgmReplacementManager.h"
+#include "Audio/AudioDeviceLossFix.h"
 #include "crashdump.h"
 #include "info.h"
 #include "BuildInfo.autogen.h"
@@ -13,7 +14,7 @@
 #include "ExitDiagnostics.h"
 #include "GameBuildGuard.h"
 #include "HighMemoryReserve.h"
-#include "LaaRedirect.h"
+#include "LaaExe.h"
 #include "LaaStress.h"
 #include "LargeAddressAware.h"
 #include "Localization.h"
@@ -201,6 +202,26 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	ForceLog("[Init] Wine check starting");
 	const bool wineLikely = WineCheck();
 	ForceLog("[Init] Wine check finished");
+	// Builds before 9.0 rewrote EnableControllerHooks to 0 on every Wine launch, so under Wine a 0
+	// there is not the player's choice unless they answered the old controller prompt ("Keep
+	// disabled"). Now that the gate is lifted, turn it back on once for everyone else - here, before
+	// anything reads it, so it takes effect this launch.
+	if (wineLikely && !Settings::settingsIni.wineControllerPromptAnswered)
+	{
+		if (!Settings::settingsIni.EnableControllerHooks)
+		{
+			ForceLog("[Init] Wine/Proton: EnableControllerHooks was forced off by an older build; turning the controller features back on.\n");
+			Settings::changeSetting("EnableControllerHooks", "1");
+			Settings::settingsIni.EnableControllerHooks = 1;
+		}
+		Settings::changeSetting("WineControllerPromptAnswered", "1");
+		Settings::settingsIni.wineControllerPromptAnswered = 1;
+	}
+	if (const char* overrideResult = EnsureWineDinput8Override())
+	{
+		ForceLog("[Init] Wine dinput8 override for BBCF.exe (AppDefaults): %s; WINEDLLOVERRIDES=%s\n", overrideResult,
+			[] { static char v[512]; return GetEnvironmentVariableA("WINEDLLOVERRIDES", v, sizeof(v)) && strstr(v, "dinput8") ? "has dinput8" : "no dinput8"; }());
+	}
 	const bool controllerSettingEnabled = Settings::settingsIni.EnableControllerHooks;
 	const bool controllerForceEnabled = Settings::settingsIni.ForceEnableControllerSettingHooks;
 	const bool controllerPlatformSafe = IsSafeToUseControllerHooks();
@@ -217,7 +238,7 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	else if (!controllerPlatformSafe)
 		controllerGateReason = "blocked: Wine/Proton detected (set ForceEnableControllerSettingHooks=1 to override)";
 	else if (controllerRuntimeAllowed)
-		controllerGateReason = "allowed: native platform and setting enabled";
+		controllerGateReason = "allowed: setting enabled";
 	else
 		controllerGateReason = "blocked: EnableControllerHooks is 0";
 	ForceLog("[Init] Controller gate: wineOrProton=%d EnableControllerHooks=%d ForceEnableControllerSettingHooks=%d allowed=%d reason=%s\n",
@@ -260,7 +281,7 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	LargeAddressAware::LogStatus();
 	LaaStress::LogSummary();
 	HighMemoryReserve::LogSummary();
-	LaaRedirect::LogSummary();
+	LaaExe::LogSummary();
 	ForceLog("[Init] Logging configured (generateDebugLogs=%d, urtReTrace=%d level=%d maxMB=%d backups=%d).\n",
 		Settings::settingsIni.generateDebugLogs,
 		urtReTraceEnabled ? 1 : 0,
@@ -340,6 +361,14 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	ExitProcess(0);
 }
 
+	// Before any hook is placed: the game thread reaches palette code through those hooks (and the
+	// overlay through the D3D device), and on a slow cold boot the end of this function came
+	// seconds after the first frames - a palette call then ran on a null PaletteManager
+	// (AV reading 0x34). The constructor only creates the palette folders; the load itself
+	// still starts later (StartAsyncPaletteLoad).
+	g_interfaces.pPaletteManager = new PaletteManager();
+	ForceLog("[Init] PaletteManager constructed.\n");
+
 	ForceLog("[Init] About to place Detours hooks");
 	if (!placeHooks_detours())
 	{
@@ -349,6 +378,10 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 }
 
 	ForceLog("[Init] Detours hooks placed OK");
+
+	// Before the game creates its XACT engine (seconds from now): the game otherwise crashes
+	// a few seconds after its audio device is lost. Needs settings (FixAudioDeviceLossCrash).
+	AudioDeviceLossFix::Install();
 
 	// How the process ends: PostQuitMessage/DestroyWindow/MessageBox/ExitProcess/BBCF's
 	// exit(). A crash that happens while the game is already closing is otherwise
@@ -383,6 +416,10 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	// they are for when NewControllerSystem is turned off.
 	LocalInput::Manager::Get().Start();
 
+	// The F1 menu's first pictures (the stage card, the CDs) are read when the game first reaches
+	// the title or main menu (InitManagers), not here: here they competed with the game's own
+	// boot loading on a hard drive.
+
 	// Reads the same controller objects the SystemInputWrite hook captures, so it is only
 	// useful under the same gate.
 	if (IsControllerHooksRuntimeAllowed() && !InstallTrainingResetDirectionHook())
@@ -394,8 +431,6 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	LOG(1, "GetBbcfBaseAdress() = 0x%p\n", reinterpret_cast<void*>(GetBbcfBaseAdress()));
 	ForceLog("[Init] Hooks installed; base address resolved to 0x%p.\n", reinterpret_cast<void*>(GetBbcfBaseAdress()));
 
-	g_interfaces.pPaletteManager = new PaletteManager();
-	ForceLog("[Init] PaletteManager constructed.\n");
 
 }
 	catch (const std::exception& ex)
@@ -431,11 +466,11 @@ BOOL WINAPI DllMain(HMODULE hinstDLL, DWORD ul_reason_for_call, LPVOID lpReserve
                 break;
         }
 
-        // With the player's consent, hand the game to BBCF_IM_4GB.exe (LaaRedirect.h). This
-        // process then only waits for it, so none of the mod's init runs here.
-        if (LaaRedirect::OnProcessAttach())
+        // 4 GB mode (LaaExe.h): when BBCF.exe was just switched to or from the 4 GB flag, this
+        // start ends at once and the game starts again, so none of the mod's init runs here.
+        if (LaaExe::OnProcessAttach())
         {
-                ForceLog("[Init] Redirected to BBCF_IM_4GB.exe; this process only waits for it");
+                ForceLog("[Init] BBCF.exe switched for 4 GB mode; restarting the game");
                 break;
         }
 
@@ -477,7 +512,7 @@ BOOL WINAPI DllMain(HMODULE hinstDLL, DWORD ul_reason_for_call, LPVOID lpReserve
 }
 
                 case DLL_PROCESS_DETACH:
-                        if (!GameBuildGuard::IsSupported() || LaaRedirect::IsRedirectingProcess())
+                        if (!GameBuildGuard::IsSupported() || LaaExe::IsRestartingProcess())
                         {
                                 break;
                         }

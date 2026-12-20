@@ -14,6 +14,25 @@ bool isPaletteEditingEnabledInCurrentState()
 	return isEnabledInCurrentState && isEnabledInCurrentMode;
 }
 
+// Where the frame freeze (g_gameVals.isFrameFrozen) holds the game: GameUpdatePause
+// (hooks_bbcf.cpp) and everything that has to agree with it about whether the battle is
+// moving. Training and versus like palette editing, plus the replay theater, where the
+// freeze key and frame step are offered too (2026-12-18). Kept apart from
+// isPaletteEditingEnabledInCurrentState so widening the pause does not also open the
+// palette editor in replays. Never online.
+bool isFramePauseEnabledInCurrentState()
+{
+	bool isEnabledInCurrentState =
+		*g_gameVals.pGameState == GameState_InMatch;
+
+	bool isEnabledInCurrentMode =
+		*g_gameVals.pGameMode == GameMode_Training ||
+		*g_gameVals.pGameMode == GameMode_Versus ||
+		*g_gameVals.pGameMode == GameMode_ReplayTheater;
+
+	return isEnabledInCurrentState && isEnabledInCurrentMode;
+}
+
 bool isHitboxOverlayEnabledInCurrentState()
 {
 	bool isEnabledInCurrentState =
@@ -64,30 +83,32 @@ bool isFrameAdvantageEnabledInCurrentState()
 
 bool isStageSelectorEnabledInCurrentState()
 {
-	return *g_gameVals.pGameState == GameState_CharacterSelectionScreen;
+	return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_CharacterSelectionScreen;
 }
 
 bool isInMatch()
 {
-	return *g_gameVals.pGameState == GameState_InMatch;
+	// Null until the game state is found at boot; callers that run every frame from the
+	// start (RebellionIII::Tick) reached here before that, 2026-12-13.
+	return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_InMatch;
 }
 
 bool isInMenu()
 {
-	return *g_gameVals.pGameState == GameState_MainMenu;
+	return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_MainMenu;
 }
 
 bool isOnVersusScreen()
 {
-	return *g_gameVals.pGameState == GameState_VersusScreen;
+	return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_VersusScreen;
 }
 
 bool isOnReplayMenuScreen()
 {
-	return *g_gameVals.pGameState == GameState_ReplayMenu;
+	return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_ReplayMenu;
 }
 
 bool isOnCharacterSelectionScreen()
 {
-	return *g_gameVals.pGameState == GameState_CharacterSelectionScreen;
+	return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_CharacterSelectionScreen;
 }

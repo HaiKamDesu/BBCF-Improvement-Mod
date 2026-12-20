@@ -46,6 +46,11 @@ namespace LocalInput
 		virtual void Refresh() = 0;
 		// Steam Input is presenting controllers through its own virtual pads.
 		virtual bool SteamInputLikely() const = 0;
+		// Injected keyboard input (SendInput: AutoHotkey, remappers) normally counts as the
+		// keyboard last typed on, as in vanilla. injectedSeparate keeps it on its own
+		// KB:virtual device (the player moved that device to Player 2). Hidden keyboards
+		// (device ids) never take injected input.
+		virtual void SetKeyboardRouting(bool injectedSeparate, const std::vector<std::string>& hiddenKeyboards) = 0;
 	};
 
 	std::unique_ptr<IInputBackend> CreateWindowsInputBackend();

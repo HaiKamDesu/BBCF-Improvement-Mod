@@ -11,9 +11,14 @@
 #include <windows.h>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <fstream>
+#include <atomic>
+#include <memory>
+#include <thread>
+#include <objbase.h>
 
 namespace
 {
@@ -22,11 +27,25 @@ namespace
 	const uintptr_t kTableRva = 0x005DC650;
 
 	const int kEntryCount = 175;
+	// Rebellion III (Audio/RebellionIII.h) is listed and replaceable like a shipped song, but
+	// it is no slot of the game's table: its "original" is the file the mod makes, and its
+	// replacement is what the mod plays for it. An entry number past the table.
+	const int kRebellionIIIIndex = kEntryCount;
+	const char* kRebellionIIIDir = "BBCFIM_Music/RebellionIII";   // under the BGM folder
+
+	// The file's name without .pac: the cue a .pac carries.
+	std::string Stem(const std::string& fileName)
+	{
+		const size_t dot = fileName.rfind('.');
+		return dot == std::string::npos ? fileName : fileName.substr(0, dot);
+	}
 	const int kBgmEntryCount = 160;
 
 	// Replacements live in a subfolder of whichever directory holds the original, so no
 	// shipped file is ever touched and Steam's file verification has nothing to restore.
 	const char* kReplacementDir = "BBCFIM_Music";
+	// A game song's own volume (SetTrackVolume): a copy made at that volume, beside it.
+	const char* kVolumeDir = "BBCFIM_Volume";
 
 	// A .pac source means the audio is transplanted rather than transcoded. The extension
 	// carries that distinction on its own, which is why nothing extra has to be written to
@@ -129,6 +148,29 @@ namespace
 	}
 }
 
+
+namespace
+{
+	// At process exit the static manager is destroyed after ExitProcess has already ended every
+	// other thread, so a std::async future still running would wait in its destructor for a
+	// thread that no longer exists - for ever (2026-12-14: the game stayed alive after closing
+	// mid-conversion, main thread in ~MusicManager -> ~future -> condition_variable::wait).
+	// A job still running is abandoned instead: moved into a future that is never destroyed.
+	template <class T>
+	void AbandonIfRunning(std::future<T>& f)
+	{
+		if (f.valid() && f.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+			new std::future<T>(std::move(f));
+	}
+}
+
+BgmReplacementManager::~BgmReplacementManager()
+{
+	AbandonIfRunning(m_inFlight);
+	AbandonIfRunning(m_exportJob);
+	AbandonIfRunning(m_importJob);
+}
+
 BgmReplacementManager& BgmReplacementManager::GetInstance()
 {
 	static BgmReplacementManager instance;
@@ -168,6 +210,22 @@ bool BgmReplacementManager::SnapshotTable()
 // whether the replacement is heard, which is why Grim of Abyss reported as replaced and
 // played the original. Nothing else in the table is duplicated, but keying off the filename
 // rather than a hardcoded pair keeps this correct if that ever changes.
+namespace
+{
+	// Where a track's folder is, relative to the BGM folder the game prefixes table strings
+	// with: "" for the shipped songs, "BBCFIM_Music/RebellionIII/" for Rebellion III, and
+	// "\x01" for one that cannot be described that way (the bgm_End folder).
+	std::string RelDir(const BgmReplaceableTrack& track)
+	{
+		const std::string bgm = kBgmDir;
+		if (track.originalDir == bgm)
+			return std::string();
+		if (track.originalDir.compare(0, bgm.size() + 1, bgm + "/") == 0)
+			return track.originalDir.substr(bgm.size() + 1) + "/";
+		return "\x01";
+	}
+}
+
 std::vector<int> BgmReplacementManager::IndicesSharingFile(int tableIndex) const
 {
 	std::vector<int> out;
@@ -200,7 +258,29 @@ bool BgmReplacementManager::WritePointer(int tableIndex, const char* value)
 	return true;
 }
 
+// An override (SetOverride: the match's first song, a listening party's scene songs) stands
+// above the entry's own replacement: whatever writes the entry while one is set - a conversion
+// finishing, a replacement switched on or off, a random pick rebuilt - puts the override back
+// over it. Before 12-15 those writes silently undid it (and SetOverride, seeing its path
+// unchanged, never wrote it again).
+bool BgmReplacementManager::ReassertOverride(int tableIndex)
+{
+	if (tableIndex < 0 || tableIndex >= kEntryCount || m_override[tableIndex].empty())
+		return false;
+	for (int other : IndicesSharingFile(tableIndex))
+		WritePointer(other, m_override[tableIndex].c_str());
+	WritePointer(tableIndex, m_override[tableIndex].c_str());
+	return true;
+}
+
 bool BgmReplacementManager::ApplyPointer(int tableIndex)
+{
+	const bool applied = ApplyPointerOwn(tableIndex);
+	ReassertOverride(tableIndex);
+	return applied;
+}
+
+bool BgmReplacementManager::ApplyPointerOwn(int tableIndex)
 {
 	auto it = m_assignments.find(tableIndex);
 	if (it == m_assignments.end())
@@ -227,6 +307,14 @@ bool BgmReplacementManager::ApplyPointer(int tableIndex)
 			tableIndex, it->second.pacPath.c_str());
 		RestorePointer(tableIndex);
 		return false;
+	}
+
+	// Rebellion III has no table slot: being Active is what makes RebellionIII play it.
+	if (tableIndex >= kEntryCount)
+	{
+		it->second.state = BgmReplacementState::Active;
+		it->second.error.clear();
+		return true;
 	}
 
 	// Point the entry back at the shipped string before touching the buffer it may
@@ -289,6 +377,13 @@ bool BgmReplacementManager::ApplyPointer(int tableIndex)
 
 bool BgmReplacementManager::RestorePointer(int tableIndex)
 {
+	const bool restored = RestorePointerOwn(tableIndex);
+	ReassertOverride(tableIndex);
+	return restored;
+}
+
+bool BgmReplacementManager::RestorePointerOwn(int tableIndex)
+{
 	if (tableIndex < 0 || tableIndex >= kEntryCount)
 		return false;
 
@@ -297,9 +392,36 @@ bool BgmReplacementManager::RestorePointer(int tableIndex)
 	for (int other : IndicesSharingFile(tableIndex))
 	{
 		if (other != tableIndex)
-			WritePointer(other, m_original[other]);
+			WritePointer(other, DefaultPointer(other));
 	}
-	return WritePointer(tableIndex, m_original[tableIndex]);
+	return WritePointer(tableIndex, DefaultPointer(tableIndex));
+}
+
+int BgmReplacementManager::CatalogueIndexOf(int tableIndex) const
+{
+	if (FindTrack(tableIndex))
+		return tableIndex;
+	for (int other : IndicesSharingFile(tableIndex))
+		if (FindTrack(other))
+			return other;
+	return -1;
+}
+
+const char* BgmReplacementManager::DefaultPointer(int tableIndex) const
+{
+	if (tableIndex < 0 || tableIndex >= kEntryCount)
+		return nullptr;
+	const int own = CatalogueIndexOf(tableIndex);
+	auto v = own >= 0 ? m_trackVolume.find(own) : m_trackVolume.end();
+	if (v != m_trackVolume.end() && v->second.ready && !m_volumeRel[own].empty())
+		return m_volumeRel[own].c_str();
+	return m_original[tableIndex];
+}
+
+bool BgmReplacementManager::AssignmentHoldsEntry(int tableIndex) const
+{
+	auto it = m_assignments.find(tableIndex);
+	return it != m_assignments.end() && it->second.enabled && it->second.state == BgmReplacementState::Active;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -415,6 +537,22 @@ void BgmReplacementManager::BuildCatalogue()
 		m_tracks.push_back(track);
 	}
 
+	// Rebellion III, listed right after Rebellion II as if shipped. Its "original" is the file
+	// the mod makes (RebellionIII::Prepare); its name keys the settings, its file name stays
+	// Rebellion II's because the game finds a song by that cue.
+	{
+		BgmReplaceableTrack r3;
+		r3.tableIndex = kRebellionIIIIndex;
+		r3.fileName = "000_btl_rg.pac";
+		r3.baseName = "RebellionIII";
+		r3.displayName = "Rebellion III (Ragna)";
+		r3.category = "btl";
+		r3.timing = BgmLoadTiming::NextMatch;
+		r3.originalDir = std::string(kBgmDir) + "/" + kRebellionIIIDir;
+		auto at = std::find_if(m_tracks.begin(), m_tracks.end(), [](const BgmReplaceableTrack& t) { return t.tableIndex == 0; });
+		m_tracks.insert(at == m_tracks.end() ? at : at + 1, r3);
+	}
+
 	int installed = 0;
 	for (const auto& t : m_tracks)
 		if (!t.originalDir.empty()) ++installed;
@@ -434,6 +572,14 @@ const BgmReplaceableTrack* BgmReplacementManager::FindTrack(int tableIndex) cons
 // Lifecycle
 // ---------------------------------------------------------------------------------------
 
+namespace
+{
+	// Boosted replacements made before only part of a boost was baked (BakeRoomDb, 2026-12-20):
+	// the whole boost was squashed into the file. Made again by the first Update (not during the
+	// game's boot), so the rest can be played on top. Their file plays meanwhile.
+	std::vector<int> g_rebakeAtStart;
+}
+
 void BgmReplacementManager::Initialize()
 {
 	if (m_initialized)
@@ -448,11 +594,17 @@ void BgmReplacementManager::Initialize()
 
 	// Re-validate every saved assignment against disk before touching a single pointer.
 	m_applyingSavedAtStartup = true;
+	// The game songs' own volumes first: their copies are what an entry with no replacement
+	// points at, so they must be in place before the game's boot reads 201_charaselect.
+	LoadTrackVolumes();
 	for (auto& entry : m_assignments)
 	{
 		if (LooksLikeUsablePac(entry.second.pacPath))
 		{
 			ApplyPointer(entry.first);
+			float room = 0.0f;
+			if (entry.second.gainDb > 0.0f && !FindBakeRoom(entry.second.sourcePath, room))
+				g_rebakeAtStart.push_back(entry.first);
 		}
 		else
 		{
@@ -555,27 +707,35 @@ void BgmReplacementManager::StartNextJob()
 	const Job job = m_pending.front();
 	m_pending.pop_front();
 	m_inFlightJob = job;
-	m_convertingIndex = job.tableIndex;
+	m_convertingIndex = job.volumeCopy ? -1 : job.tableIndex;
 
-	LogRepl("Converting \"%s\" for entry %d...\n",
-		FileNameOf(job.mp3Path).c_str(), job.tableIndex);
+	if (job.volumeCopy)
+		LogRepl("Making \"%s\" at %+.1f dB (its own volume)...\n", FileNameOf(job.mp3Path).c_str(), job.gainDb);
+	else
+		LogRepl("Converting \"%s\" for entry %d%s...\n",
+			FileNameOf(job.mp3Path).c_str(), job.tableIndex,
+			IsPacPath(job.mp3Path) && job.gainDb != 0.0f ? " at its volume" : "");
 
 	// Off the game thread: a full-length transcode takes seconds and would otherwise
 	// stall the render loop.
 	m_inFlight = std::async(std::launch::async, [job]() {
 		JobResult result;
 		result.tableIndex = job.tableIndex;
+		result.volumeCopy = job.volumeCopy;
+		result.gainDb = job.gainDb;
 		std::string error;
 		// The converters catch everything themselves; this is the last line. Anything
 		// thrown here would come out of m_inFlight.get() on the game's main thread, where
 		// BBCF's WinMain catch(...) ends the game.
 		try {
 
-		if (IsPacPath(job.mp3Path))
+		if (IsPacPath(job.mp3Path) && job.gainDb == 0.0f)
 		{
 			// A .pac source is transplanted whole: no decode, no gain, and so no headroom
 			// or tag to report. It is also near-instant, but it still goes through the job
-			// queue so it shares one state machine with everything else.
+			// queue so it shares one state machine with everything else. One with a volume
+			// (a game song's own, 2026-12-18) is decoded and converted at it instead, below:
+			// AudioDecode reads the game's .pac files.
 			result.ok = BuildReplacementPacFromPac(job.mp3Path, job.originalPac, job.outPac, &error);
 		}
 		else
@@ -604,11 +764,121 @@ void BgmReplacementManager::Update()
 	if (!m_initialized)
 		return;
 
+	if (!g_rebakeAtStart.empty())
+	{
+		const std::vector<int> again = g_rebakeAtStart;
+		g_rebakeAtStart.clear();
+		for (int index : again)
+		{
+			LogRepl("Entry %d was made at %+.1f dB before boosts were split: made again\n", index, GetGainDb(index));
+			Retry(index);
+		}
+	}
+
+	// Rebellion III's volume copy waits for its own file, which the mod makes on first use.
+	{
+		static DWORD s_lastLook = 0;
+		const DWORD now = GetTickCount();
+		if (now - s_lastLook > 2000)
+		{
+			s_lastLook = now;
+			std::vector<int> ready;
+			for (const auto& kv : m_trackVolume)
+				if (kv.second.waitingForSource)
+				{
+					const BgmReplaceableTrack* track = FindTrack(kv.first);
+					if (track && LooksLikeUsablePac(GamePath(track->originalDir + "/" + track->fileName)))
+						ready.push_back(kv.first);
+				}
+			for (int index : ready)
+				QueueVolumeCopy(index);
+		}
+	}
+
+	// Replacements converted while conversions wrote PCM (the Linux format, or the setting
+	// forcing it) are ~10 times the size of WMA ones, and a 32-bit game holds a whole song in
+	// memory: once per session, those are converted again in the format used now.
+	//
+	// The check itself runs on its own thread: asking Media Foundation for its encoders (the
+	// first use loads it) and reading the header of every replacement took ~150-250 ms of the
+	// game thread on the first frame after the title appeared. The game thread only retries
+	// what it found, and only entries still pointing at the file that was checked.
+	struct FormatCheck
+	{
+		std::vector<std::pair<int, std::string>> candidates;   // table index, pac path
+		std::vector<std::pair<int, std::string>> stale;
+		std::atomic<bool> done{ false };
+	};
+	static bool s_formatChecked = false;
+	static std::shared_ptr<FormatCheck> s_formatCheck;
+	if (!s_formatChecked && m_pending.empty() && !m_inFlight.valid())
+	{
+		s_formatChecked = true;
+		auto check = std::make_shared<FormatCheck>();
+		for (const auto& kv : m_assignments)
+			if (kv.second.state == BgmReplacementState::Active && !kv.second.sourcePath.empty() && !IsPacPath(kv.second.sourcePath))
+				check->candidates.emplace_back(kv.first, kv.second.pacPath);
+		s_formatCheck = check;
+		// Detached, owning its own copy: never joined, so a quit while it runs cannot wait on it.
+		std::thread([check]() {
+			// Media Foundation wants COM on the thread that asks it.
+			const bool com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
+			if (ConverterWritesWma())
+				for (const auto& c : check->candidates)
+					if (PacWaveFormatTag(c.second) == 0)
+						check->stale.push_back(c);
+			if (com)
+				CoUninitialize();
+			check->done = true;
+		}).detach();
+	}
+	if (s_formatCheck && s_formatCheck->done)
+	{
+		std::vector<int> stale;
+		for (const auto& c : s_formatCheck->stale)
+		{
+			auto it = m_assignments.find(c.first);
+			if (it != m_assignments.end() && it->second.state == BgmReplacementState::Active && it->second.pacPath == c.second)
+				stale.push_back(c.first);
+		}
+		s_formatCheck.reset();
+		if (!stale.empty())
+			LogRepl("%d replacement(s) were converted as PCM; converting them again as WMA\n", (int)stale.size());
+		for (int index : stale)
+			Retry(index);
+	}
+
 	if (m_inFlight.valid() &&
 		m_inFlight.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
 	{
 		const JobResult result = m_inFlight.get();
 		m_convertingIndex = -1;
+
+		if (result.volumeCopy)
+		{
+			auto v = m_trackVolume.find(result.tableIndex);
+			if (!result.ok && result.error == kConvertOutOfMemory && m_inFlightJob.attempts < 2 &&
+				v != m_trackVolume.end() && v->second.gainDb == result.gainDb)
+			{
+				Job again = m_inFlightJob;
+				++again.attempts;
+				m_pending.push_back(again);
+				LogRepl("Track %d's volume copy ran out of memory; trying it again later\n", result.tableIndex);
+			}
+			else
+			{
+				++m_batchDone;
+				FinishVolumeJob(result);
+			}
+			StartNextJob();
+			FinishPackJobs();
+			if (!IsBusy() && m_batchTotal != 0)
+			{
+				m_batchTotal = 0;
+				m_batchDone = 0;
+			}
+			return;
+		}
 
 		// Out of memory is a moment, not a verdict: the song goes to the back of the queue
 		// and is tried again once the others are done and their buffers are gone.
@@ -762,7 +1032,7 @@ void BgmReplacementManager::Assign(int tableIndex, const std::string& mp3Path, c
 			assignment.enabled = prior->second.enabled;
 	}
 	assignment.pacPath = outDir + "/" + track->fileName;
-	assignment.relPath = std::string(kReplacementDir) + "/" + track->fileName;
+	assignment.relPath = RelDir(*track) + kReplacementDir + "/" + track->fileName;
 	assignment.state = BgmReplacementState::Converting;
 	m_assignments[tableIndex] = assignment;
 
@@ -826,7 +1096,7 @@ void BgmReplacementManager::SetGainDb(int tableIndex, float gainDb)
 	Assign(tableIndex, source);
 }
 
-void BgmReplacementManager::AssignFromVanilla(int tableIndex, int sourceTableIndex)
+void BgmReplacementManager::AssignFromVanilla(int tableIndex, int sourceTableIndex, const float* gainDb)
 {
 	if (!m_initialized)
 		return;
@@ -853,7 +1123,7 @@ void BgmReplacementManager::AssignFromVanilla(int tableIndex, int sourceTableInd
 		return;
 	}
 
-	Assign(tableIndex, GamePath(source->originalDir + "/" + source->fileName));
+	Assign(tableIndex, GamePath(source->originalDir + "/" + source->fileName), gainDb);
 }
 
 bool BgmReplacementManager::IsPacSource(int tableIndex) const
@@ -884,7 +1154,7 @@ void BgmReplacementManager::Unassign(int tableIndex)
 	// back out after we deleted it. A job already in flight can't be cancelled, but
 	// Update() drops results whose assignment has gone.
 	for (auto it2 = m_pending.begin(); it2 != m_pending.end(); )
-		it2 = (it2->tableIndex == tableIndex) ? m_pending.erase(it2) : it2 + 1;
+		it2 = (it2->tableIndex == tableIndex && !it2->volumeCopy) ? m_pending.erase(it2) : it2 + 1;
 
 	// Drop the converted file too, so removing a replacement really does leave the game
 	// folder as it was.
@@ -892,7 +1162,7 @@ void BgmReplacementManager::Unassign(int tableIndex)
 		DeleteFileA(it->second.pacPath.c_str());
 
 	LogRepl("Entry %d restored to \"%s\"\n", tableIndex,
-		m_original[tableIndex] ? m_original[tableIndex] : "(null)");
+		tableIndex < kEntryCount && m_original[tableIndex] ? m_original[tableIndex] : "(original)");
 
 	m_assignments.erase(it);
 	Save();
@@ -1009,16 +1279,35 @@ std::string BgmReplacementManager::GetActiveReplacementPlayPath(const std::strin
 		// BGM folder cannot be described by it. Those are menu/ending tracks the jukebox
 		// does not play, and answering with a path into the wrong folder would be worse
 		// than answering with nothing.
-		if (track.originalDir != kBgmDir)
+		if (RelDir(track) == "\x01")
 			return std::string();
 
+		// An override (Rebellion III standing in for Rebellion II) is what plays while it is
+		// set, the user's own replacement or not.
+		if (track.tableIndex < kEntryCount && !m_override[track.tableIndex].empty())
+		{
+			std::string path = m_override[track.tableIndex];
+			const size_t dot = path.rfind('.');
+			return dot == std::string::npos ? path : path.substr(0, dot);
+		}
+
+		// The song's own volume copy, when nothing stands in for it (or the replacement is
+		// switched off): what the table holds for it then.
+		auto volumeCopy = [&]() -> std::string {
+			auto v = m_trackVolume.find(track.tableIndex);
+			if (v == m_trackVolume.end() || !v->second.ready)
+				return std::string();
+			if (mustBeWhatTheGameLoaded && track.timing == BgmLoadTiming::GameRestart && !v->second.appliedBeforeBoot)
+				return std::string();
+			return RelDir(track) + kVolumeDir + "/" + Stem(track.fileName);
+		};
 		const auto it = m_assignments.find(track.tableIndex);
-		if (it == m_assignments.end() || it->second.state != BgmReplacementState::Active)
-			return std::string();
+		if (it == m_assignments.end() || it->second.state != BgmReplacementState::Active || !it->second.enabled)
+			return volumeCopy();
 		if (mustBeWhatTheGameLoaded && !IsLiveNow(track.tableIndex))
-			return std::string();
+			return volumeCopy();
 
-		return std::string(kReplacementDir) + "/" + track.baseName;
+		return RelDir(track) + kReplacementDir + "/" + Stem(track.fileName);
 	}
 	return std::string();
 }
@@ -1040,7 +1329,7 @@ BgmReplacementManager::GetActiveReplacements() const
 	{
 		// Same restriction as GetActiveReplacementPlayPath: the path is relative to kBgmDir,
 		// so a track shipped in the other folder cannot be described by one.
-		if (track.originalDir != kBgmDir)
+		if (RelDir(track) == "\x01")
 			continue;
 		const auto it = m_assignments.find(track.tableIndex);
 		if (it == m_assignments.end())
@@ -1059,7 +1348,7 @@ BgmReplacementManager::GetActiveReplacements() const
 		ActiveReplacement entry;
 		entry.tableIndex = track.tableIndex;
 		entry.baseName = track.baseName;
-		entry.relPathNoExt = std::string(kReplacementDir) + "/" + track.baseName;
+		entry.relPathNoExt = RelDir(track) + kReplacementDir + "/" + Stem(track.fileName);
 		entry.trackName = track.displayName;
 		entry.sourceName = GetSourceName(track.tableIndex);
 		result.push_back(std::move(entry));
@@ -1086,6 +1375,17 @@ unsigned int BgmReplacementManager::GetActiveSignature() const
 		// the row - the point is only that it does not disappear.
 		signature = (signature ^ static_cast<unsigned int>(entry.first)) * 16777619u;
 		signature = (signature ^ static_cast<unsigned int>(entry.second.state)) * 16777619u;
+	}
+	// A game song's volume copy made or made again (a new volume) is a change too: the screen
+	// playing that song takes it, and the Jukebox's lists point at it.
+	for (const auto& entry : m_trackVolume)
+	{
+		if (!entry.second.ready)
+			continue;
+		unsigned int bits = 0;
+		memcpy(&bits, &entry.second.builtDb, sizeof(bits));
+		signature = (signature ^ static_cast<unsigned int>(0x40000 + entry.first)) * 16777619u;
+		signature = (signature ^ bits) * 16777619u;
 	}
 	return signature;
 }
@@ -1120,20 +1420,20 @@ std::string BgmReplacementManager::GetOriginalPreviewPath(int tableIndex) const
 		return std::string();
 	// MusicManager's preview builds "data/Sound/BGM/<rel>.pac", so bgm_End tracks would
 	// need a different prefix than it supports; only offer BGM-folder originals.
-	if (track->originalDir != kBgmDir)
+	if (RelDir(*track) == "\x01")
 		return std::string();
-	return track->baseName;
+	return RelDir(*track) + Stem(track->fileName);
 }
 
 std::string BgmReplacementManager::GetReplacementPreviewPath(int tableIndex) const
 {
 	auto it = m_assignments.find(tableIndex);
 	const BgmReplaceableTrack* track = FindTrack(tableIndex);
-	if (it == m_assignments.end() || !track || track->originalDir != kBgmDir)
+	if (it == m_assignments.end() || !track || RelDir(*track) == "\x01")
 		return std::string();
 	if (!LooksLikeUsablePac(it->second.pacPath))
 		return std::string();
-	return std::string(kReplacementDir) + "/" + track->baseName;
+	return RelDir(*track) + kReplacementDir + "/" + Stem(track->fileName);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1195,6 +1495,13 @@ void BgmReplacementManager::Save()
 	file << "[Library]\n";
 	for (const std::string& song : m_library)
 		file << "song=" << song << "\n";
+
+	// Builds before 9.0 rewrite this file without sections they do not know: when this one is
+	// missing, the replacements were changed by such a build and the Jukebox takes them in.
+	file << "\n";
+	file << "# Written by Improvement Mod 9.0 or later (the Jukebox).\n";
+	file << "[Jukebox]\n";
+	file << "Written=1\n";
 }
 
 void BgmReplacementManager::Load()
@@ -1202,6 +1509,7 @@ void BgmReplacementManager::Load()
 	std::ifstream file(GamePath(kSettingsRelPath));
 	if (!file.is_open())
 		return;
+	m_fileLoaded = true;
 
 	std::string line;
 	std::string section;
@@ -1214,6 +1522,7 @@ void BgmReplacementManager::Load()
 		{
 			section = line.substr(1, line.size() - 2);
 			sawLibrary = sawLibrary || section == "Library";
+			m_stampSeen = m_stampSeen || section == "Jukebox";
 			continue;
 		}
 		if (section == "Library")
@@ -1268,7 +1577,7 @@ void BgmReplacementManager::Load()
 		Assignment assignment;
 		assignment.sourcePath = source;
 		assignment.pacPath = GamePath(track->originalDir + "/" + kReplacementDir + "/" + track->fileName);
-		assignment.relPath = std::string(kReplacementDir) + "/" + track->fileName;
+		assignment.relPath = RelDir(*track) + kReplacementDir + "/" + track->fileName;
 		assignment.state = BgmReplacementState::Missing;
 		m_assignments[track->tableIndex] = assignment;
 	}
@@ -1312,10 +1621,14 @@ int BgmReplacementManager::VanillaTrackForSource(const std::string& path) const
 {
 	if (!IsPacPath(path))
 		return -1;
+	// Either slash: a game file picked in a file dialog comes with backslashes, the mod's own
+	// with GamePath's forward ones (2026-12-15: such a source read as a song of the user's).
+	auto flat = [](std::string p) { std::replace(p.begin(), p.end(), '/', '\\'); return p; };
+	const std::string wanted = flat(path);
 	for (const auto& track : m_tracks)
 	{
 		if (!track.originalDir.empty() &&
-			_stricmp(GamePath(track.originalDir + "/" + track.fileName).c_str(), path.c_str()) == 0)
+			_stricmp(flat(GamePath(track.originalDir + "/" + track.fileName)).c_str(), wanted.c_str()) == 0)
 			return track.tableIndex;
 	}
 	return -1;
@@ -1378,13 +1691,13 @@ std::string BgmReplacementManager::AddVanillaToLibrary(int sourceTableIndex)
 	return path;
 }
 
-void BgmReplacementManager::AssignSong(int tableIndex, const std::string& path)
+void BgmReplacementManager::AssignSong(int tableIndex, const std::string& path, const float* gainDb)
 {
 	const int vanilla = VanillaTrackForSource(path);
 	if (vanilla >= 0)
-		AssignFromVanilla(tableIndex, vanilla);
+		AssignFromVanilla(tableIndex, vanilla, gainDb);
 	else
-		Assign(tableIndex, path);
+		Assign(tableIndex, path, gainDb);
 }
 
 int BgmReplacementManager::PruneLibrary(const std::vector<std::string>& keep)
@@ -1727,4 +2040,361 @@ bool BgmReplacementManager::ConsumePackMessage(std::string& message, bool& ok)
 	ok = m_packMessageOk;
 	m_hasPackMessage = false;
 	return true;
+}
+
+namespace
+{
+	int TableIndexOf(const std::vector<BgmReplaceableTrack>& tracks, const std::string& fileName)
+	{
+		for (const BgmReplaceableTrack& t : tracks)
+			if (_stricmp(t.fileName.c_str(), fileName.c_str()) == 0)
+				return t.tableIndex;
+		return -1;
+	}
+}
+
+bool BgmReplacementManager::SetOverride(const std::string& fileName, const std::string& relPath)
+{
+	const int index = TableIndexOf(m_tracks, fileName);
+	if (index < 0 || index >= kEntryCount)
+		return false;
+	if (m_override[index] == relPath)
+		return true;
+	m_override[index] = relPath;
+	for (int other : IndicesSharingFile(index))
+		WritePointer(other, m_override[index].c_str());
+	WritePointer(index, m_override[index].c_str());
+	LogRepl("Entry %d: override -> \"%s\"\n", index, relPath.c_str());
+	return true;
+}
+
+void BgmReplacementManager::ClearOverride(const std::string& fileName)
+{
+	const int index = TableIndexOf(m_tracks, fileName);
+	if (index < 0 || index >= kEntryCount || m_override[index].empty())
+		return;
+	// What applies normally goes back first, then the string the entry pointed at is freed
+	// (taken out of m_override first, so putting the entry back does not reassert it).
+	std::string old;
+	old.swap(m_override[index]);
+	if (m_assignments.count(index))
+		ApplyPointer(index);
+	else
+		RestorePointer(index);
+	old.clear();
+	LogRepl("Entry %d: override cleared\n", index);
+}
+
+std::string BgmReplacementManager::OverrideOf(const std::string& fileName) const
+{
+	const int index = TableIndexOf(m_tracks, fileName);
+	return index < 0 || index >= kEntryCount ? std::string() : m_override[index];
+}
+
+std::string BgmReplacementManager::CurrentTablePath(const std::string& fileName) const
+{
+	const int index = TableIndexOf(m_tracks, fileName);
+	if (index < 0 || index >= kEntryCount || !m_tableAddr) return std::string();
+	const char* p = *(const char**)(m_tableAddr + index * sizeof(char*));
+	return p ? std::string(p) : std::string();
+}
+
+bool BgmReplacementManager::HasOverride(const std::string& fileName) const
+{
+	const int index = TableIndexOf(m_tracks, fileName);
+	return index >= 0 && index < kEntryCount && !m_override[index].empty();
+}
+
+std::string BgmReplacementManager::RebellionIIIReplacementRelPath() const
+{
+	auto it = m_assignments.find(kRebellionIIIIndex);
+	if (it == m_assignments.end() || it->second.state != BgmReplacementState::Active || !it->second.enabled)
+		return std::string();
+	if (!LooksLikeUsablePac(it->second.pacPath))
+		return std::string();
+	return it->second.relPath;
+}
+
+// ---------------------------------------------------------------------------------------
+// A game song's own volume (2026-12-18)
+// ---------------------------------------------------------------------------------------
+
+namespace
+{
+	std::string GainFileOf(const std::string& pacPath)
+	{
+		const size_t dot = pacPath.rfind('.');
+		return (dot == std::string::npos ? pacPath : pacPath.substr(0, dot)) + ".gain";
+	}
+
+	bool ReadMadeGain(const std::string& gainPath, float& out)
+	{
+		std::ifstream in(gainPath);
+		double v = 0.0;
+		if (!(in >> v))
+			return false;
+		out = (float)v;
+		return true;
+	}
+}
+
+bool BgmReplacementManager::CanHaveTrackVolume(int tableIndex) const
+{
+	const BgmReplaceableTrack* track = m_initialized ? FindTrack(tableIndex) : nullptr;
+	// The copy is described relative to the BGM folder like a replacement: a track of the other
+	// folder (bgm_End) cannot be pointed at one.
+	return track && track->everUsed && !track->originalDir.empty() && RelDir(*track) != "\x01";
+}
+
+std::string BgmReplacementManager::VolumeCopyPath(const BgmReplaceableTrack& track) const
+{
+	return GamePath(track.originalDir + "/" + kVolumeDir + "/" + track.fileName);
+}
+
+float BgmReplacementManager::GetTrackVolume(int tableIndex) const
+{
+	auto it = m_trackVolume.find(tableIndex);
+	return it == m_trackVolume.end() ? 0.0f : it->second.gainDb;
+}
+
+bool BgmReplacementManager::IsTrackVolumeBuilding(int tableIndex) const
+{
+	auto it = m_trackVolume.find(tableIndex);
+	if (it == m_trackVolume.end())
+		return false;
+	if (it->second.waitingForSource)
+		return true;
+	if (m_inFlight.valid() && m_inFlightJob.volumeCopy && m_inFlightJob.tableIndex == tableIndex)
+		return true;
+	for (const Job& job : m_pending)
+		if (job.volumeCopy && job.tableIndex == tableIndex)
+			return true;
+	return false;
+}
+
+std::string BgmReplacementManager::TrackVolumeError(int tableIndex) const
+{
+	auto it = m_trackVolume.find(tableIndex);
+	return it == m_trackVolume.end() ? std::string() : it->second.error;
+}
+
+std::string BgmReplacementManager::TrackPlayPath(int tableIndex) const
+{
+	const BgmReplaceableTrack* track = FindTrack(tableIndex);
+	if (!track || track->originalDir.empty())
+		return std::string();
+	auto it = m_trackVolume.find(tableIndex);
+	if (it != m_trackVolume.end() && it->second.ready)
+		return VolumeCopyPath(*track);
+	return GamePath(track->originalDir + "/" + track->fileName);
+}
+
+std::string BgmReplacementManager::VolumeCopyRelNoExt(int tableIndex) const
+{
+	const BgmReplaceableTrack* track = FindTrack(tableIndex);
+	auto it = m_trackVolume.find(tableIndex);
+	if (!track || it == m_trackVolume.end() || !it->second.ready || RelDir(*track) == "\x01")
+		return std::string();
+	return RelDir(*track) + kVolumeDir + "/" + Stem(track->fileName);
+}
+
+void BgmReplacementManager::QueueVolumeCopy(int tableIndex)
+{
+	auto it = m_trackVolume.find(tableIndex);
+	const BgmReplaceableTrack* track = FindTrack(tableIndex);
+	if (it == m_trackVolume.end() || !track)
+		return;
+	// One copy per track in the queue: only the latest volume is worth making.
+	for (auto job = m_pending.begin(); job != m_pending.end(); )
+		job = (job->volumeCopy && job->tableIndex == tableIndex) ? m_pending.erase(job) : job + 1;
+	const std::string source = GamePath(track->originalDir + "/" + track->fileName);
+	if (!LooksLikeUsablePac(source))
+	{
+		// Rebellion III's own file is made the first time it is needed (RebellionIII::Prepare).
+		it->second.waitingForSource = true;
+		return;
+	}
+	it->second.waitingForSource = false;
+	CreateDirectoryA(GamePath(track->originalDir + "/" + kVolumeDir).c_str(), NULL);
+	Job job;
+	job.tableIndex = tableIndex;
+	job.volumeCopy = true;
+	job.mp3Path = source;
+	job.originalPac = source;   // its own sound bank (cue) is kept
+	job.outPac = VolumeCopyPath(*track);
+	job.gainDb = it->second.gainDb;
+	m_pending.push_back(job);
+	if (m_batchTotal == 0)
+		m_batchDone = 0;
+	++m_batchTotal;
+}
+
+void BgmReplacementManager::SetTrackVolume(int tableIndex, float gainDb)
+{
+	if (!CanHaveTrackVolume(tableIndex) || !(gainDb > -40.0f && gainDb < 40.0f))
+		return;
+	auto it = m_trackVolume.find(tableIndex);
+	if ((it == m_trackVolume.end() ? 0.0f : it->second.gainDb) == gainDb)
+		return;
+	const BgmReplaceableTrack& track = *FindTrack(tableIndex);
+
+	if (gainDb == 0.0f)
+	{
+		// Back to the shipped file: the table stops pointing at the copy before it goes.
+		it->second.ready = false;
+		if (tableIndex < kEntryCount)
+		{
+			if (!AssignmentHoldsEntry(tableIndex))
+				RestorePointer(tableIndex);
+			// An override at the copy (music sharing plays this side's own file of a song)
+			// would point at a file about to be deleted, and a missing file hangs the game's
+			// load: such an override plays the shipped file instead.
+			const std::string copyRel = m_volumeRel[tableIndex];
+			for (int i = 0; i < kEntryCount && !copyRel.empty(); ++i)
+				if (_stricmp(m_override[i].c_str(), copyRel.c_str()) == 0)
+				{
+					m_override[i] = RelDir(track) + track.fileName;
+					ReassertOverride(i);
+					LogRepl("Entry %d: override moved off the volume copy to \"%s\"\n", i, m_override[i].c_str());
+				}
+		}
+		for (auto job = m_pending.begin(); job != m_pending.end(); )
+			job = (job->volumeCopy && job->tableIndex == tableIndex) ? m_pending.erase(job) : job + 1;
+		m_trackVolume.erase(it);
+		const std::string pac = VolumeCopyPath(track);
+		DeleteFileA(pac.c_str());
+		DeleteFileA(GainFileOf(pac).c_str());
+		LogRepl("Track %d (%s): volume back to 0 dB, the shipped file plays\n", tableIndex, track.baseName.c_str());
+		return;
+	}
+
+	// The copy made at the old volume (if any) keeps playing until the new one replaces it:
+	// the converter writes a temporary file and moves it into place.
+	TrackVolume& v = m_trackVolume[tableIndex];
+	v.gainDb = gainDb;
+	v.error.clear();
+	LogRepl("Track %d (%s): volume %+.1f dB, making its copy\n", tableIndex, track.baseName.c_str(), gainDb);
+	QueueVolumeCopy(tableIndex);
+	StartNextJob();
+}
+
+void BgmReplacementManager::FinishVolumeJob(const JobResult& result)
+{
+	const int tableIndex = result.tableIndex;
+	const BgmReplaceableTrack* track = FindTrack(tableIndex);
+	if (!track)
+		return;
+	const std::string pac = VolumeCopyPath(*track);
+	auto it = m_trackVolume.find(tableIndex);
+	if (it == m_trackVolume.end())
+	{
+		// Set back to 0 dB while it was being made.
+		if (result.ok)
+		{
+			DeleteFileA(pac.c_str());
+			DeleteFileA(GainFileOf(pac).c_str());
+		}
+		LogRepl("Track %d's volume copy finished after its volume went back to 0 dB; removed\n", tableIndex);
+		return;
+	}
+	TrackVolume& v = it->second;
+	if (v.gainDb != result.gainDb)
+	{
+		LogRepl("Track %d's copy was made at %+.1f dB, it is %+.1f dB now: made again\n", tableIndex, result.gainDb, v.gainDb);
+		return;   // the newer one is queued
+	}
+	if (!result.ok)
+	{
+		v.error = result.error.empty() ? "Could not make the song at this volume" : result.error;
+		LogRepl("Track %d's volume copy FAILED: %s\n", tableIndex, v.error.c_str());
+		if (v.ready && !LooksLikeUsablePac(pac))
+		{
+			v.ready = false;
+			if (tableIndex < kEntryCount && !AssignmentHoldsEntry(tableIndex))
+				RestorePointer(tableIndex);
+		}
+		return;
+	}
+	{
+		std::ofstream out(GainFileOf(pac));
+		out << result.gainDb << "\n";
+	}
+	v.ready = true;
+	v.builtDb = result.gainDb;
+	v.error.clear();
+	// The same text every time: a string the table may be pointing at is never rewritten.
+	if (m_volumeRel[tableIndex].empty())
+		m_volumeRel[tableIndex] = RelDir(*track) + kVolumeDir + "/" + track->fileName;
+	if (tableIndex < kEntryCount && !AssignmentHoldsEntry(tableIndex))
+		RestorePointer(tableIndex);
+	LogRepl("Track %d (%s) plays at %+.1f dB: \"%s\"\n", tableIndex, track->baseName.c_str(), result.gainDb, m_volumeRel[tableIndex].c_str());
+}
+
+void BgmReplacementManager::LoadTrackVolumes()
+{
+	// The Jukebox keeps every CD's volume in music_preferences.ini [CustomTrackVolume]; a game
+	// song's is "ost:<its file name>". Read here, before MusicManager exists, because the copies
+	// must be in the table before the game's boot loads character select's song.
+	std::ifstream file(GamePath("BBCF_IM/music_preferences.ini"));
+	if (!file.is_open())
+		return;
+	std::string line, section;
+	int ready = 0, queued = 0;
+	while (std::getline(file, line))
+	{
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+		if (line.empty() || line[0] == ';' || line[0] == '#')
+			continue;
+		if (line.front() == '[' && line.back() == ']')
+		{
+			section = line.substr(1, line.size() - 2);
+			continue;
+		}
+		if (section != "CustomTrackVolume" || line.compare(0, 4, "ost:") != 0)
+			continue;
+		const size_t eq = line.find('=');
+		if (eq == std::string::npos)
+			continue;
+		const std::string name = line.substr(4, eq - 4);
+		const float db = (float)atof(line.c_str() + eq + 1);
+		if (db == 0.0f || !(db > -40.0f && db < 40.0f))
+			continue;
+		const BgmReplaceableTrack* track = nullptr;
+		for (const auto& t : m_tracks)
+			if (_stricmp(t.baseName.c_str(), name.c_str()) == 0) { track = &t; break; }
+		if (!track || !CanHaveTrackVolume(track->tableIndex))
+			continue;
+		const int index = track->tableIndex;
+		TrackVolume& v = m_trackVolume[index];
+		v.gainDb = db;
+		const std::string pac = VolumeCopyPath(*track);
+		float made = 0.0f;
+		if (LooksLikeUsablePac(pac) && ReadMadeGain(GainFileOf(pac), made) && std::fabs(made - db) < 0.005f)
+		{
+			v.ready = true;
+			v.builtDb = db;
+			v.appliedBeforeBoot = m_applyingSavedAtStartup;
+			m_volumeRel[index] = RelDir(*track) + kVolumeDir + "/" + track->fileName;
+			if (index < kEntryCount)
+				RestorePointer(index);
+			++ready;
+			// A boost made before only part of one was baked (BakeRoomDb, 2026-12-20): made again
+			// (the copy in place plays until then), so the rest can be played on top.
+			float room = 0.0f;
+			if (db > 0.0f && !FindBakeRoom(GamePath(track->originalDir + "/" + track->fileName), room))
+			{
+				LogRepl("Track %d (%s) was made at %+.1f dB before boosts were split: made again\n", index, track->baseName.c_str(), db);
+				QueueVolumeCopy(index);
+				++queued;
+			}
+		}
+		else
+		{
+			QueueVolumeCopy(index);   // started by the first Update, not during the game's boot
+			++queued;
+		}
+	}
+	if (ready || queued)
+		LogRepl("Game songs with a volume of their own: %d in place, %d to make\n", ready, queued);
 }

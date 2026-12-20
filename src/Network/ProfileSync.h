@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // The network-entry profile sync, rewritten.
 //
@@ -59,4 +61,62 @@ namespace ProfileSync
 	void CancelSnapshotRestore();
 	// The version a restore is scheduled from, or empty.
 	std::string PendingSnapshotRestore();
+
+	// ---- Wiped / rolled-back profile check ----
+	//
+	// Every successful download is compared with the local backup (the last profile the server
+	// confirmed). Match and win counts and a few other values in the profile can only grow, so
+	// any of them coming back lower means the server handed back a wiped or rolled-back
+	// profile. The sync then holds on its "connecting" screen and the player is asked: restore
+	// one of the last good copies (uploaded through the game's own upload) or keep what the
+	// server sent (nothing uploaded). The suspicious download never replaces a backup. Each
+	// incident is asked about once. Detection only reads memory and local files.
+
+	enum RollbackCounter
+	{
+		Counter_RankedMatches,
+		Counter_RankedWins,
+		Counter_PlayerMatches,
+		Counter_PlayerWins,
+		Counter_OtherMatches,
+		Counter_OtherWins,
+		Counter_BestCharStreak,
+		Counter_PerCharacterCount,
+		// global only
+		Counter_RankedScore = Counter_PerCharacterCount,
+		Counter_BestStreak,
+		Counter_Count,
+	};
+
+	struct RollbackDrop
+	{
+		int character = -1;   // -1: the whole profile (a total, or a global value)
+		int counter = 0;      // RollbackCounter
+		uint64_t before = 0;  // in the backup
+		uint64_t after = 0;   // in what the server sent
+	};
+
+	struct RollbackBackup
+	{
+		std::string when;      // local date and time it was saved, "2026-12-15 21:04"
+		uint64_t rankedMatches = 0;
+		uint64_t playerMatches = 0;
+		bool newest = false;
+	};
+
+	struct RollbackQuestion
+	{
+		std::vector<RollbackDrop> drops;      // totals first, then per character, biggest first
+		std::vector<RollbackBackup> backups;  // newest first; all of them hold more than the download
+		std::string referenceWhen;            // when the backup it was compared with was saved
+		int serial = 0;                       // a new number for every new question
+		bool test = false;                    // dev preview: answering changes nothing
+	};
+
+	// The question the overlay should show, if one is waiting.
+	bool PendingRollbackQuestion(RollbackQuestion* out);
+	// The player's answer: index into backups to restore, or -1 to keep the server's profile.
+	void AnswerRollback(int backup);
+	// Localized name of a counter ("ranked matches").
+	std::string RollbackCounterName(int counter);
 }

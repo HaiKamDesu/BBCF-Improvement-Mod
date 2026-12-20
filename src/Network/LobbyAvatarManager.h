@@ -66,6 +66,22 @@ public:
 	// source as well so the game's next rebuild does not undo it.
 	void OnUserEdited();
 
+	// For the Online page's avatar maker (2026-12-16).
+	//
+	// InNetworkMode: the game has built the player's network profile, so the avatar is live.
+	// Shown: in network mode the avatar the game has on now (the blob); before that, the set
+	// that will be put on at the next connect (settings.ini), or all zeros when there is none.
+	bool InNetworkMode() const { return BlobReady(); }
+	LobbyAvatarSource::Values Shown() const;
+
+	// The user picked a whole set. In network mode this is exactly the edit the old sliders
+	// made -- the four blob fields, resealed at once, then OnUserEdited() takes it through to
+	// the source and the remembered set -- so it adds no blob write of its own kind: one per
+	// click, never on a timer. Before network mode there is nothing in the game to write: the
+	// set is remembered (settings.ini), and the apply phase puts it on at the next connect when
+	// RememberLobbyAvatar is on. Out-of-range sets are refused.
+	void Choose(const LobbyAvatarSource::Values& values);
+
 private:
 	LobbyAvatarManager() = default;
 

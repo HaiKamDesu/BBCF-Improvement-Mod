@@ -60,15 +60,14 @@ namespace
 		return -1;
 	}
 
-	// The current sprite name is packed into an int64, so it carries at most 8 characters -
-	// 'rod202_03' arrives as 'rod202_0'. Enough to identify the animation alongside the box counts.
-	std::string SpriteName(int64_t packed)
+	// The current sprite name (CharData+0x1338, char[32]), with anything unprintable shown as '?'.
+	std::string SpriteName(const char* name)
 	{
-		char buf[9] = {};
-		memcpy(buf, &packed, 8);
-		for (int i = 0; i < 8; i++)
+		char buf[33] = {};
+		memcpy(buf, name, 32);
+		for (int i = 0; i < 32 && buf[i]; i++)
 		{
-			if (buf[i] != '\0' && (buf[i] < 0x20 || buf[i] > 0x7E))
+			if (buf[i] < 0x20 || buf[i] > 0x7E)
 			{
 				buf[i] = '?';
 			}

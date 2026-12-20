@@ -3,11 +3,24 @@
 #include "Core/interfaces.h"
 #include "Game/gamestates.h"
 #include "Game/CharData.h"
+#include "Core/Settings.h"
+
+namespace
+{
+    // Only the three intervals the Replay Extras radios offer; a hand-edited ini value is
+    // snapped to the nearest so the radios always show which one is in use.
+    int SanitizeRewindInterval(int frames)
+    {
+        if (frames < 120) return 60;
+        if (frames < 360) return 180;
+        return 540;
+    }
+}
 
 ReplayRewind::ReplayRewind() {
     rec = false;
     FIRST_CHECKPOINT_FRAME = 0;
-    FRAME_STEP = 540;
+    FRAME_STEP = SanitizeRewindInterval(Settings::settingsIni.replayRewindIntervalFrames);
     playing = false;
     curr_frame = 0;
     prev_frame;
@@ -97,6 +110,10 @@ void ReplayRewind::OnUpdate() {
         return;
     }
 
+
+    // Follows the setting, so a change from the Settings window applies too, and the value
+    // read here is the one saved last boot even if this object was built before the ini.
+    FRAME_STEP = SanitizeRewindInterval(Settings::settingsIni.replayRewindIntervalFrames);
 
     auto bbcf_base_adress = GetBbcfBaseAdress();
     char* ptr_replay_theater_current_frame = bbcf_base_adress + 0x11C0348;
@@ -225,14 +242,27 @@ void ReplayRewind::OnUpdate() {
 
                 //Here is where the recording is done on the appropriate frames
                 if (rec && *g_gameVals.pGameMode == GameMode_ReplayTheater) {
-                    auto save = true;
-                    for (auto saved_frame : frame_checkpoints) {
-                        if (curr_frame == saved_frame) {
-                            save = false;
+                    // Save once the playhead has crossed into a new FRAME_STEP bucket that has
+                    // no checkpoint yet. This used to be "(frame - first) % FRAME_STEP == 0",
+                    // but this runs once per rendered frame, and at 2x/4x replay speed the
+                    // frame counter moves several frames per call: whenever it was on the
+                    // wrong parity it stepped over every multiple, so checkpoints came half
+                    // (or a quarter) as often in game time - "still every N seconds" of real
+                    // time at 2x. Checking the newest checkpoint at or before the playhead
+                    // also keeps a rewind from re-saving points that already exist
+                    // (one checkpoint per bucket, wherever in the bucket it landed).
+                    auto save = FRAME_STEP > 0 && curr_frame >= FIRST_CHECKPOINT_FRAME;
+                    if (save) {
+                        const long long bucket = (curr_frame - FIRST_CHECKPOINT_FRAME) / FRAME_STEP;
+                        for (auto saved_frame : frame_checkpoints) {
+                            const long long savedOffset = (long long)saved_frame - FIRST_CHECKPOINT_FRAME;
+                            if (savedOffset >= 0 && savedOffset / FRAME_STEP == bucket) {
+                                save = false;
+                                break;
+                            }
                         }
                     }
-                    if (((curr_frame - FIRST_CHECKPOINT_FRAME == 0) || (curr_frame - FIRST_CHECKPOINT_FRAME) % FRAME_STEP == 0)
-                        && save == true) {
+                    if (save) {
 
                         snap_apparatus_replay_rewind->save_snapshot(0);
                         frame_checkpoints.push_back(*g_gameVals.pFrameCount);
@@ -253,6 +283,9 @@ void ReplayRewind::rewind_to_nearest() {
     if (pos != -1) {
         auto bbcf_base_adress = GetBbcfBaseAdress();
         snap_apparatus_replay_rewind->load_snapshot_index(pos);
+        // A frame step taken before the rewind would otherwise play the replay on to the
+        // frame it was aimed at; a frozen replay stays frozen on the checkpoint instead.
+        g_gameVals.framesToReach = 0;
 
         //starts the replay
         char* replay_theather_speed = bbcf_base_adress + 0x11C0350;

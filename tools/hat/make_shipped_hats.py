@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""The hats the mod ships (src/Game/HatShipped_<tag>.inc), from the hat editor's placements.
+
+Release builds draw the in-game hats only from this table (developer builds let a local
+BBCF_IM\\HatPlacements\\<tag>.txt override it). One row per sprite whose hat was reviewed and
+accepted ("done" lines): its skeleton, and the rectangle the game draws the sprite's first jonbin
+chunk in (sprite space, cut down to the part of the image the HIP stores). HatRenderer finds that
+chunk among the game's draw commands to follow the sprite offset (Kokonoe's 5C) and to place the
+hat on the character select's picture of her. "hidden" sprites (no head) and everything not
+reviewed get no row: no hat.
+
+Refresh after editing hats in the editor (developer build):
+
+    cp "<BBCF>/BBCF_IM/HatPlacements/kk.txt" resource/hats/kk.txt
+    python3 tools/hat/make_shipped_hats.py "<BBCF>/data/Char" kk
+
+Formats: tools/hat/make_hat_anchors.py (the same readers).
+"""
+import os, struct, sys, zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
+
+
+def entries(d):
+    if d[:8] == b'DFASFPAC':
+        cs = struct.unpack_from('<I', d, 12)[0]
+        d = zlib.decompress(d[16:16 + cs])
+    if d[:4] != b'FPAC':
+        return []
+    ds = struct.unpack_from('<I', d, 4)[0]
+    n = struct.unpack_from('<I', d, 12)[0]
+    nl = struct.unpack_from('<I', d, 0x14)[0]
+    st = (ds - 0x20) // n if n else 0
+    out = []
+    for i in range(n):
+        o = 0x20 + i * st
+        name = d[o:o + nl].split(b'\0')[0].decode('latin1')
+        _, off, size = struct.unpack_from('<III', d, o + nl)
+        out.append((name, d[ds + off:ds + off + size]))
+    return out
+
+
+def files(path):
+    """Every file in the archive, nested archives opened."""
+    out = {}
+    stack = [open(path, 'rb').read()]
+    while stack:
+        for name, data in entries(stack.pop()):
+            inner = entries(data)
+            if inner and name.endswith('.pac'):
+                stack.append(data)
+            else:
+                out[name] = data
+    return out
+
+
+def hip_stored(b):
+    """(canvas x, y, w, h) of the part of the canvas the HIP stores."""
+    if b[:4] != b'HIP\0':
+        return None
+    cw, ch = struct.unpack_from('<II', b, 0x10)
+    if b[0x1C] == 0x20:
+        w, h, x, y = struct.unpack_from('<4I', b, 0x20)
+        return x, y, w, h
+    return 0, 0, cw, ch
+
+
+def first_chunk(jonbin, hips):
+    """HatSprites::Compose's first chunk rectangle: its destination, cut to the stored image."""
+    image_count = struct.unpack_from('<H', jonbin, 4)[0]
+    images = [jonbin[6 + i * 32:6 + (i + 1) * 32].split(b'\0')[0].decode('latin1') for i in range(image_count)]
+    pos = 6 + image_count * 32
+    chunk_count = struct.unpack_from('<I', jonbin, pos + 3)[0]
+    p = pos + 93
+    for i in range(chunk_count):
+        v = struct.unpack_from('<8f', jonbin, p + i * 0x50)
+        image = struct.unpack_from('<I', jonbin, p + i * 0x50 + 32 + 7 * 4)[0]
+        if round(v[2]) <= 0 or round(v[3]) <= 0 or round(v[6]) == 0 or round(v[7]) == 0 or not images:
+            continue
+        name = images[image] if image < len(images) else images[0]
+        name = name.rsplit('.', 1)[0]
+        stored = hips.get(name)
+        if not stored:
+            continue
+        x, y, w, h = stored
+        kx, ky = v[6] / v[2], v[7] / v[3]
+        ax = v[4] + (max(x, v[0]) - v[0]) * kx
+        bx = v[4] + (min(x + w, v[0] + v[2]) - v[0]) * kx
+        ay = v[5] + (max(y, v[1]) - v[1]) * ky
+        by = v[5] + (min(y + h, v[1] + v[3]) - v[1]) * ky
+        # Where the image's canvas (0, 0) lands in sprite space: the character select draws the
+        # whole image (char_select_dot.pac holds the same HIPs), so its hat goes through this.
+        # Only meaningful for a chunk drawn at its own size (kx = ky = 1).
+        canvas = (v[4] - v[0], v[5] - v[1], v[2], v[3]) if abs(kx - 1) < 1e-4 and abs(ky - 1) < 1e-4 else (0.0,) * 4
+        return (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)) + canvas
+    return None
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    char_dir, tag = sys.argv[1], sys.argv[2]
+    placements = os.path.join(REPO, 'resource', 'hats', tag + '.txt')
+    done = {}
+    for line in open(placements, encoding='utf-8'):
+        f = line.split()
+        if len(f) >= 10 and f[1] == 'done':
+            done[f[0]] = [float(x) for x in f[2:10]]
+    jonbins = {n[:-7]: d for n, d in files(os.path.join(char_dir, 'char_%s_col.pac' % tag)).items() if n.endswith('.jonbin')}
+    hips = {}
+    for kind in ('img', 'vri'):
+        for n, d in files(os.path.join(char_dir, 'char_%s_%s.pac' % (tag, kind))).items():
+            s = hip_stored(d)
+            if s:
+                hips[n.rsplit('.', 1)[0]] = s
+    out = os.path.join(REPO, 'src', 'Game', 'HatShipped_%s.inc' % tag)
+    missing = 0
+    with open(out, 'w', encoding='utf-8', newline='\n') as o:
+        o.write('// Generated by tools/hat/make_shipped_hats.py from resource/hats/%s.txt and the game\'s\n' % tag)
+        o.write('// char_%s_*.pac. Do not edit by hand. sprite, brimL, brimR, curve, tip (x, y), first chunk\n' % tag)
+        o.write('// x0, y0, x1, y1, where its image\'s canvas origin lands (x, y), its source width and height\n')
+        o.write('// (sprite space, pixels, y down; all 0 = not found).\n')
+        for name in sorted(done):
+            j = jonbins.get(name)
+            rect = first_chunk(j, hips) if j else None
+            if not rect:
+                missing += 1
+                rect = (0.0,) * 8
+            vals = done[name] + list(rect)
+            o.write('{ "%s", %s },\n' % (name, ', '.join('%.2ff' % v for v in vals)))
+    print('%s: %d hats, %d without a chunk rectangle -> %s' % (tag, len(done), missing, out))
+
+
+if __name__ == '__main__':
+    main()

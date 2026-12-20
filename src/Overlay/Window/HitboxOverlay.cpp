@@ -1,4 +1,5 @@
 #include "HitboxOverlay.h"
+#include "D3D9EXWrapper/ScreenScaling.h"
 
 #include "Core/interfaces.h"
 #include "Game/gamestates.h"
@@ -71,14 +72,18 @@ namespace
 // it needs a game call, and only applies to Astral Heats, where over-drawing a box is harmless.
 bool HitboxOverlay::CanEntityHit(const CharData* entity)
 {
-	if (ReadField<unsigned char>(entity, kOffsetExemptFlag) != 0
-		&& (ReadField<unsigned int>(entity, kOffsetExemptMask) & 0x4000000) != 0)
+	// Hits used against the cap for this attack. Equal means the attack is spent.
+	if (ReadField<int>(entity, kOffsetHitsUsed) >= ReadField<int>(entity, kOffsetHitsAllowed))
 	{
 		return false;
 	}
+	return IsAttackSwitchedOn(entity);
+}
 
-	// Hits used against the cap for this attack. Equal means the attack is spent.
-	if (ReadField<int>(entity, kOffsetHitsUsed) >= ReadField<int>(entity, kOffsetHitsAllowed))
+bool HitboxOverlay::IsAttackSwitchedOn(const CharData* entity)
+{
+	if (ReadField<unsigned char>(entity, kOffsetExemptFlag) != 0
+		&& (ReadField<unsigned int>(entity, kOffsetExemptMask) & 0x4000000) != 0)
 	{
 		return false;
 	}
@@ -271,20 +276,30 @@ ImVec2 HitboxOverlay::RotatePoint(ImVec2 center, float angleInRad, ImVec2 point)
 }
 
 void HitboxOverlay::fixAspectRatio(ImVec2& point)
-{	
+{
+	// Positions come out in the game's own resolution. When the mod places the picture in a
+	// window-sized backbuffer (ScreenScaling), that resolution is not the display size: the game's
+	// Keep Aspect Ratio box is worked out in it, then moved onto where the picture is.
+	float w = io.DisplaySize.x, h = io.DisplaySize.y;
+	const bool placed = ScreenScaling::GameSize(w, h);
+	const float ratio = w / h;
+	const float aspectRatio = 5.0f / 3.0f;   // what the game's Keep Aspect Ratio keeps
 	if (*this->aspectRatioAddress == 1) {
-		if (displayRatio > aspectRatio) {
-			float scaling = (io.DisplaySize.x / (io.DisplaySize.y * aspectRatio));
-			float offset = (io.DisplaySize.x - io.DisplaySize.y * aspectRatio) / 2;
+		if (ratio > aspectRatio) {
+			float scaling = (w / (h * aspectRatio));
+			float offset = (w - h * aspectRatio) / 2;
 
 			point.x = point.x / scaling + offset;
 		}
-		else if (displayRatio < aspectRatio) {
-			float scaling = (io.DisplaySize.y / (io.DisplaySize.x / aspectRatio));
-			float offset = (io.DisplaySize.y - io.DisplaySize.x / aspectRatio) / 2;
+		else if (ratio < aspectRatio) {
+			float scaling = (h / (w / aspectRatio));
+			float offset = (h - w / aspectRatio) / 2;
 
 			point.y = point.y / scaling + offset;
 		}
+	}
+	if (placed) {
+		ScreenScaling::MapToScreen(point.x, point.y);
 	}
 }
 
@@ -540,16 +555,6 @@ void HitboxOverlay::DrawCollisionAreas(const CharData* charObj, const ImVec2 pla
 float& HitboxOverlay::GetScale()
 {
 	return m_scale;
-}
-
-void HitboxOverlay::DrawRectThicknessSlider()
-{
-	ImGui::SliderFloat("Border thickness", &m_rectThickness, 0.0f, 5.0f, "%.1f");
-}
-
-void HitboxOverlay::DrawRectFillTransparencySlider()
-{
-	ImGui::SliderFloat("Fill transparency", &m_rectFillTransparency, 0.0f, 1.0f, "%.2f");
 }
 
 void HitboxOverlay::RenderLine(const ImVec2& from, const ImVec2& to, uint32_t color, float thickness)

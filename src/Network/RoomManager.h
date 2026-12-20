@@ -18,7 +18,8 @@ struct IMPlayer
 	// From the ModVersionInfo in their acknowledge (8.9.2+). Empty/0 for an older build,
 	// which sends an empty acknowledge.
 	std::string modVersion;
-	uint16_t modCaps = 0;
+	uint16_t modCaps = 0;     // kModCap_* (8.9.2+ meanings only, kModCap_LegacyMask)
+	uint32_t features = 0;    // ModFeature_*: the feature tags their acknowledge listed (9.0+)
 	bool versionKnown = false;
 
 	IMPlayer() : roomMemberIndex(-1), matchPlayerIndex(-1)
@@ -34,7 +35,7 @@ struct IMPlayer
 	IMPlayer(IMPlayer other, int matchPlayerIndex)
 		: roomMemberIndex(other.roomMemberIndex), steamID(other.steamID),
 		steamName(other.steamName), matchPlayerIndex(matchPlayerIndex),
-		modVersion(other.modVersion), modCaps(other.modCaps), versionKnown(other.versionKnown)
+		modVersion(other.modVersion), modCaps(other.modCaps), features(other.features), versionKnown(other.versionKnown)
 	{
 	}
 };
@@ -48,9 +49,19 @@ public:
 	void SendAcknowledge(Packet* packet);
 	void AcceptAcknowledge(Packet* packet);
 	void JoinRoom(Room* pRoom);
+	// Every frame: members in our room table who have not answered as mod users get an announce of
+	// their own, so discovery no longer rests on one message per join (dedlad, 2026-11-21).
+	void OnUpdate();
+	// Match init: an opponent we still know nothing about is announced to right away.
+	void ReannounceToUnknownOpponents();
 	bool IsRoomFunctional() const;
 	void SendPacketToSameMatchIMPlayers(Packet* packet);
 	void SendPacketToSameMatchIMPlayersNonSpectator(Packet* packet);
+	// To the other mod users in this match (spectators too) whose acknowledge listed `feature`.
+	void SendPacketToSameMatchIMPlayersWithFeature(Packet* packet, uint32_t feature);
+	// This build's acknowledge: the 8.9.2+ caps and the 9.0+ feature tags it advertises.
+	static uint16_t ThisBuildModCaps();
+	static uint32_t ThisBuildFeatures();
 	bool IsPacketFromSameRoom(Packet* packet) const;
 	bool IsPacketFromSameMatchNonSpectator(Packet* packet) const;
 	bool IsThisPlayerSpectator() const;
@@ -81,7 +92,32 @@ public:
 	bool ChangeRematchAmnt(signed int new_amnt);
 
 private:
+	// The features this side last advertised: every acknowledge sends these and this side's own
+	// entry holds them. Set at JoinRoom; a setting change is picked up by SyncOwnFeatures, only
+	// outside the versus screen and the match, and re-sent to every mod user in the room.
+	uint32_t m_joinFeatures = 0;
+	// A peer's ModFeature_BurstDesyncFix that changed by a re-acknowledge while this side was in
+	// a match: held here per room slot until the match ends, so both sides hash one way for the
+	// whole match. -1 = nothing pending.
+	struct PendingFeature
+	{
+		uint64_t steamId = 0;
+		int burstDesyncFix = -1;
+	};
+	PendingFeature m_pendingFeature[MAX_PLAYERS_IN_ROOM];
+	void SyncOwnFeatures();
+	void ApplyPendingFeatures();
 	void SendAnnounce();
+	void SendAnnounceTo(uint64_t steamId, int memberIndex, const char* why);
+	// Per room-table slot: whom it holds, how many extra announces they got, when the next may go.
+	struct Discovery
+	{
+		uint64_t steamId = 0;
+		int sent = 0;
+		unsigned long long nextMs = 0;
+	};
+	Discovery m_discovery[MAX_PLAYERS_IN_ROOM];
+	void OnIMPlayerAdded(uint64_t steamId, bool wasKnown);
 	void SendAcknowledgeTo(const CSteamID& to, bool replyWanted);
 	static void ApplyModVersionInfo(const Packet* packet, IMPlayer* player);
 	void AddIMPlayerToRoom(const IMPlayer& player);

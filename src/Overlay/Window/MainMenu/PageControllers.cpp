@@ -2,6 +2,7 @@
 
 #include "Core/Localization.h"
 #include "Overlay/imgui_utils.h"
+#include "Overlay/Widget/LabUi.h"
 #include "Overlay/Window/ControllerSettings/ControllerSettingsSection.h"
 
 #include "imgui.h"
@@ -15,6 +16,7 @@ namespace MainMenu
 	{
 		(void)ctx;
 
+		LabUi::Scope look;
 		Anchor(Controllers_Setup);
 		ControllerSettings::DrawSection();
 	}

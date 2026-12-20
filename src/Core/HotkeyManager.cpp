@@ -100,6 +100,9 @@ namespace
 		float heldSeconds = 0.0f;
 		bool repeated = false;
 		int claimedAt = -100; // g_updateCount of the last Claim()
+		// The same key read with whatever modifiers happen to be held (WasPressedAnyModifiers).
+		bool looseDown = false;
+		bool loosePrevDown = false;
 	};
 
 	ActionState g_actions[HotkeyManager::Hotkey_Count];
@@ -219,6 +222,30 @@ namespace
 		if (binding.virtualKey != VK_MENU && altHeld != binding.alt)
 			return false;
 
+		return true;
+	}
+
+	// The binding's key held with any modifiers at all, unless those modifiers make it some
+	// other action's binding (a plain "C" next to a Ctrl+C one: Ctrl+C stays the other's).
+	// For a key that must get the player out of something even while they hold Shift or Alt
+	// as a game button (the freeze key's unpause).
+	bool IsBindingHeldAnyModifiers(const HotkeyBinding& binding, int self)
+	{
+		if (binding.source != HotkeyBinding::Source_Keyboard)
+			return IsBindingHeld(binding);
+		if (binding.virtualKey == 0 || !IsKeyHeld(binding.virtualKey))
+			return false;
+		// Extra modifiers are fine; the binding's own still have to be down.
+		if ((binding.ctrl && !IsKeyHeld(VK_CONTROL)) || (binding.shift && !IsKeyHeld(VK_SHIFT)) ||
+			(binding.alt && !IsKeyHeld(VK_MENU)))
+			return false;
+		for (int i = 0; i < HotkeyManager::Hotkey_Count; ++i)
+		{
+			const HotkeyBinding& other = g_actions[i].binding;
+			if (i != self && other.source == HotkeyBinding::Source_Keyboard &&
+				other.virtualKey == binding.virtualKey && IsBindingHeld(other))
+				return false;
+		}
 		return true;
 	}
 
@@ -461,12 +488,14 @@ void HotkeyManager::Update()
 	{
 		ActionState& state = g_actions[i];
 		const bool held = IsBindingHeld(state.binding);
+		const bool looseHeld = IsBindingHeldAnyModifiers(state.binding, i);
 
 		if (state.suppressedUntilRelease)
 		{
-			if (held)
+			if (held || looseHeld)
 			{
 				state.prevDown = state.down = false;
+				state.loosePrevDown = state.looseDown = false;
 				continue;
 			}
 			state.suppressedUntilRelease = false;
@@ -484,6 +513,8 @@ void HotkeyManager::Update()
 
 		state.prevDown = state.down;
 		state.down = held && !gated;
+		state.loosePrevDown = state.looseDown;
+		state.looseDown = looseHeld && !gated;
 
 		state.repeated = false;
 		if (!state.down)
@@ -511,6 +542,14 @@ bool HotkeyManager::WasPressed(Action action)
 		return false;
 	const ActionState& state = g_actions[action];
 	return state.down && !state.prevDown;
+}
+
+bool HotkeyManager::WasPressedAnyModifiers(Action action)
+{
+	if (action < 0 || action >= Hotkey_Count)
+		return false;
+	const ActionState& state = g_actions[action];
+	return state.looseDown && !state.loosePrevDown;
 }
 
 bool HotkeyManager::WasPressedOrRepeated(Action action)

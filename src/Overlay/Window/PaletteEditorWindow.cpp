@@ -1,5 +1,9 @@
 #include "PaletteEditorWindow.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Seasonal.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <initializer_list>
 
@@ -72,6 +76,38 @@ namespace
 		buf->appendf("[%s][Layout]\n", handler->TypeName);
 		buf->appendf("PickerWidth=%.0f\n", g_pickerWidth);
 		buf->appendf("PickerHeight=%.0f\n\n", g_pickerHeight);
+	}
+
+	// One row of a small menu in the mod's look: an icon, the label, the row lit on hover,
+	// faint when it cannot be used. Returns true when clicked.
+	bool MenuRow(const char* id, LabUi::Icon icon, ImU32 iconColour, const char* label, bool enabled)
+	{
+		const float em = LabUi::Em();
+		const float h = ImGui::GetFrameHeight();
+		const float w = (std::max)(ImGui::GetContentRegionAvail().x,
+			10.0f * em + 16.0f * em + 8.0f * em + ImGui::CalcTextSize(label).x + 14.0f * em);
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		if (!enabled) { ImGui::BeginDisabled(); }
+		const bool pressed = ImGui::InvisibleButton(id, ImVec2(w, h));
+		if (!enabled) { ImGui::EndDisabled(); }
+		const bool hovered = enabled && ImGui::IsItemHovered();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		if (hovered)
+			draw->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), LabUi::RowHover(), 5.0f * em);
+		LabUi::DrawIcon(draw, icon, ImVec2(pos.x + 10.0f * em + 8.0f * em, pos.y + h * 0.5f), 14.0f * em,
+			enabled ? iconColour : LabUi::Faint(0.6f));
+		draw->AddText(ImVec2(pos.x + 10.0f * em + 16.0f * em + 8.0f * em, pos.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
+			enabled ? LabUi::Text() : LabUi::Faint(), label);
+		return pressed && enabled;
+	}
+
+	// A small label on a pill, top-left corner at `corner` (the "Online" mark on a picker tile).
+	void PillAt(ImDrawList* draw, const ImVec2& corner, const char* text, ImU32 colour)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 size = ImGui::CalcTextSize(text);
+		draw->AddRectFilled(corner, ImVec2(corner.x + size.x + 10.0f * em, corner.y + size.y + 4.0f * em), LabUi::Panel(0.90f), 4.0f * em);
+		draw->AddText(ImVec2(corner.x + 5.0f * em, corner.y + 2.0f * em), colour, text);
 	}
 }
 
@@ -260,18 +296,36 @@ void PaletteEditorWindow::ShowAllPaletteSelections(const std::string& windowID)
 	const std::string p1PopupID = "select1-1" + windowID;
 	const std::string p2PopupID = "select2-1" + windowID;
 
+	// Dev preview: this player's side as usual, the other side's cell greyed out. The real
+	// other-player cell reads the room's match players, and a preview has no room.
+	if (m_previewOnlineSide >= 0)
+	{
+		auto cell = [&](int side, Player& player, const char* text, const char* popupId) {
+			if (m_sideHeader) m_sideHeader(side);
+			ImGui::BeginDisabled(m_previewOnlineSide != side);
+			ShowPaletteSelectButton(player, text, popupId);
+			ImGui::EndDisabled();
+		};
+		ShowPaletteSelectionColumns(
+			[&]() { cell(0, g_interfaces.player1, p1BtnText, p1PopupID.c_str()); },
+			[&]() { cell(1, g_interfaces.player2, p2BtnText, p2PopupID.c_str()); });
+		return;
+	}
+
 	if (g_interfaces.pRoomManager->IsRoomFunctional())
 	{
-		uint16_t thisPlayerMatchPlayerIndex = g_interfaces.pRoomManager->GetThisPlayerMatchPlayerIndex();
+		const uint16_t thisPlayerMatchPlayerIndex = g_interfaces.pRoomManager->GetThisPlayerMatchPlayerIndex();
 
 		ShowPaletteSelectionColumns(
 			[&]() {
+				if (m_sideHeader) m_sideHeader(0);
 				if (thisPlayerMatchPlayerIndex == 0)
 					ShowPaletteSelectButton(g_interfaces.player1, p1BtnText, p1PopupID.c_str());
 				else
 					ShowOnlinePaletteResetButton(g_interfaces.player1, 0, p1BtnText);
 			},
 			[&]() {
+				if (m_sideHeader) m_sideHeader(1);
 				if (thisPlayerMatchPlayerIndex == 1)
 					ShowPaletteSelectButton(g_interfaces.player2, p2BtnText, p2PopupID.c_str());
 				else
@@ -283,8 +337,8 @@ void PaletteEditorWindow::ShowAllPaletteSelections(const std::string& windowID)
 
 	// Offline: both players side by side, each in its own cell.
 	ShowPaletteSelectionColumns(
-		[&]() { ShowPaletteSelectButton(g_interfaces.player1, p1BtnText, p1PopupID.c_str()); },
-		[&]() { ShowPaletteSelectButton(g_interfaces.player2, p2BtnText, p2PopupID.c_str()); });
+		[&]() { if (m_sideHeader) m_sideHeader(0); ShowPaletteSelectButton(g_interfaces.player1, p1BtnText, p1PopupID.c_str()); },
+		[&]() { if (m_sideHeader) m_sideHeader(1); ShowPaletteSelectButton(g_interfaces.player2, p2BtnText, p2PopupID.c_str()); });
 }
 
 // Two equal halves with a rule between them. Palettes are a per-player thing and reading
@@ -301,6 +355,32 @@ void PaletteEditorWindow::ShowPaletteSelectionColumns(
 	// it already does that.
 	const ImGuiChildFlags childFlags = ImGuiChildFlags_AutoResizeY;
 	const ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+
+	// On the mod menu's Look & Sound page each half is a card of its own instead of a column
+	// with a rule between them.
+	if (m_menuLook)
+	{
+		const float em = LabUi::Em();
+		const float gap = 6.0f * em;
+		const float cardWidth = (total - gap) * 0.5f;
+		ImVec4 bg = ImGui::ColorConvertU32ToFloat4(LabUi::Panel());
+		bg.w *= LabUi::kCardAlpha;
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * em);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * em, 8.0f * em));
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+		const ImGuiChildFlags cardFlags = childFlags | ImGuiChildFlags_AlwaysUseWindowPadding;
+		ImGui::BeginChild("##pal_left", ImVec2(cardWidth, 0.0f), cardFlags, windowFlags);
+		drawLeft();
+		ImGui::EndChild();
+		ImGui::SameLine(0.0f, gap);
+		ImGui::BeginChild("##pal_right", ImVec2(cardWidth, 0.0f), cardFlags, windowFlags);
+		drawRight();
+		ImGui::EndChild();
+		ImGui::PopStyleVar(3);
+		ImGui::PopStyleColor();
+		return;
+	}
 
 	ImGui::BeginGroup();
 
@@ -487,6 +567,8 @@ void PaletteEditorWindow::DrawPaletteSpriteAt(CharIndex charIndex, int palIndex,
 		const ImVec2 topLeft(origin.x + (width - drawnW) * 0.5f, origin.y + (height - drawnH));
 		draw->AddImage(ImTextureRef(texture), topLeft,
 			ImVec2(topLeft.x + drawnW, topLeft.y + drawnH));
+		// The seasonal look's hat, as on every other character picture in the mod.
+		Seasonal::HatOnSprite(draw, (int)charIndex, topLeft, ImVec2(topLeft.x + drawnW, topLeft.y + drawnH));
 		return;
 	}
 
@@ -526,21 +608,6 @@ void PaletteEditorWindow::DrawPaletteSprite(CharIndex charIndex, int palIndex,
 	ImGui::Dummy(ImVec2(width, drawnHeight));
 }
 
-
-void PaletteEditorWindow::ShowReloadAllPalettesButton()
-{
-	// m_customPaletteVector was bound in the constructor, before the background load
-	// started, so this is what makes sure it actually holds the palettes by now.
-	if (g_interfaces.pPaletteManager != nullptr)
-	{
-		g_interfaces.pPaletteManager->EnsurePalettesReady();
-	}
-
-	if (ImGui::Button(Messages.Reload_custom_palettes()))
-	{
-		g_interfaces.pPaletteManager->ReloadAllPalettes();
-	}
-}
 
 void PaletteEditorWindow::OnMatchInit()
 {
@@ -1095,13 +1162,17 @@ void PaletteEditorWindow::ShowOnlinePaletteResetButton(Player& playerHandle, uin
 	const std::string resetLong = L("Show original colors");
 	const std::string resetMid = L("Original colors");
 	const std::string resetShort = L("Original");
-	char resetButtonId[80];
-	sprintf_s(resetButtonId, "%s##reset%s", fitLabel({ resetLong.c_str(), resetMid.c_str(), resetShort.c_str() }), btnText);
-	if (ImGui::Button(resetButtonId, ImVec2(-1.0f, 0.0f)))
+	const std::string resetTip = L("Stop showing the custom palette this player sent you, and show their character in the game color they picked instead. Only on your screen, and only for this match. To never load other players' palettes, turn off \"Load other players' custom palettes\" on the Online page.");
+	if (!m_menuLook)
 	{
-		g_interfaces.pPaletteManager->RestoreOrigPal(charPalHandle);
+		char resetButtonId[80];
+		sprintf_s(resetButtonId, "%s##reset%s", fitLabel({ resetLong.c_str(), resetMid.c_str(), resetShort.c_str() }), btnText);
+		if (ImGui::Button(resetButtonId, ImVec2(-1.0f, 0.0f)))
+		{
+			g_interfaces.pPaletteManager->RestoreOrigPal(charPalHandle);
+		}
+		ImGui::HoverTooltip(L("Stop showing the custom palette this player sent you, and show their character in the game color they picked instead. Only on your screen, and only for this match. To never load other players' palettes, turn off \"Load other players' custom palettes\" on the Online page.").c_str());
 	}
-	ImGui::HoverTooltip(L("Stop showing the custom palette this player sent you, and show their character in the game color they picked instead. Only on your screen, and only for this match. To never load other players' palettes, turn off \"Load other players' custom palettes\" on the Online page.").c_str());
 
 	// What they sent, and who they are, for the block buttons below. This cell only exists
 	// online, so neither ever shows in training.
@@ -1124,7 +1195,15 @@ void PaletteEditorWindow::ShowOnlinePaletteResetButton(Player& playerHandle, uin
 	char downloadButtonId[80];
 	sprintf_s(downloadButtonId, "%s##download%s", fitLabel({ Messages.Download_palette(), downloadShort.c_str() }), btnText);
 
-	if (downloadPermission == OnlinePaletteManager::PaletteDownloadPermission::Granted)
+	const std::string downloadBlockedTip = received.withheld ? L("You blocked this palette or player.")
+		: downloadPermission == OnlinePaletteManager::PaletteDownloadPermission::Denied
+		? std::string(Messages.Palette_download_denied_tooltip())
+		: std::string(Messages.Palette_download_unsupported_tooltip());
+	if (m_menuLook)
+	{
+		// Drawn below with the other two icons.
+	}
+	else if (downloadPermission == OnlinePaletteManager::PaletteDownloadPermission::Granted)
 	{
 		if (ImGui::Button(downloadButtonId, ImVec2(-1.0f, 0.0f)))
 		{
@@ -1151,21 +1230,56 @@ void PaletteEditorWindow::ShowOnlinePaletteResetButton(Player& playerHandle, uin
 	char blockMenuId[64];
 	sprintf_s(blockMenuId, "##blockmenu%s", btnText);
 
-	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.17f, 0.08f, 0.08f, 1.0f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.24f, 0.08f, 0.08f, 1.0f));
-	ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.34f, 0.34f, 1.0f));
-	if (ImGui::Button(blockButtonId, ImVec2(-1.0f, 0.0f)))
-		ImGui::OpenPopup(blockMenuId);
-	ImGui::PopStyleColor(4);
-	ImGui::HoverTooltip(L("Never see this player's palettes, or this palette, again. Undo it any time from Palettes > Blocked palettes.").c_str());
-
-	if (ImGui::BeginPopup(blockMenuId))
+	const std::string blockTip = L("Never see this player's palettes, or this palette, again. Undo it any time from Palettes > Blocked palettes.");
+	if (m_menuLook)
 	{
+		// The three things you can do about their palette, as one centred row of icons.
+		const float em = LabUi::Em();
+		const float side = ImGui::GetFrameHeight();
+		const float gap = 6.0f * em;
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - side * 3.0f - gap * 2.0f) * 0.5f));
+		char id[64];
+		sprintf_s(id, "##reset_icon%s", btnText);
+		if (LabUi::IconButton(id, LabUi::Icon_Eye, side, LabUi::Soft(), resetTip.c_str()))
+			g_interfaces.pPaletteManager->RestoreOrigPal(charPalHandle);
+		ImGui::SameLine(0.0f, gap);
+		const bool canDownload = downloadPermission == OnlinePaletteManager::PaletteDownloadPermission::Granted;
+		sprintf_s(id, "##download_icon%s", btnText);
+		if (LabUi::IconButton(id, LabUi::Icon_Download, side, LabUi::Soft(),
+				canDownload ? Messages.Download_palette() : downloadBlockedTip.c_str(), true, !canDownload))
+			DownloadOnlinePalette(playerHandle, matchPlayerIndex);
+		ImGui::SameLine(0.0f, gap);
+		sprintf_s(id, "##block_icon%s", btnText);
+		if (LabUi::IconButton(id, LabUi::Icon_Block, side, LabUi::Bad(), blockTip.c_str()))
+			ImGui::OpenPopup(blockMenuId);
+	}
+	else
+	{
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.17f, 0.08f, 0.08f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.24f, 0.08f, 0.08f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.34f, 0.34f, 1.0f));
+		if (ImGui::Button(blockButtonId, ImVec2(-1.0f, 0.0f)))
+			ImGui::OpenPopup(blockMenuId);
+		ImGui::PopStyleColor(4);
+		ImGui::HoverTooltip(blockTip.c_str());
+	}
+
+	// The mod's current look: a heading, then the player and the palette as two rows with
+	// icons - the red block mark, or the eye to show them again.
+	LabUi::Scope blockLook;
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * LabUi::Em(), 8.0f * LabUi::Em()));
+	const bool blockMenuOpen = ImGui::BeginPopup(blockMenuId);
+	ImGui::PopStyleVar();
+	if (blockMenuOpen)
+	{
+		ImGui::TextDisabled("%s", L("Their palettes").c_str());
 		const std::string userName = steamName.empty() ? L("this player") : steamName;
 		const std::string userItem = FormatText((playerBlocked ? L("Unblock user (%s)") : L("Block user (%s)")).c_str(), userName.c_str());
-		if (ImGui::MenuItem(userItem.c_str(), nullptr, false, knownPlayer))
+		if (MenuRow("##block_user", playerBlocked ? LabUi::Icon_Eye : LabUi::Icon_Person,
+				playerBlocked ? LabUi::Soft() : LabUi::Bad(), userItem.c_str(), knownPlayer))
 		{
+			ImGui::CloseCurrentPopup();
 			if (playerBlocked)
 			{
 				PaletteBlockList::UnblockUser(steamId);
@@ -1185,8 +1299,10 @@ void PaletteEditorWindow::ShowOnlinePaletteResetButton(Player& playerHandle, uin
 			? std::string(received.data->palInfo.palName, strnlen(received.data->palInfo.palName, IMPL_PALNAME_LENGTH))
 			: L("no custom palette");
 		const std::string paletteItem = FormatText((paletteBlocked ? L("Unblock palette (%s)") : L("Block palette (%s)")).c_str(), paletteName.c_str());
-		if (ImGui::MenuItem(paletteItem.c_str(), nullptr, false, customPalette || paletteBlocked))
+		if (MenuRow("##block_palette", paletteBlocked ? LabUi::Icon_Eye : LabUi::Icon_Block,
+				paletteBlocked ? LabUi::Soft() : LabUi::Bad(), paletteItem.c_str(), customPalette || paletteBlocked))
 		{
+			ImGui::CloseCurrentPopup();
 			if (paletteBlocked)
 			{
 				PaletteBlockList::UnblockPalette(received.hash);
@@ -1265,7 +1381,19 @@ void PaletteEditorWindow::ShowPaletteSelectButton(Player& playerHandle, const ch
 	ImGui::EndGroup();
 	ShowHoveredPaletteInfoToolTip(palInfo, charIndex, selected_pal_index);
 
-	if (ImGui::Button(Messages.Assign_Palette(), ImVec2(-1.0f, 0.0f)))
+	if (m_menuLook)
+	{
+		const std::string change = L("Change") + std::string("##assign");
+		ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(LabUi::Accent()));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(LabUi::Accent(0.85f)));
+		if (ImGui::Button(change.c_str(), ImVec2(-1.0f, 0.0f)))
+		{
+			ImGui::OpenPopup(popupID);
+		}
+		ImGui::PopStyleColor(2);
+		LabUi::ItemTip(L("Pick a palette. Hover one to preview it in the match; close the list without picking to go back.").c_str());
+	}
+	else if (ImGui::Button(Messages.Assign_Palette(), ImVec2(-1.0f, 0.0f)))
 	{
 		ImGui::OpenPopup(popupID);
 	}
@@ -1279,6 +1407,10 @@ void PaletteEditorWindow::ShowPaletteSelectPopup(CharPaletteHandle& charPalHandl
 	bool pressed = false;
 	int onlinePalsStartIndex = g_interfaces.pPaletteManager->GetOnlinePalsStartIndex(charIndex);
 
+	// The mod's current look (2026-12-16): a header with a search, the palettes as tiles.
+	LabUi::Scope look;
+	const float em = LabUi::Em();
+
 	// A context menu, as before - it closes when you click away and it does not block the
 	// rest of the UI. BeginPopup would force AlwaysAutoResize, which is what stops a popup
 	// from being resizable, so this goes through BeginPopupEx and sets the flags itself.
@@ -1287,10 +1419,16 @@ void PaletteEditorWindow::ShowPaletteSelectPopup(CharPaletteHandle& charPalHandl
 	const ImGuiID popupIDHash = ImGui::GetCurrentWindow()->GetID(popupID);
 
 	ImGui::SetNextWindowSize(ImVec2(g_pickerWidth, g_pickerHeight), ImGuiCond_Appearing);
-	ImGui::SetNextWindowSizeConstraints(ImVec2(220.0f, 200.0f), ImVec2(FLT_MAX, FLT_MAX));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(260.0f * em, 220.0f * em), ImVec2(FLT_MAX, FLT_MAX));
 
-	if (ImGui::BeginPopupEx(popupIDHash,
-		ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings))
+	ImVec4 bg = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+	bg.w = (std::max)(bg.w, 0.97f);
+	ImGui::PushStyleColor(ImGuiCol_PopupBg, bg);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * em, 10.0f * em));
+	const bool open = ImGui::BeginPopupEx(popupIDHash, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings);
+	ImGui::PopStyleVar();
+	ImGui::PopStyleColor();
+	if (open)
 	{
 		const ImVec2 pickerSize = ImGui::GetWindowSize();
 		if (pickerSize.x != g_pickerWidth || pickerSize.y != g_pickerHeight)
@@ -1300,22 +1438,39 @@ void PaletteEditorWindow::ShowPaletteSelectPopup(CharPaletteHandle& charPalHandl
 			ImGui::MarkIniSettingsDirty();
 		}
 
-		ImGui::TextUnformatted(getCharacterNameByIndexA(charIndex).c_str());
-		ImGui::Separator();
-
 		const auto& palettes = m_customPaletteVector[charIndex];
+
+		// Header: whose palettes, how many, and a search for when there are a lot of them.
+		static char filter[64] = "";
+		if (ImGui::IsWindowAppearing())
+			filter[0] = 0;
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(getCharacterNameByIndexA(charIndex).c_str());
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		// The list holds the "Default" entry (index 0) as well as the files.
+		const int fileCount = (std::max)(0, (int)palettes.size() - 1);
+		ImGui::TextDisabled("%s", (fileCount == 1 ? L("1 palette") : FormatText(L("%d palettes").c_str(), fileCount)).c_str());
+		const float searchW = (std::min)(220.0f * em, (std::max)(100.0f * em, ImGui::GetContentRegionAvail().x * 0.45f));
+		LabUi::SameLineRight(searchW);
+		ImGui::SetNextItemWidth(searchW);
+		ImGui::InputTextWithHint("##palette_pick_search", L("Search...").c_str(), filter, sizeof(filter));
+		LabUi::Hint(L("Hover one to preview it in the match; click to keep it.").c_str());
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
 		// A grid rather than a list of names: the whole point is being able to tell the
 		// palettes apart at a glance, which a column of text cannot do. The column count
 		// follows the window, so resizing it reflows rather than clipping.
-		const float labelHeight = ImGui::GetTextLineHeight() * 2.0f + 2.0f;
-		const float cellHeight = kPalettePickSpriteHeight + labelHeight;
-		const float spacing = ImGui::GetStyle().ItemSpacing.x;
+		const float pad = 4.0f * em;
+		const float spriteHeight = kPalettePickSpriteHeight * em;
+		const float labelHeight = ImGui::GetTextLineHeight() * 2.0f + 4.0f * em;
+		const float cellHeight = pad + spriteHeight + labelHeight;
+		const float spacing = 6.0f * em;
 
-		ImGui::BeginChild("##palette_grid", ImVec2(0.0f, 0.0f), false);
+		ImGui::BeginChild("##palette_grid", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
 
 		const float avail = ImGui::GetContentRegionAvail().x;
-		int columns = (int)((avail + spacing) / (kPalettePickCellWidth + spacing));
+		int columns = (int)((avail + spacing) / (kPalettePickCellWidth * em + spacing));
 		if (columns < 1)
 			columns = 1;
 
@@ -1327,16 +1482,24 @@ void PaletteEditorWindow::ShowPaletteSelectPopup(CharPaletteHandle& charPalHandl
 		const auto beginCell = [&]()
 		{
 			if (drawn % columns != 0)
-				ImGui::SameLine();
+				ImGui::SameLine(0.0f, spacing);
 			drawn++;
+		};
+		const auto matches = [&](const char* name) {
+			if (!filter[0])
+				return true;
+			std::string a = name, b = filter;
+			std::transform(a.begin(), a.end(), a.begin(), ::tolower);
+			std::transform(b.begin(), b.end(), b.begin(), ::tolower);
+			return a.find(b) != std::string::npos;
 		};
 
 		// Random first, as a tile with no sprite - there is nothing to show, because what
 		// it lands on is not decided until it is pressed.
-		beginCell();
-		ImGui::PushID("random");
-		ImGui::BeginGroup();
+		if (!filter[0])
 		{
+			beginCell();
+			ImGui::PushID("random");
 			const ImVec2 origin = ImGui::GetCursorScreenPos();
 			if (ImGui::InvisibleButton("##cell", ImVec2(cellWidth, cellHeight)) && palettes.size() > 1)
 			{
@@ -1351,38 +1514,37 @@ void PaletteEditorWindow::ShowPaletteSelectPopup(CharPaletteHandle& charPalHandl
 			const bool hovered = ImGui::IsItemHovered();
 
 			ImDrawList* draw = ImGui::GetWindowDrawList();
-			if (hovered)
-			{
-				draw->AddRectFilled(origin, ImVec2(origin.x + cellWidth, origin.y + cellHeight),
-					ImGui::GetColorU32(ImGuiCol_HeaderHovered), 3.0f);
-			}
+			draw->AddRectFilled(origin, ImVec2(origin.x + cellWidth, origin.y + cellHeight),
+				hovered ? LabUi::RowHover() : LabUi::Row(), 6.0f * em);
+			const ImVec2 centre(origin.x + cellWidth * 0.5f, origin.y + pad + spriteHeight * 0.55f);
+			draw->AddCircleFilled(centre, 26.0f * em, LabUi::Field(), 32);
+			LabUi::DrawIcon(draw, LabUi::Icon_Question, centre, 30.0f * em, hovered ? LabUi::Text() : LabUi::Soft());
 
-			const char* mark = "?";
-			const ImVec2 markSize = ImGui::CalcTextSize(mark);
-			draw->AddText(ImVec2(origin.x + (cellWidth - markSize.x) * 0.5f,
-				origin.y + (kPalettePickSpriteHeight - markSize.y) * 0.5f),
-				ImGui::GetColorU32(ImGuiCol_Text), mark);
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(hovered ? LabUi::Text() : LabUi::Soft()));
+			DrawWrappedCellLabel(Messages.Pick_Random(), ImVec2(origin.x, origin.y + pad), cellWidth,
+				spriteHeight + 2.0f * em, labelHeight);
+			ImGui::PopStyleColor();
 
-			DrawWrappedCellLabel(Messages.Pick_Random(), origin, cellWidth,
-				kPalettePickSpriteHeight, cellHeight - kPalettePickSpriteHeight);
-
-			ImGui::EndGroup();
 			if (hovered)
 				ImGui::SetTooltip("%s", Messages.Random_selection());
+			ImGui::PopID();
 		}
-		ImGui::PopID();
 
+		const int current = g_interfaces.pPaletteManager->GetCurrentCustomPalIndex(charPalHandle);
 		for (int i = 0; i < (int)palettes.size(); i++)
 		{
 			const IMPL_info_t& palInfo = palettes[i].palInfo;
+			const std::string displayName = PaletteDisplayName(palInfo, charPalHandle);
+			if (!matches(displayName.c_str()))
+				continue;
 
 			beginCell();
 			ImGui::PushID(i);
 			ImGui::BeginGroup();
 
 			const ImVec2 origin = ImGui::GetCursorScreenPos();
-			const bool selected =
-				(i == g_interfaces.pPaletteManager->GetCurrentCustomPalIndex(charPalHandle));
+			const ImVec2 cellMax(origin.x + cellWidth, origin.y + cellHeight);
+			const bool selected = i == current;
 
 			if (ImGui::InvisibleButton("##cell", ImVec2(cellWidth, cellHeight)))
 			{
@@ -1393,25 +1555,27 @@ void PaletteEditorWindow::ShowPaletteSelectPopup(CharPaletteHandle& charPalHandl
 			if (hovered)
 				hoveredPalIndex = i;
 
-			ImDrawList* draw = ImGui::GetWindowDrawList();
-			if (selected || hovered)
+			if (ImGui::IsRectVisible(origin, cellMax))
 			{
-				draw->AddRectFilled(origin, ImVec2(origin.x + cellWidth, origin.y + cellHeight),
-					ImGui::GetColorU32(selected ? ImGuiCol_Header : ImGuiCol_HeaderHovered), 3.0f);
+				ImDrawList* draw = ImGui::GetWindowDrawList();
+				draw->AddRectFilled(origin, cellMax,
+					selected ? LabUi::Accent(0.30f) : hovered ? LabUi::RowHover() : LabUi::Row(), 6.0f * em);
+				if (selected)
+					draw->AddRect(origin, cellMax, LabUi::Accent(), 6.0f * em, 0, 1.5f * em);
+
+				DrawPaletteSpriteAt(charIndex, i, PaletteDataForPreview(charPalHandle, charIndex, i),
+					ImVec2(origin.x + pad, origin.y + pad), cellWidth - pad * 2.0f, spriteHeight);
+
+				// Downloaded palettes: marked, in the colour the list always used for them.
+				if (i >= onlinePalsStartIndex)
+					PillAt(draw, ImVec2(origin.x + 5.0f * em, origin.y + 5.0f * em), L("Online").c_str(),
+						ImGui::ColorConvertFloat4ToU32(COLOR_ONLINE));
+
+				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(selected || hovered ? LabUi::Text() : LabUi::Soft()));
+				DrawWrappedCellLabel(displayName.c_str(), ImVec2(origin.x, origin.y + pad), cellWidth,
+					spriteHeight + 2.0f * em, labelHeight);
+				ImGui::PopStyleColor();
 			}
-
-			// Downloaded palettes get the same colour the list used to mark them with.
-			if (i >= onlinePalsStartIndex)
-			{
-				draw->AddRect(origin, ImVec2(origin.x + cellWidth, origin.y + cellHeight),
-					ImGui::GetColorU32(COLOR_ONLINE), 3.0f);
-			}
-
-			DrawPaletteSpriteAt(charIndex, i, PaletteDataForPreview(charPalHandle, charIndex, i),
-				origin, cellWidth, kPalettePickSpriteHeight);
-
-			DrawWrappedCellLabel(PaletteDisplayName(palInfo, charPalHandle).c_str(), origin, cellWidth,
-				kPalettePickSpriteHeight, labelHeight);
 
 			ImGui::EndGroup();
 
@@ -1421,6 +1585,8 @@ void PaletteEditorWindow::ShowPaletteSelectPopup(CharPaletteHandle& charPalHandl
 
 			ImGui::PopID();
 		}
+		if (drawn == 0)
+			LabUi::Hint(L("No palettes match the search.").c_str());
 
 		ImGui::EndChild();
 		ImGui::EndPopup();

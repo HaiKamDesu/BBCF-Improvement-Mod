@@ -68,6 +68,35 @@ namespace ReplayPauseHud
 		const uintptr_t kReplayManagerRva = 0x115B470;
 		const uintptr_t kPlaybackStateOffset = 0x64EE0;
 
+		// The input-history draw in the same function, right after the panel gate above:
+		//
+		//     test eax,eax                      ; history switched on?
+		//     je   skip_history                 ; <-- 74 -> EB (always skip)
+		//     push -1
+		//     push dword ptr [ebp+8]            ; side
+		//     call 0x510340                     ; history singleton
+		//     mov  ecx,eax
+		//     call 0x50FAC0                     ; draw the history columns
+		//   skip_history:
+		//     push offset "TRI_VrKeyInfo"       ; the stick panel, untouched
+		//
+		// Skipping the pushes along with the call keeps the stack balanced. The training-mode
+		// HUD has the same sequence, which is why up to two hits are accepted; the patch is only
+		// switched on in Replay Theater, where the training copy never runs.
+		const char* kHistoryPattern =
+			"\x85\xC0"                             // test eax,eax
+			"\x74\x11"                             // je skip_history        <-- patched
+			"\x6A\xFF"                             // push -1
+			"\xFF\x75\x08"                         // push [ebp+8]
+			"\xE8" "\x00\x00\x00\x00"              // call history singleton
+			"\x8B\xC8"                             // mov ecx,eax
+			"\xE8" "\x00\x00\x00\x00"              // call draw history
+			"\x68";                                // push offset "TRI_VrKeyInfo"
+		const char* kHistoryMask = "xx" "xx" "xx" "xxx" "x????" "xx" "x????" "x";
+		const int kHistoryLength = 22;
+		const int kHistoryBranchOffset = 2;
+		const int kMaxHistorySites = 2;
+
 		const int kMaxSites = 8;
 
 		struct Site
@@ -80,6 +109,10 @@ namespace ReplayPauseHud
 		Site g_sites[kMaxSites];
 		int g_siteCount = 0;
 		bool g_enabled = false;
+
+		unsigned char* g_historySites[kMaxHistorySites] = {};
+		int g_historySiteCount = 0;
+		bool g_historyHidden = false;
 
 		void AddSite(const unsigned char* branch, int length)
 		{
@@ -156,6 +189,42 @@ namespace ReplayPauseHud
 		FindAll(kPanelPattern, kPanelMask, kPanelLength, kPanelBranchOffset,
 			kPanelBranchLength, 1, "input-info panel");
 
+		{
+			ScanRange ranges[PATTERN_SCAN_MAX_RANGES];
+			const int rangeCount =
+				PatternScan_ExecutableRanges(GetModuleHandleA(NULL), ranges, PATTERN_SCAN_MAX_RANGES);
+			int found = 0;
+			for (int r = 0; r < rangeCount; r++)
+			{
+				ScanRange range = ranges[r];
+				while (range.size >= (size_t)kHistoryLength)
+				{
+					const unsigned char* hit = PatternScan_Find(range, kHistoryPattern, kHistoryMask);
+					if (!hit) { break; }
+					if (g_historySiteCount < kMaxHistorySites)
+					{
+						g_historySites[g_historySiteCount++] = const_cast<unsigned char*>(hit + kHistoryBranchOffset);
+					}
+					found++;
+					const size_t consumed = (size_t)(hit - range.base) + 1;
+					range.base += consumed;
+					range.size -= consumed;
+				}
+			}
+			if (found < 1 || found > kMaxHistorySites)
+			{
+				// Unexpected shape: patch nothing rather than guess which hit is the replay one.
+				LOG(2, "[ReplayPauseHud] input history: found %d site(s), expected 1-%d; the hide "
+				       "option will do nothing this session\n", found, kMaxHistorySites);
+				g_historySiteCount = 0;
+			}
+			for (int i = 0; i < g_historySiteCount; i++)
+			{
+				LOG(2, "[ReplayPauseHud] input history branch %d at 0x%08X\n",
+					i, (unsigned)(uintptr_t)g_historySites[i]);
+			}
+		}
+
 		if (!g_siteCount)
 		{
 			LOG(2, "[ReplayPauseHud] found none of the display branches; the option will do "
@@ -186,6 +255,23 @@ namespace ReplayPauseHud
 			enabled ? "ON" : "off");
 	}
 
+	void SetHideInputHistory(bool hide)
+	{
+		if (!g_historySiteCount || hide == g_historyHidden) { return; }
+
+		for (int i = 0; i < g_historySiteCount; i++)
+		{
+			Site site;
+			site.addr = g_historySites[i];
+			site.length = 1;
+			const unsigned char opcode = hide ? 0xEB : 0x74;   // jmp rel8 : je rel8
+			Write(site, &opcode);
+		}
+
+		g_historyHidden = hide;
+		LOG(2, "[ReplayPauseHud] replay input history columns: %s\n", hide ? "HIDDEN" : "shown");
+	}
+
 	int PlaybackState()
 	{
 		const uintptr_t base = (uintptr_t)GetBbcfBaseAdress();
@@ -197,5 +283,13 @@ namespace ReplayPauseHud
 		// a different game build, most likely - and reporting it as a pause state would be a lie.
 		if (state < 0 || state > 3) { return -1; }
 		return state;
+	}
+
+	bool SetPaused(bool paused)
+	{
+		const uintptr_t base = (uintptr_t)GetBbcfBaseAdress();
+		if (!base || PlaybackState() != (paused ? 0 : 1)) { return false; }
+		*(int*)(base + kReplayManagerRva + kPlaybackStateOffset) = paused ? 1 : 0;
+		return true;
 	}
 }

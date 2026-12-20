@@ -1,6 +1,7 @@
 #include "BrandingLayout.h"
 
 #include "Overlay/imgui_utils.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include <cstdio>
 
@@ -74,16 +75,17 @@ namespace Branding
 
 	void DrawLayoutTuner()
 	{
-		if (!ImGui::CollapsingHeader("Branding layout"))
-			return;
-
-		ImGui::TextDisabledWrapped(
+		// Drawn in the DEBUG window's look (LabUi): a card per part, sliders full width.
+		const float em = LabUi::Em();
+		LabUi::Hint(
 			"Drag anything here and the mod menu's title bar and watermark update as you go. "
 			"Nothing is saved: when it looks right, copy the defaults out and paste them over "
 			"kDefaults in src/Overlay/BrandingLayout.cpp.");
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-		ImGui::VerticalSpacing(6);
-		ImGui::SeparatorText("Title bar");
+		LabUi::BeginCard("##brand_title");
+		LabUi::CardTitle("Title bar");
+		ImGui::PushItemWidth(-170.0f * em);
 
 		ImGui::SliderFloat("Bar extra padding", &g_layout.titleBarExtraPadding, 0.0f, 24.0f, "%.1f px");
 		ImGui::ShowHelpMarkerSameLine(
@@ -108,10 +110,13 @@ namespace Branding
 		ImGui::SliderFloat("Gap after version", &g_layout.gapAfterVersion, 0.0f, 60.0f, "%.1f px");
 		ImGui::SliderFloat("Gap after OCEANYA", &g_layout.gapAfterOceanya, 0.0f, 60.0f, "%.1f px");
 		ImGui::SliderFloat("Gap after Laboratories", &g_layout.gapAfterLaboratories, 0.0f, 60.0f, "%.1f px");
-		ImGui::Checkbox("Show \"Edition\" suffix", &g_layout.showEditionSuffix);
+		LabUi::OptionSwitch("##brand_edition", &g_layout.showEditionSuffix, "Show \"Edition\" suffix", nullptr, nullptr);
+		ImGui::PopItemWidth();
+		LabUi::EndCard();
 
-		ImGui::VerticalSpacing(6);
-		ImGui::SeparatorText("Background watermark");
+		LabUi::BeginCard("##brand_watermark");
+		LabUi::CardTitle("Background watermark");
+		ImGui::PushItemWidth(-170.0f * em);
 
 		ImGui::SliderFloat("Opacity", &g_layout.watermarkOpacity, 0.0f, 1.0f, "%.3f");
 		ImGui::SliderFloat("Scale", &g_layout.watermarkScale, 0.1f, 3.0f, "%.3f x fit");
@@ -121,20 +126,21 @@ namespace Branding
 		ImGui::SliderFloat("Offset X", &g_layout.watermarkOffsetX, -400.0f, 400.0f, "%.1f px");
 		ImGui::SliderFloat("Offset Y", &g_layout.watermarkOffsetY, -400.0f, 400.0f, "%.1f px");
 		ImGui::ColorEdit3("Tint", &g_layout.watermarkTint.x);
+		ImGui::PopItemWidth();
+		LabUi::EndCard();
 
-		ImGui::VerticalSpacing(8);
-		ImGui::Separator();
-
-		if (ImGui::Button("Copy defaults to clipboard"))
+		LabUi::BeginCard("##brand_defaults");
+		LabUi::CardTitle("Defaults");
+		if (LabUi::IconTextButton("##brand_copy", LabUi::Icon_Export, "Copy defaults to clipboard", true))
 			ImGui::SetClipboardText(FormatDefaults(g_layout).c_str());
-		ImGui::SameLineOrWrap(ImGui::ButtonWidth("Reset to built-in defaults"));
-		if (ImGui::Button("Reset to built-in defaults"))
+		ImGui::SameLine(0.0f, 6.0f * em);
+		if (LabUi::IconTextButton("##brand_reset", LabUi::Icon_Reset, "Reset to built-in defaults"))
 			g_layout = kDefaults;
 
-		ImGui::VerticalSpacing(4);
 		const std::string preview = FormatDefaults(g_layout);
 		ImGui::InputTextMultiline("##branding_defaults", const_cast<char*>(preview.c_str()),
 			preview.size() + 1, ImVec2(-1.0f, ImGui::GetTextLineHeight() * 18.0f),
 			ImGuiInputTextFlags_ReadOnly);
+		LabUi::EndCard();
 	}
 }

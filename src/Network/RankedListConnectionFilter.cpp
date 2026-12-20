@@ -115,8 +115,9 @@ namespace
 	constexpr int32_t kWidgetMaxPageM1 = 10;
 
 	// Exact reproduction of the game's own RTT -> Delay-digit bucketing
-	// (FUN_004a6620, used by the ranked list row renderer FUN_00661060 to draw
-	// the '0'+digit glyph): negative = unresolved (nothing drawn), <60ms = 4,
+	// (FUN_004a6620, used by the ranked list row renderer FUN_00661060 to pick
+	// icon.hip cell 0x30+tier, an image badge, not a font glyph): negative =
+	// unresolved (nothing drawn), <60ms = 4,
 	// <100ms = 3, <200ms = 2, <300ms = 1, otherwise 0. Higher = better.
 	int GameDelayDigitFromRtt(int rttMs)
 	{
@@ -1726,12 +1727,11 @@ void RankedListConnectionFilter::PollGameListAndApplyOrder()
 	// Hides rows whose CURRENT Delay digit is below the floor. Rows whose RTT
 	// hasn't resolved yet (digit unknown) are shown - benefit of the doubt,
 	// they get hidden within ~400ms of the digit resolving if it's too low.
-	int networkFloor = playerRooms
-		? Settings::settingsIni.playerRoomListNetworkFilter : Settings::settingsIni.rankedListNetworkFilter;
-	if (networkFloor < 0 || networkFloor > 4)
-	{
-		networkFloor = 0;
-	}
+	// With the lists showing ms the floor is off and a ping ceiling takes its place: rows whose
+	// measured ping is above it are hidden, unresolved ones are shown the same way.
+	const RoomListKind kind = playerRooms ? RoomListKind::PlayerRooms : RoomListKind::Ranked;
+	const int networkFloor = ConnectionTierFloor(kind);
+	const int pingLimitMs = ConnectionPingLimitMs(kind);
 	// Requirement filter: replicate the game's own join gate
 	// (FUN_004ae6d0 case 0x27) that produces "The room's connectivity
 	// requirements are not met". The game applies BOTH of the host's
@@ -1823,6 +1823,11 @@ void RankedListConnectionFilter::PollGameListAndApplyOrder()
 			hide = true;
 			reason = HiddenReason::NetworkFilter;
 		}
+		if (!hide && !restoreExempt && pingLimitMs > 0 && row.rttMs >= 0 && row.rttMs > pingLimitMs)
+		{
+			hide = true;
+			reason = HiddenReason::NetworkFilter;
+		}
 		if (!hide && !restoreExempt && hideUnmet && delayDigit >= 0)
 		{
 			int requiredDigit = 0;
@@ -1869,6 +1874,7 @@ void RankedListConnectionFilter::PollGameListAndApplyOrder()
 			info.reason = reason;
 			info.netColor = row.netColor;
 			info.delayDigit = delayDigit;
+			info.rttMs = delayDigit >= 0 ? row.rttMs : -1;
 			if (playerRooms)
 			{
 				info.members = row.members;
@@ -2638,10 +2644,13 @@ void RankedListConnectionFilter::SortHiddenPeers(std::vector<HiddenPeerInfo>* pe
 		{
 		case RankedListSortMode_BestConnection:
 		case RankedListSortMode_WorstConnection:
-			if (peer.delayDigit >= 0)
+			// By the raw ping, lower = better, so it reads in order whether the window shows
+			// digits or ms. (It used to key on the digit ascending, which put the worst
+			// connection first in Best mode: a higher digit is a better connection.)
+			if (peer.rttMs >= 0)
 			{
 				const bool worst = mode == RankedListSortMode_WorstConnection;
-				entry.numericKey = worst ? -peer.delayDigit : peer.delayDigit;
+				entry.numericKey = worst ? -peer.rttMs : peer.rttMs;
 				entry.keyKnown = true;
 			}
 			break;
@@ -3347,6 +3356,24 @@ bool RankedListConnectionFilter::IsPipelineActive() const
 	return IsPipelineActiveFor(m_listKind);
 }
 
+int RankedListConnectionFilter::ConnectionTierFloor(RoomListKind kind)
+{
+	if (Settings::settingsIni.connectionBadgeShowsMs || kind == RoomListKind::None)
+		return 0;
+	const int floor = kind == RoomListKind::PlayerRooms
+		? Settings::settingsIni.playerRoomListNetworkFilter : Settings::settingsIni.rankedListNetworkFilter;
+	return (floor < 0 || floor > 4) ? 0 : floor;
+}
+
+int RankedListConnectionFilter::ConnectionPingLimitMs(RoomListKind kind)
+{
+	if (!Settings::settingsIni.connectionBadgeShowsMs || kind == RoomListKind::None)
+		return 0;
+	const int limit = kind == RoomListKind::PlayerRooms
+		? Settings::settingsIni.playerRoomListMaxPingMs : Settings::settingsIni.rankedListMaxPingMs;
+	return limit < 0 ? 0 : limit;
+}
+
 bool RankedListConnectionFilter::IsPipelineActiveFor(RoomListKind kind)
 {
 	switch (kind)
@@ -3354,11 +3381,11 @@ bool RankedListConnectionFilter::IsPipelineActiveFor(RoomListKind kind)
 	case RoomListKind::Ranked:
 		return Settings::settingsIni.enableRankedListConnectionFilter ||
 			Settings::settingsIni.rankedListSortMode != RankedListSortMode_Default ||
-			Settings::settingsIni.rankedListNetworkFilter != 0 ||
+			ConnectionFilterOn(kind) ||
 			Settings::settingsIni.hideUnmetRequirementRooms;
 	case RoomListKind::PlayerRooms:
 		return Settings::settingsIni.playerRoomListSortMode != PlayerRoomListSortMode_Default ||
-			Settings::settingsIni.playerRoomListNetworkFilter != 0 ||
+			ConnectionFilterOn(kind) ||
 			Settings::settingsIni.playerRoomListHideUnmetRequirement;
 	default:
 		return false;

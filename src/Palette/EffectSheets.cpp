@@ -3,6 +3,7 @@
 #include "NativePalettes.h"
 #include "PaletteThumbnails.h"
 
+#include "Core/BackgroundIo.h"
 #include "Core/EmbeddedResources.h"
 #include "Core/logger.h"
 #include "Core/utils.h"
@@ -910,5 +911,63 @@ namespace EffectSheets
 		std::vector<unsigned char>().swap(g_sheetPick);
 		std::vector<unsigned int>().swap(g_rendered);
 		g_renderedValid = false;
+	}
+
+	// --- The character's idle pose at full size (the bot card's art) ---------------------
+
+	namespace
+	{
+		struct Idle
+		{
+			Status status = Status_Idle;
+			std::shared_ptr<Sprite> sprite;
+		};
+		std::mutex g_idleMutex;
+		std::map<int, Idle> g_idle;
+
+		void LoadIdle(int charIndex)
+		{
+			const char* tag = NativePalettes::CharTag(charIndex);
+			std::shared_ptr<Sprite> sprite;
+			std::string error;
+			if (tag)
+			{
+				// The archive's sprites mostly carry its own tag; Lambda's are Nu's (ny) and
+				// Izanami's are mi (tools/build_palette_thumbnails.py takes the archive's
+				// dominant prefix; these are the two that differ, checked 2026-11-22).
+				const std::string t = tag;
+				const std::string prefix = t == "rm" ? "ny" : t == "ta" ? "mi" : t;
+				MapEntry entry{};
+				std::map<std::string, const MapEntry*> wanted;
+				wanted[prefix + "000_00.hip"] = &entry;
+				std::vector<Sprite> found;
+				if (ExtractSprites(GamePath("data\\Char\\char_" + t + "_img.pac"), wanted, found, error) && !found.empty())
+					sprite = std::make_shared<Sprite>(std::move(found[0]));
+			}
+			std::lock_guard<std::mutex> lock(g_idleMutex);
+			Idle& idle = g_idle[charIndex];
+			idle.sprite = sprite;
+			idle.status = sprite ? Status_Ready : Status_Failed;
+			if (!sprite)
+				LOG(2, "EffectSheets: no idle sprite for character %d (%s)\n", charIndex, error.c_str());
+		}
+	}
+
+	bool GetIdle(int charIndex, const unsigned char** indices, int* width, int* height)
+	{
+		std::lock_guard<std::mutex> lock(g_idleMutex);
+		Idle& idle = g_idle[charIndex];
+		if (idle.status == Status_Idle)
+		{
+			idle.status = Status_Loading;
+			BackgroundIo::Post([charIndex]() { LoadIdle(charIndex); }, true);   // one at a time, behind the game's reads; ahead of summaries
+			return false;
+		}
+		if (idle.status != Status_Ready || !idle.sprite)
+			return false;
+		if (indices) *indices = idle.sprite->pixels.data();
+		if (width) *width = idle.sprite->width;
+		if (height) *height = idle.sprite->height;
+		return true;
 	}
 }

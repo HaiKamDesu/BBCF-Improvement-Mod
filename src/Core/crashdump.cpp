@@ -3,6 +3,7 @@
 #endif
 
 #include "crashdump.h"
+#include "Game/ReplayAi/BotFarm.h"
 
 #include "ExitDiagnostics.h"
 
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <codecvt>
 #include <atomic>
+#include <csignal>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -1426,6 +1428,10 @@ void WriteCrashBundle(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDi
                 return;
         }
 
+        // A hidden Replay AI worker copy has nobody to show a dialog to: the copy that started
+        // it notices it is gone and starts another.
+        if (GetEnvironmentVariableW(L"BBCF_IM_WORKER_HIDE", nullptr, 0) > 0)
+                showDialog = false;
         CrashProgress("[Crash] WriteCrashBundle invoked (reason=%s, showDialog=%d)\n",
                       reason ? reason : "<null>", showDialog ? 1 : 0);
 
@@ -1602,7 +1608,12 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
 
                 // Topmost and foreground: an ownerless box otherwise opens behind the game
                 // window, and the crash looks like the game silently closing.
-                MessageBoxW(NULL, dialogText, L"BBCF Improvement Mod - crash", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+                // A hidden Replay AI worker copy has nobody to tell: the copy that started it
+                // notices it is gone, restarts it and gives its replay back to the queue. Its
+                // crash report is written all the same. A window here only sat on top of the
+                // user's screen for a crash that cost nothing (2026-11-15).
+                if (!BotFarm::IsWorker())
+                        MessageBoxW(NULL, dialogText, L"BBCF Improvement Mod - crash", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
         }
 }
 
@@ -2055,7 +2066,7 @@ namespace
         }
 }
 
-static void ReportCxxExceptionSwallowedByGameImpl(const char* where);
+static void ReportCxxExceptionSwallowedByGameImpl(const char* where, const char* outcome);
 
 // Called from inside the game's catch funclet. If the report itself throws (the likely
 // culprit is running out of memory, and the report allocates), the throw must not leave
@@ -2064,7 +2075,7 @@ void ReportCxxExceptionSwallowedByGame(const char* where)
 {
         try
         {
-                ReportCxxExceptionSwallowedByGameImpl(where);
+                ReportCxxExceptionSwallowedByGameImpl(where, " swallowed a C++ exception and the game is closing with exit code -1.\n");
         }
         catch (...)
         {
@@ -2077,7 +2088,7 @@ void ReportCxxExceptionSwallowedByGame(const char* where)
         }
 }
 
-static void ReportCxxExceptionSwallowedByGameImpl(const char* where)
+static void ReportCxxExceptionSwallowedByGameImpl(const char* where, const char* outcome)
 {
         const DWORD threadId = GetCurrentThreadId();
         CxxThrowRecord last;
@@ -2088,7 +2099,7 @@ static void ReportCxxExceptionSwallowedByGameImpl(const char* where)
         DescribeAddressSpace(addressSpace, sizeof(addressSpace));
 
         std::ostringstream reason;
-        reason << where << " swallowed a C++ exception and the game is closing with exit code -1.\n";
+        reason << where << outcome;
         if (found)
         {
                 reason << "Last C++ throw on this thread (" << (GetTickCount() - last.tick) << " ms ago, "
@@ -2169,8 +2180,32 @@ void WriteCrashBundleForCurrentContext(const char* reason, DWORD pseudoException
         WriteCrashBundle(reason, &pointers, showDialog);
 }
 
+// abort() in the mod's CRT: std::terminate (a C++ exception nothing caught, e.g. a bad_alloc on
+// one of the mod's own threads) or a CRT check. It ends in __fastfail, which no exception layer
+// sees, so it used to be a silent exit (2026-12-14: an out-of-memory throw while loading a
+// Jukebox song). SIGABRT runs first, on the aborting thread, where the last throw is known.
+static void __cdecl OnModAbort(int)
+{
+        static volatile LONG s_once = 0;
+        if (InterlockedExchange(&s_once, 1) != 0)
+                return;
+        try
+        {
+                ReportCxxExceptionSwallowedByGameImpl("abort() in the mod",
+                        ": a C++ exception nothing caught (on the thread below), or a C runtime check, ended the game.\n");
+        }
+        catch (...)
+        {
+                ArmCrashWatchdog("abort() crash handling");
+                WriteCrashBundleForCurrentContext("abort() in the mod (details unavailable)", 0xC0000409, true);
+                DisarmCrashWatchdog();
+        }
+}
+
 void InstallCrashHandlers()
 {
+        signal(SIGABRT, OnModAbort);
+        _set_abort_behavior(0, _WRITE_ABORT_MSG);   // no "abort() has been called" box: ours replaces it
         if (!g_vectoredHandler)
         {
                 g_vectoredHandler = AddVectoredExceptionHandler(1, VectoredCrashHandler);

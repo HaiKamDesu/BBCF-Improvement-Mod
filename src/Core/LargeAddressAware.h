@@ -12,8 +12,20 @@
 
 namespace LargeAddressAware
 {
-	// Whether the running exe carries IMAGE_FILE_LARGE_ADDRESS_AWARE.
+	// Whether the running exe carries IMAGE_FILE_LARGE_ADDRESS_AWARE. This is about the FILE:
+	// 4 GB mode (LaaExe) uses it to decide whether BBCF.exe still has to be flagged.
 	bool IsProcessLargeAddressAware();
+
+	// Whether this process really has more than 2 GB of address space, whatever the exe header
+	// says. Every fix for memory above 2 GB keys off this, not off the flag: Proton runs every
+	// 32-bit game large-address-aware by default (WINE_LARGE_ADDRESS_AWARE=1, its "forcelgadd"
+	// compat option, on by default in Proton 8, 9 and 11 alike), with BBCF.exe untouched and
+	// Microsoft's native d3dx9_43.dll from the DirectX redist, so the D3DX handle problem below is
+	// exactly the Windows one. Keying off the flag left those fixes off on Linux.
+	bool HasLargeAddressSpace();
+
+	// HasLargeAddressSpace() without the flag in BBCF.exe: the platform (Wine/Proton) gave it.
+	bool IsLargeAddressSpaceFromPlatform();
 
 	// From DllMain, before WinMain: on a large-address-aware exe, points BBCF.exe's import of
 	// D3DXCreateEffect at a shim that adds D3DXFX_LARGEADDRESSAWARE. Does nothing otherwise, so a

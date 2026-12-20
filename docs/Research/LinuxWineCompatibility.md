@@ -1,7 +1,8 @@
 # Linux (Wine/Proton) compatibility
 
-**Date:** 2026-09-01
-**Status:** both hard blockers fixed; six items open. §2 and §3 are written to be lifted
+**Date:** 2026-09-01; Proton runs added 2026-12-20 (§13)
+**Status:** both hard blockers fixed; first real Linux Steam + Proton runs in §13 (launch
+options, 4 GB, the updater, a pad). Six items open. §2 and §3 are written to be lifted
 straight into release notes.
 **Question:** users keep reporting "this doesn't work on Linux" — most often that custom
 music does nothing. Which of the mod's Windows-only dependencies actually break under
@@ -46,7 +47,9 @@ sections below.
   New `MusicWaveBankFormat` setting (Auto / Always WMA / Always PCM). Converted tracks are
   roughly ten times larger on Linux as a result. See §5.
 - **The auto-updater works on Linux.** It no longer asks Windows' shell to open the zip —
-  something Wine cannot do — and unpacks the update itself. See §6.
+  something Wine cannot do — and unpacks the update itself. See §6. (Correction 2026-12-20:
+  the update check itself was still skipped under Wine until the §13 change; only then did
+  any of this run. It is now verified end to end under Proton 11, §13.4.)
 - **`ForceEnableControllerSettingHooks` actually does something now.** It was read *after*
   the Wine check that it exists to override, so setting it to 1 changed nothing; and the
   startup path rewrote `EnableControllerHooks = 0` into `settings.ini` on every launch, so
@@ -441,3 +444,291 @@ Ordered by value per hour, not by difficulty.
 | Platform logging | `src/Core/SystemSpecsLogger.cpp` |
 | Wine detection and the controller gate | `src/Core/RuntimePlatform.cpp` |
 
+
+## 13. Real Linux Steam + Proton runs (2026-12-20)
+
+Everything above was Wine without the game. This section is the game, modded, under the real
+Linux Steam client and Proton, on a test distro on the dev PC (WSL2 "BBCFLinux", Ubuntu 24.04,
+Steam for Linux logged in, game files seeded from the Windows install and verified by Steam).
+Tooling: `bbcf-agentctl/linux/bbcflx` (outside the repo); every run's DEBUG.txt, Proton log,
+settings.ini and screenshot is under `D:\Temp\linuxtest\`. Runs launch several game copies at
+once, each with its own Proton prefix restored from a snapshot and its own hard-linked game
+folder, through the same Steam Linux Runtime entry point and environment Steam uses (checked
+against a real `steam -applaunch`: same result).
+
+### 13.1 Launch options: what each one actually does
+
+Fresh prefix per run, boot to the title, read DEBUG.txt and the Proton log
+(`trace:loaddll` shows which `dinput8.dll` loaded).
+
+| Proton | none | `WINEDLLOVERRIDES="dinput8=n,b"` | `PROTON_FORCE_LARGE_ADDRESS_AWARE=1` | both |
+|---|---|---|---|---|
+| 11.0-3 (Wine 11) | **mod loads** | mod loads | mod loads | mod loads |
+| 9.0-4 | **no mod** (builtin dinput8) | mod loads | **no mod** | mod loads |
+| 8.0-5 | **no mod** (builtin dinput8) | mod loads | **no mod** | mod loads |
+
+Same for v8.9.3 and v9.0. No combination crashed at boot.
+
+- **The dinput8 override decides whether the mod loads, on Proton 9 and older only.** Proton 11
+  prefers the game folder's `dinput8.dll` without being told; 8 and 9 load Wine's builtin one
+  and the mod silently never starts. Nothing in the prefix registry differs; it is the Wine
+  version's default load order.
+- **`PROTON_FORCE_LARGE_ADDRESS_AWARE=1` does nothing.** Proton 8, 9 and 11 all turn the
+  `forcelgadd` compat option on by default (`WINE_LARGE_ADDRESS_AWARE=1` in the game's
+  environment in every run, with or without the option). A player for whom "only the LAA
+  option" works is on a Proton that needs no override (11 here; 10 and GE builds not tested),
+  or had the override set some other way (winecfg/protontricks).
+
+**Fix (commit "Wine: make the prefix load the mod's dinput8.dll by itself").** Once the mod has
+started under Wine it writes `HKCU\Software\Wine\AppDefaults\BBCF.exe\DllOverrides`
+`dinput8 = native,builtin` into the prefix. Verified on 8.0-5 and 9.0-4: first start with the
+option writes it, the next start without the option loads the mod. So: Proton 11 needs nothing;
+Proton 8/9 need the option for the first start only. Nothing inside the game can do better than
+that, because nothing of ours runs before Wine has chosen the builtin DLL. (A `steam_api.dll`
+proxy would load natively everywhere, but it replaces a Steam file that verify puts back and
+changes the Windows install story; not worth it for old Protons.)
+
+### 13.2 4 GB under Proton
+
+`WINE_LARGE_ADDRESS_AWARE=1` gives the unflagged BBCF.exe a 4 GB address space
+(`GetSystemInfo` reports 0xFFFEFFFF, thread stacks land above 2 GB), and the prefix carries
+Microsoft's native `d3dx9_43.dll` from the DirectX redist. The mod decided its 4 GB fixes from
+the exe header, so on Linux it logged "2 GB, D3DX effects created as vanilla" while the D3DX
+handle problem and the particle sign-extension were live (v8.9.x and v9.0 alike), and 9.0 asked
+players to "restart in 4 GB mode", which would have rewritten BBCF.exe for nothing.
+
+**Fix (commit "4 GB fixes follow the real address space").** The fixes now key off
+`GetSystemInfo`; no prompt and no exe rewrite when the platform already gives 4 GB. The upper
+2 GB is not held under Wine: Proton's 32-bit Unix libraries (Vulkan/GL driver, LLVM, audio) live
+in the same 4 GB, and holding it made Proton 8 fail to create its Vulkan device and quit at boot
+(caught by these runs before it shipped). Steam's verify is irrelevant here: BBCF.exe stays
+byte-identical to Steam's on Linux.
+
+### 13.3 Main-menu crash seen only on software Vulkan
+
+On this test bed every modded run (8.9.2, 8.9.3, 9.0) died about a second after reaching the
+main menu with Proton's default renderer, DXVK, on lavapipe (the only Vulkan this machine has
+inside the container): `BBCF.exe: potentially unexpected fatal signal 11` in 32-bit Unix code
+with `%gs` = 0, no Windows exception, no crash report. Vanilla survived. The same builds
+survived with `PROTON_USE_WINED3D=1` and with `PROTON_USE_WOW64=1`, and the frame-stall sampler
+being off made no difference. It is in a 32-bit lavapipe/LLVM path that players with a real GPU
+driver do not run, so it is treated as a test-bed artefact: modded tests here use wined3d or new
+WoW64. If a Linux player ever reports a silent exit right at the main menu, ask for `dmesg`.
+
+### 13.4 Auto-updater
+
+It never ran on Linux: `UpdateCoordinator::StartAsyncCheck` returned early under Wine, and the
+unsupported-build flow told Linux players to go to GitHub. Both gates removed (commit "Updater:
+stop skipping update checks under Wine/Proton"). Verified on Proton 11 through real Steam: a build
+labelled v8.9.2 showed "v8.9.3 is available", downloaded and staged it, `BBCFIMUpdater.exe`
+applied it, and the `steam://` relaunch brought the game back running v8.9.3 two seconds later.
+
+### 13.5 Controllers
+
+With `ForceEnableControllerSettingHooks = 1` under Proton 11 the game boots and reaches the main
+menu normally (no startup crash). A virtual Xbox 360 pad (uinput, 045E:028E) appeared once, as
+XInput "Xbox controller 1" on P1; DirectInput listed it and correctly skipped it as an XInput pad;
+its A press drove the menu and the mod logged it. So for an Xbox-type pad the gate is not needed.
+Not covered: hidraw-visible pads (DualShock/DualSense, 8BitDo in Switch mode), where winebus can
+surface one pad twice (§8). The gate stays on by default until one real non-Xbox pad is tried.
+
+### 13.6 Renderers and speed (title screen, 1920x1080, RTX 3050 behind WSL)
+
+| Path | Device | fps |
+|---|---|---|
+| DXVK (Proton default), 32-bit | lavapipe (CPU) | 11.7 |
+| DXVK, `PROTON_USE_WOW64=1` | lavapipe 64-bit (CPU) | 11.6 |
+| wined3d, 32-bit | llvmpipe (CPU) | 14.4 |
+| wined3d, WoW64 | llvmpipe 64-bit (CPU) | 15.4 |
+| DXVK on Mesa dozen (Vulkan on D3D12) | RTX 3050 | hangs at device creation; dozen is Vulkan 1.2 without robustness2 anyway |
+| wined3d on Mesa d3d12 GL | RTX 3050 | runs on the host (`glxinfo`: D3D12 (NVIDIA GeForce RTX 3050), GL 4.6); inside Steam's container the driver cannot reach `/usr/lib/wsl`, and exposing it produced an exception storm |
+
+Good enough to test menus, overlay, updater and logic; not for timing-sensitive tests.
+
+#### 13.6.1 Getting the GPU into Steam's container (2026-12-20, round 2)
+
+Why the GPU rows above failed, and what makes one work:
+
+- **pressure-vessel will not share `/usr/lib/wsl`** ("Not sharing path ... because /usr is
+  reserved by the container framework"), and WSL's D3D12 stack only works at that exact path:
+  `libdxcore` loads the GPU vendor's user-mode driver from `/usr/lib/wsl/drivers/<inf>/`
+  (`libnvwgf2umx.so` here), a location the kernel's dxgkrnl reports. The host's copy is visible in
+  the container only as `/run/host/usr/lib/wsl`.
+- **Fix, test-bed only:** add `./lib/wsl type=link link=/run/host/usr/lib/wsl` to the runtime's
+  `usr-mtree.txt.gz` (the container's `/usr` is rebuilt from that manifest every start, so a plain
+  symlink in `files/` is not enough), and preload `libd3d12core.so:libd3d12.so` (pressure-vessel
+  rewrites `LD_LIBRARY_PATH` but imports `LD_PRELOAD` paths). Inside the container `wflinfo` then
+  reports `D3D12 (NVIDIA GeForce RTX 3050)`, GL 4.6. `bbcf-agentctl/linux/setup/slr_wsl_link.sh`
+  applies it to every installed runtime; a runtime update undoes it.
+- **32-bit needs new WoW64.** `libd3d12` exists only as 64-bit, so the game must run with
+  `PROTON_USE_WOW64=1` (its GL then goes through the 64-bit Unix side). A 32-bit D3D9 test program
+  under `PROTON_USE_WINED3D=1 PROTON_USE_WOW64=1 GALLIUM_DRIVER=d3d12` + the preload had
+  `libnvwgf2umx.so` mapped, i.e. rendered on the RTX 3050.
+- **BBCF on it (release/9-0 a141407, Steam-launched, `PROTON_USE_WINED3D=1 PROTON_USE_WOW64=1
+  GALLIUM_DRIVER=d3d12` + the preload):** `libnvwgf2umx.so` mapped in BBCF.exe, 57-60 fps at the
+  title and the main menu (the game's 60 cap; lavapipe/DXVK managed 11.7 on the same screen), the
+  main menu and the F1 overlay stay up past 30 s - the 13.3 crash does not happen on this path.
+  One more piece was needed: GStreamer's GL elements had to be ranked out
+  (`GST_PLUGIN_FEATURE_RANK=glupload:0,gldownload:0,glcolorconvert:0,glsinkbin:0,glimagesink:0`).
+  With GL available, winegstreamer's movie pipeline negotiated `video/x-raw(memory:GLMemory)` and
+  a GStreamer thread (`multiqueue0:src`) either hung the intro movie (white screen) or segfaulted;
+  decoding on the CPU plays the movies fine.
+- **DXVK cannot use this GPU.** Dozen is Vulkan 1.2 without `VK_EXT_robustness2` (also on Mesa
+  main as of 2026-12-20); DXVK 2.x requires Vulkan 1.3 and robustness2. GL via wined3d is the only
+  GPU path on a WSL test bed. Real Linux players run DXVK on their native Vulkan driver.
+- **The 17 GB log.** Forcing `GALLIUM_DRIVER=d3d12` while the driver cannot reach the GPU makes
+  `glx: failed to create drisw screen`; winex11 logs "couldn't initialize OpenGL, expect problems"
+  and then a Unix call jumps through an unresolved GL entry point. Wine turns that into an access
+  violation returned to the caller (`handle_syscall_fault c0000005`, execute fault at the pointer
+  itself), and the first process that touches GL (Proton's desktop process, before the game)
+  retries forever: three million faults in 11 s, each traced. A Wine robustness gap, reproduced
+  on purpose with the log capped; not something a player sees unless they force a GL driver that
+  cannot load.
+
+### 13.9 Controllers, measured (2026-12-20, round 2)
+
+Virtual pads through uinput (`bbcf-agentctl/linux/vpad.py`, real names and VID/PIDs), Proton 11,
+Steam-launched, release/9-0 a141407:
+
+| | Xbox 360 045E:028E | DualShock 4 054C:09CC | DualSense 054C:0CE6 | generic 0079:0011 |
+|---|---|---|---|---|
+| How Proton exposes it | XInput + DirectInput copy | XInput + DirectInput copy | XInput + DirectInput copy | XInput ("Elecom Gamepad") + DirectInput copy |
+| Mod's roster (hooks on) | one device, XI:n | one device, XI:n | one device, XI:n | one device, XI:n |
+
+- **Gate on (the default until now):** LocalInput does not start; the game's own pad input works
+  (an Xbox A press walks the title into the main menu). None of the mod's controller features exist.
+- **Hooks on (`ForceEnableControllerSettingHooks=1`):** every pad listed once - DirectInput's copy
+  is skipped as "an XInput pad, listed through XInput instead", so no double listing; pad 1 on P1,
+  pad 2 on P2; input from each reaches its side; unplug/plug (DS4 out, DS5 and the generic pad in)
+  is picked up from WM_DEVICECHANGE; the Controllers page lists them, "Plays for Player 2" moved a pad
+  and pinned it (kept in controllers.ini across a restart); the device page with the button map opens.
+  No startup crash.
+- **Differences from Windows:** every pad is "Xbox controller N" because Proton (SDL) presents all
+  of them as XInput; a PlayStation pad is not DirectInput as on Windows. An XInput slot reused by a
+  different pad counts as the same device reconnecting (same as Windows XInput).
+- **Not reproducible here:** the real-DualShock double listing of 8 (winebus's hidraw backend):
+  uinput has no hidraw and the WSL kernel has no UHID. With the DirectInput copy already skipped by
+  XInput match, a second hidraw copy would also be a DirectInput device with the same VID/PID and
+  should be skipped the same way; to confirm on real hardware.
+- **Steam Input on:** not exercised. Steam saw the pads (`controller.txt` lists their types) but kept
+  BBCF's opted-in mask at its default; `UseSteamControllerConfig` in localconfig.vdf did not change it.
+
+**Gate lifted** (commit "Controllers: lift the Wine/Proton gate"): `IsSafeToUseControllerHooks()` is
+true everywhere, the Wine prompt is no longer shown, and players whose `EnableControllerHooks = 0`
+was written by older builds (they rewrote it on every Wine launch) get it turned back on once.
+Someone who answered the old prompt with "Keep disabled" keeps their choice.
+
+### 13.7 Distros
+
+Proton runs inside the Steam Linux Runtime container (sniper for Proton 8/9, steamrt4 for 11),
+which supplies its own libraries; the host contributes only the kernel, the GPU driver, the
+display/audio servers and `/dev/input`. So the distro barely matters for Steam players. What
+does matter, in order: the **Proton version** (load order, §13.1), the **GPU driver**, and how
+Steam is packaged: native and Flatpak Steam behave the same for this; Snap Steam is known
+fragile; Steam Deck/SteamOS is native Steam with gamescope. **Lutris/Bottles/plain Wine** run
+without the container and with whatever Wine the user picked; the per-app override and the 4 GB
+detection work there too, but `WINE_LARGE_ADDRESS_AWARE` is not set by default outside Proton.
+Support and document Proton (current and one back) and the Deck; treat the rest as best effort.
+
+### 13.8 Still open
+
+Not exercised in these runs: file dialogs in fullscreen/gamescope, music conversion and the
+Jukebox under Proton, palettes, replays, training tools, the Steam overlay (its 32-bit preload
+cannot load into the 64-bit container launcher here), resolution changes, audio device changes,
+fonts, case sensitivity of custom files, `bbcfim://` links. WSLg's own PulseAudio deadlocks
+now and then and freezes the game (the tooling now runs a private null-sink server).
+
+## 14. Windows/Linux parity sweep (2026-12-20)
+
+Linux Steam + Proton 11 on the WSL test bed, `gpu` preset (RTX 3050, 60 fps), release/9-0 1abbddf
+plus the branch fixes. "Measured" means run in the game; "code" means read only. Evidence and
+screenshots: `D:\Temp\linuxtest\parity\`.
+
+| Feature | Linux result | Difference from Windows | Fix |
+|---|---|---|---|
+| Mod load, F1 overlay, fonts | Measured OK. Spanish UI renders accents; Japanese file names render in Wine's file dialog | none | - |
+| Setup wizard (fresh ini) | Measured OK, no Wine controller step any more | none | - |
+| Language switch (es) | Measured OK | none | - |
+| Stage browser | Measured OK (thumbnails) | none | - |
+| Jukebox window, playback | Measured OK (menu song playing) | none | - |
+| File dialog (Add songs) | Measured: Wine's own dialog, appears in front; the game window drops behind it while it is open | Windows shows the shell dialog over the game | - |
+| Music import/conversion | Converter picks PCM wave banks (no WMA encoder); end-to-end import through the dialog not completed (test tooling could not drive Wine's dialog reliably) | bigger files (5) | - |
+| Replay Theater, Replay Extras, rewind | Measured OK with Kam's replays: R went from 92 to 93 s, snapshot load success | none | - |
+| Training via teleport, hitbox overlay, input buffer, combo data, palette editor | Measured: windows draw | none | - |
+| Steam overlay (Shift+Tab) | Measured OK (Steam's 64-bit overlay renderer in the WoW64 process) | none | - |
+| Alt-tab | Measured OK, game keeps running | none | - |
+| Perf panel, relay check | Measured: opens, "nearest Valve relay 16 ms (38 relays)" | none | - |
+| Perf panel Wi-Fi/wired/VPN | Code: Wi-Fi shown as wired on kernels without wireless extensions; full-tunnel VPNs in other routing tables not seen | label only | f7fc8e2 (Wi-Fi); VPN tables open |
+| `bbcfim://` replay links | Were dead on Linux (prefix-only registration); now a freedesktop handler | handler lives in the Linux home | a0e844c |
+| Controllers | See 13.9 | names | 345b51d |
+| Online: lobby, ranked, palette/music sharing, handshake, spectating | Code: Steam calls through lsteamclient; Wine's crypto, bcrypt, WinINet/WinHTTP cover the rest | none known | - |
+| Lobby link paste (`steam://joinlobby`) | Code: Proton registers steam:// to its steam.exe; likely OK, untested | - | - |
+| Uploads/DB with servers blocked | Not exercised (production blocked; uploads off) | - | - |
+| Clear cache / uninstall | Not exercised; uninstall now also removes the Linux link handler | - | a0e844c |
+| Crash reporting | Not forced; handler installs; Wine minidumps worked in 9 | - | - |
+
+### 14.1 Second pass (2026-12-20)
+
+| Feature | Linux result | Difference from Windows | Fix |
+|---|---|---|---|
+| Music conversion, all formats | Measured: mp3, ogg, wav, flac, **m4a and opus** and a Japanese/mixed-case file name all converted to PCM wave banks at startup (m4a/opus decoded by Proton's Media Foundation; plain Wine could not, section 7) | PCM instead of WMA | docs: m4a/opus do import under Proton |
+| Custom song in a match | Not confirmed: DefaultMusic through character select still played a game song, and driving the Jukebox by mouse was unreliable on the test bed | - | measured OK in 14.2 |
+| Palettes | Measured: 3 custom palettes loaded from BBCF_IM\Palettes (36 read from disk); CSS picker not driven | none | - |
+| Training: state save/load (F5/F9) | Measured OK | none | - |
+| Training: dummy triggers, TAS record/playback | Not exercised | - | measured OK in 14.2 |
+| Hats | Measured: Santa hat on Kokonoe in a training match (Christmas stage); no hat on the character-select portrait art | as Windows | - |
+| Display: resolution / window mode | Not exercised | - | measured OK in 14.2 |
+| Audio device change (extra null sink made default, then removed) | Measured: game kept running | none | - |
+| Uninstall (throwaway instance) | Measured OK: BBCFIMUpdater --uninstall removed 181 files (918 MB), dialog shown | none | - |
+| Clear cache | Not exercised | - | measured OK in 14.2 |
+| Forced crash (Debug assert, Retry) | Measured: crash bundle written (logs.txt + crash.dmp, "dump ok=1") | none | - |
+| Ghost Bots page | Measured: "Create a bot" opens with the Steam friends list | none | - |
+| Replay database page, server blocked | Measured: page opens, "no answer from the replay database"; uploads off | none | - |
+| Unlimited Playback window | Debug assert imgui.cpp:8350 on a fresh install (both platforms) | - | fixed on linux-parity-2 |
+
+
+### 14.2 Third pass (2026-12-20)
+
+release/9-0 79fafce, Debug build, Proton 11, `gpu` preset, four parallel instances driven through
+the automation bridge. Every row below was measured in the game; evidence (screenshots) in
+`D:\Temp\linuxtest\parity\p3_*.png`, scripts in `D:\Temp\linuxtest\parity3\`. No Linux-only bug
+was found, so no code changed.
+
+| Feature | Linux result | Difference from Windows | Fix |
+|---|---|---|---|
+| Custom song replacing a game song | Measured OK. A one-CD playlist (Last Moments.mp3) playing for `050_btl_rgvsjn`: cue verified, entry 36 pointed at `BBCFIM_Music/050_btl_rgvsjn.pac`; in the Ragna vs Jin training match the game loaded it: "Audio engine playing ID 50 ... duration 20851 frames" = 347.5 s, the mp3's length (the shipped song is 18047 frames) | none | - |
+| Custom song as the every-match playlist | Measured OK with "A match starts with: the next CD": `c21202_purify.pac` loaded through XACT, "changed to track 21202 ... reason=queued-match-track" | none | - |
+| Jukebox click to play | Measured OK: the play corner on Rebellion switched the match's song ("reason=jukebox window") | none | - |
+| Training dummy action (Key Press trigger, notation 5A) | Measured OK: F6 -> "Trigger condition met: Key Press", "Trigger started source='notation' name='5A'", Jin does 5A | none | - |
+| TAS | Measured OK: base state saved, "666A" committed (3 frames), played back with the same inputs (6, 6, 6A) on both runs | none | - |
+| CSS palette (palettes.ini colour 2 = Kokonoe_Ragna.cfpl) | Measured OK: the character-select preview shows it, and in the match "ApplyDefaultCustomPalette char=Ragna slot=1 -> 'Kokonoe_Ragna'" with the palette on screen | none | - |
+| Display: fullscreen -> windowed, 1920x1080 -> 1280x720 | Measured OK through Settings > Interface: D3D ResetEx D3D_OK each time, "Keep these display settings?" answered by click ("kept"), the 15 s timeout reverted cleanly, the overlay draws at the new size and clicks land exactly (imguiPos = osPos at 1280x720; at 1920x1060 client the mod maps 1060 -> 1080 correctly) | none | - |
+| Clear cache | Measured OK: Caches ticked, "Caches: deleted 1 of 1 files" (HookAddrCache.bin); the next start wrote it again | none | - |
+
+**Why the earlier custom-song attempt heard a game song.** Two test mistakes, not Linux bugs:
+
+- `DefaultMusic` holds a *game* track id. It only moves character select's music cursor (`DefaultSelections::Tick`
+  -> `MusicCatalog::DefaultTrack`, which returns -1 for any id outside the game's song catalogue),
+  so a custom id (43464) does nothing, and a teleport into a match skips the music panel anyway.
+  Custom songs reach a match through the Jukebox: a playlist that plays for a game song (the
+  filename-table replacement) or the every-match playlist.
+- The every-match playlist plays only when the footer's "A match starts with" is "the next CD"
+  (`MatchStartTrack=1` in `music_preferences.ini`); the default is "the song picked".
+- The Jukebox clicks that "did not switch tracks" were sent to a minimised instance (below).
+
+**Test-bed facts found on the way** (tooling, not the mod):
+
+- With several fullscreen instances, wined3d minimises every one that loses focus and WSLg never
+  restores it. Keys, clicks and X screenshots of it go stale while the game keeps running.
+  `bbcflx -i NAME restore` fixes it (winrestore.exe inside the prefix). This is the same
+  minimise-on-deactivate a real Windows fullscreen D3D9 game does; on a real Linux desktop the
+  window manager restores it on alt-tab (section 14: alt-tab OK).
+- The dummy action fired with the Training tools switch off. That is by design for Debug
+  automation runs (`TrainingTools::Enabled()` ignores the switch while automation is on); a
+  player has to turn the switch on, on both platforms.
+
+
+Still needs real hardware or a second account: online matches, lobbies, spectating, palette/music
+sharing between two players; DXVK on a native GPU (the test bed can only use wined3d on d3d12); a
+real PlayStation pad (raw-HID double listing); Wi-Fi detection on a real Wi-Fi card; Steam Deck
+(gamescope, Game Mode, no browser for bbcfim:// links).

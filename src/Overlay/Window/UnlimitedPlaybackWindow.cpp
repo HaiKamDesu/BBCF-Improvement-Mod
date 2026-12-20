@@ -1,3 +1,4 @@
+#include "Overlay/Seasonal.h"
 #include "UnlimitedPlaybackWindow.h"
 
 #include "Core/NativeFileDialog.h"
@@ -17,6 +18,8 @@
 #include "Overlay/WindowContainer/WindowContainer.h"
 #include "Overlay/WindowManager.h"
 #include "Overlay/WindowContainer/WindowType.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Network/TestLink.h"
 
 #include <Windows.h>
 #include <commdlg.h>
@@ -1279,6 +1282,13 @@ void UnlimitedPlaybackWindow::Draw() {
     if (selectedTriggerType < 0) {
         ImGui::TextWrapped("%s", L("No trigger is drawing from a library yet. Add an action on the Training page and point it at one.").c_str());
         DrawActivityAndToasts(mgr);
+        // Close what this function opened (up_settings, the columns, then up_main) before leaving early:
+        // returning inside them made the window's End() run on a child - the Debug build
+        // asserts in imgui.cpp ("Must call EndChild() and not End()"), Release draws the
+        // following windows into the wrong parent. Hit on every fresh install.
+        ImGui::EndChild();
+        ImGui::Columns(1);
+        ImGui::EndChild();
         return;
     }
     ImGui::Text(L("%s Config").c_str(), triggerNames[selectedTriggerType]);
@@ -1435,34 +1445,129 @@ void DrawPlaybackHotkeyBind(UnlimitedPlaybackManager& mgr, HotkeyManager::Action
     }
 }
 
+// The loop's two on-screen notes, as cards in the mod's look (2026-12-16 restyle): a mark in a
+// round field, what is happening and a faint line under it; the countdown adds the seconds left
+// in large type and a bar that empties as they run out.
+static void DrawLoopNoteBody(LabUi::Icon icon, ImU32 iconColour, const char* title, const char* note,
+    float remaining = -1.0f, float total = 0.0f) {
+    const float em = LabUi::Em();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    // As wide as the text needs (the window fits its content), the seconds included.
+    const float side0 = 30.0f * em;
+    const float textW = (std::max)(ImGui::CalcTextSize(title).x, ImGui::CalcTextSize(note).x);
+    const float secsW = remaining >= 0.0f ? ImGui::GetFontSize() * 1.6f * 2.6f + 10.0f * em : 0.0f;
+    const float w = (std::max)(260.0f * em, side0 + 10.0f * em + textW + secsW + 4.0f * em);
+    const float side = 30.0f * em;
+    const float lineH = ImGui::GetTextLineHeight();
+    draw->AddCircleFilled(ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.5f, LabUi::Field(), 32);
+    LabUi::DrawIcon(draw, icon, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), 14.0f * em, iconColour);
+    const float tx = p.x + side + 10.0f * em;
+    const float ty = p.y + (side - lineH * 2.0f - 2.0f * em) * 0.5f;
+    float textRight = p.x + w;
+    if (remaining >= 0.0f) {
+        const std::string secs = FormatText("%.1fs", remaining);
+        ImFont* font = ImGui::GetFont();
+        const float big = ImGui::GetFontSize() * 1.6f;
+        const ImVec2 size = font->CalcTextSizeA(big, FLT_MAX, 0.0f, secs.c_str());
+        draw->AddText(font, big, ImVec2(p.x + w - size.x, p.y + (side - size.y) * 0.5f), LabUi::Text(), secs.c_str());
+        textRight -= size.x + 10.0f * em;
+    }
+    LabUi::TextEllipsis(draw, ImVec2(tx, ty), textRight, title, LabUi::Text());
+    LabUi::TextEllipsis(draw, ImVec2(tx, ty + lineH + 2.0f * em), textRight, note, LabUi::Faint());
+    float height = side;
+    if (remaining >= 0.0f) {
+        const float barY = p.y + side + 10.0f * em;
+        const float barH = 4.0f * em;
+        const float fraction = total > 0.0f ? (std::max)(0.0f, (std::min)(1.0f, remaining / total)) : 0.0f;
+        draw->AddRectFilled(ImVec2(p.x, barY), ImVec2(p.x + w, barY + barH), LabUi::Field(), barH * 0.5f);
+        if (fraction > 0.0f) {
+            draw->AddRectFilled(ImVec2(p.x, barY), ImVec2(p.x + w * fraction, barY + barH), LabUi::Accent(), barH * 0.5f);
+        }
+        height += 10.0f * em + barH;
+    }
+    ImGui::Dummy(ImVec2(w, height));
+}
+
+// The card's window look: solid, rounded, a little padding.
+struct LoopNoteLook {
+    explicit LoopNoteLook(bool popup) : m_popup(popup) {
+        const float em = LabUi::Em();
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+        ImGui::PushStyleVar(popup ? ImGuiStyleVar_PopupRounding : ImGuiStyleVar_WindowRounding, 9.0f * em);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+        ImGui::PushStyleVar(popup ? ImGuiStyleVar_PopupBorderSize : ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleColor(popup ? ImGuiCol_PopupBg : ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel(0.96f)));
+    }
+    ~LoopNoteLook() {
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(4);
+    }
+    bool m_popup;
+};
+
+// Dev builds, in a TestLink copy: "loop.ui banner" / "loop.ui countdown" show the loop's
+// position-setup banner or its setup countdown for five seconds, for screenshots of each.
+static ULONGLONG g_devLoopBannerUntil = 0;
+static ULONGLONG g_devLoopCountdownUntil = 0;
+
 void DrawUnlimitedPlaybackLoopSetupIndicatorStandalone() {
     auto& mgr = UnlimitedPlaybackManager::Instance();
+#ifdef BBCF_DEV_TOOLS
+    static bool s_registered = false;
+    if (!s_registered && TestLink::Active()) {
+        s_registered = true;
+        TestLink::RegisterCommand("loop.ui", [](const std::string& what) {
+            if (what == "banner") g_devLoopBannerUntil = GetTickCount64() + 5000;
+            else if (what == "countdown") g_devLoopCountdownUntil = GetTickCount64() + 5000;
+        });
+    }
+#endif
+    const ULONGLONG now = GetTickCount64();
 
-    if (mgr.IsLoopPositionSetupActive()) {
+    if (mgr.IsLoopPositionSetupActive() || now < g_devLoopBannerUntil) {
         // Deliberately NOT a modal: a focused ImGui window sets WantCaptureKeyboard, which makes
         // PassKeyboardInputToGame() freeze the game's keyboard state (hooks_bbcf.cpp) and the
         // forced reset combo's key releases would never reach the game.
         const ImGuiIO& io = ImGui::GetIO();
+        LabUi::Scope look;
         ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.25f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::Begin("##up_loop_position_setup_banner", nullptr,
-            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
-            ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-            ImGuiWindowFlags_NoSavedSettings)) {
-            ImGui::TextUnformatted(L("Setting up loop reset position...").c_str());
-            ImGui::TextUnformatted(L("Inputs are temporarily overridden; this happens once per lab session.").c_str());
+        bool visible = false;
+        {
+            LoopNoteLook card(false);
+            visible = ImGui::Begin("##up_loop_position_setup_banner", nullptr,
+                ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                ImGuiWindowFlags_NoSavedSettings);
+        }
+        if (visible) {
+            DrawLoopNoteBody(LabUi::Icon_Refresh, LabUi::Gold(), L("Setting up loop reset position...").c_str(),
+                L("Inputs are temporarily overridden; this happens once per lab session.").c_str());
         }
         ImGui::End();
     }
     float loopSetupRemaining = 0.0f;
     float loopSetupTotal = 0.0f;
-    if (mgr.GetLoopSetupCountdown(&loopSetupRemaining, &loopSetupTotal)) {
+    if (!mgr.GetLoopSetupCountdown(&loopSetupRemaining, &loopSetupTotal) && now < g_devLoopCountdownUntil) {
+        loopSetupTotal = 5.0f;
+        loopSetupRemaining = (g_devLoopCountdownUntil - now) / 1000.0f;
+    }
+    if (loopSetupRemaining > 0.0f) {
         ImGui::OpenPopup(L("Loop Setup Countdown").c_str());
     }
-    if (ImGui::BeginPopupModal(L("Loop Setup Countdown").c_str(), nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize)) {
+    LabUi::Scope look;
+    bool open = false;
+    {
+        // Centred on the screen whatever its size: always, since it fits its content.
+        const ImGuiIO& io = ImGui::GetIO();
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        LoopNoteLook card(true);
+        open = ImGui::BeginPopupModal(L("Loop Setup Countdown").c_str(), nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize);
+    }
+    if (open) {
         if (loopSetupTotal > 0.0f && loopSetupRemaining > 0.0f) {
-            const float progress = loopSetupRemaining / loopSetupTotal;
-            ImGui::ProgressBar(progress, ImVec2(360.0f, 0.0f));
-            ImGui::Text("%s", FormatText(L("%.1f seconds").c_str(), loopSetupRemaining).c_str());
+            DrawLoopNoteBody(LabUi::Icon_Pause, LabUi::Accent(), L("Get into position").c_str(),
+                L("The loop's next run starts after this").c_str(), loopSetupRemaining, loopSetupTotal);
         } else {
             ImGui::CloseCurrentPopup();
         }

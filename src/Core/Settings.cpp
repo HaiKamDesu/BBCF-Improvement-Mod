@@ -5,6 +5,7 @@
 #include "utils.h"
 #include <regex>
 #include "Core/interfaces.h"
+#include "D3D9EXWrapper/ScreenScaling.h"
 
 #include <atlstr.h>
 #include <ctime>
@@ -161,6 +162,37 @@ bool Settings::WaitUntilLoaded(DWORD timeoutMs, const char* waiter)
 	return ok;
 }
 
+int Settings::EffectiveMenuSize()
+{
+	const int chosen = settingsIni.menusize;
+	if (chosen >= 1 && chosen <= 4)
+		return chosen;
+	// Automatic: by the height the overlay is drawn at. That is the custom render size in the
+	// viewport modes that have one, else the monitor the game is on.
+	int height = 0;
+	if (settingsIni.viewport == 2)
+		height = settingsIni.renderheight;
+	else if (settingsIni.viewport == 3)
+		height = 768;
+	else
+	{
+		const HWND window = g_gameProc.hWndGameWindow;
+		MONITORINFO info = { sizeof(info) };
+		if (GetMonitorInfoW(MonitorFromWindow(window ? window : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY), &info))
+			height = info.rcMonitor.bottom - info.rcMonitor.top;
+		else
+			height = GetSystemMetrics(SM_CYSCREEN);
+	}
+	const int size = height < 900 ? 1 : height < 1300 ? 2 : height < 1900 ? 3 : 4;
+	static int logged = -1;
+	if (logged != size)
+	{
+		logged = size;
+		LOG(1, "[Settings] MenuSize automatic: %d px high -> size %d\n", height, size);
+	}
+	return size;
+}
+
 void Settings::applySettingsIni(D3DPRESENT_PARAMETERS* pPresentationParameters)
 {
 	if (settingsIni.viewport != VIEWPORT_DEFAULT)
@@ -169,6 +201,10 @@ void Settings::applySettingsIni(D3DPRESENT_PARAMETERS* pPresentationParameters)
 		pPresentationParameters->BackBufferWidth = settingsIni.renderwidth;
 	}
 
+	// The legacy overrides of the game's own V-SYNC / Anti-alias options, until they have been
+	// moved into those options (GameDisplayOptions, DisplayOptionsMigrated). After that the game's
+	// own values decide, from either its menu or the mod's Interface page.
+	if (!settingsIni.displayOptionsMigrated)
 	switch (Settings::settingsIni.antialiasing)
 	{
 	case 0:
@@ -189,7 +225,12 @@ void Settings::applySettingsIni(D3DPRESENT_PARAMETERS* pPresentationParameters)
 
 	applyRuntimeSettings();
 
-	pPresentationParameters->PresentationInterval = settingsIni.vsync ? D3DPRESENT_INTERVAL_DEFAULT : D3DPRESENT_INTERVAL_IMMEDIATE;
+	if (!settingsIni.displayOptionsMigrated)
+		pPresentationParameters->PresentationInterval = settingsIni.vsync ? D3DPRESENT_INTERVAL_DEFAULT : D3DPRESENT_INTERVAL_IMMEDIATE;
+
+	// The game picture's fit: a window-sized backbuffer when the game's resolution is not the
+	// window's (ScreenScaling). Last, so it sees the size the game asked for.
+	ScreenScaling::OnPresentParams(pPresentationParameters);
 
 
 	//pPresentationParameters->Windowed = !settingsIni.fullscreen;
@@ -354,6 +395,7 @@ bool Settings::loadSettingsFile()
                 LOG(1, "Settings::loadSettingsFile - SwapControllerPos forced off due to a known startup crash issue.\n");
         }
         settingsIni.swapControllerPos = false;
+
 	MemoryBarrier();
 	settingsFileLoaded = true;
 	ForceLog("[Init][Settings] loadSettingsFile success\n");

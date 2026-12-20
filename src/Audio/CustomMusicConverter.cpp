@@ -20,6 +20,8 @@
 #include <vector>
 #include <string>
 #include <mutex>
+#include <map>
+#include <cmath>
 #include <new>
 #include <stdexcept>
 
@@ -175,6 +177,119 @@ static std::string GetDisplayName(const std::string& filename) {
 }
 
 // ============================================================================
+// How much of a volume goes into the file (see the header, 2026-12-20)
+// ============================================================================
+float BakeRoomDb(float peakDb, float tagGainDb) {
+    // The limiter's ceiling is 0.977 of full scale (AudioDecode.cpp kCeiling), -0.2 dBFS.
+    return -peakDb + 20.0f * std::log10(0.977f) - tagGainDb;
+}
+
+float BakedGainDb(float requestedDb, float roomDb) {
+    if (requestedDb <= 0.0f) return requestedDb;
+    return (std::min)(requestedDb, (std::max)(0.0f, roomDb));
+}
+
+namespace {
+    struct BakeRoom { float roomDb = 0.0f; unsigned long long size = 0, time = 0; bool checked = false; };
+    std::mutex g_bakeMutex;
+    std::map<std::string, BakeRoom> g_bakeRooms;   // by NormalizedSourcePath
+    bool g_bakeLoaded = false;
+
+    std::string NormalizedSourcePath(const std::string& path) {
+        std::string out;
+        out.reserve(path.size());
+        for (char c : path) {
+            if (c == '/') c = '\\';
+            if (c == '\\' && !out.empty() && out.back() == '\\') continue;
+            out += (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        }
+        return out;
+    }
+
+    bool StatSource(const std::string& path, unsigned long long& size, unsigned long long& time) {
+        WIN32_FILE_ATTRIBUTE_DATA info = {};
+        if (!GetFileAttributesExW(utf8_to_utf16(path).c_str(), GetFileExInfoStandard, &info)) return false;
+        size = ((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+        time = ((unsigned long long)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
+        return true;
+    }
+
+    std::string BakeFilePath() { return GamePath("BBCF_IM/music_headroom.ini"); }
+
+    // Under g_bakeMutex.
+    void LoadBakeRooms() {
+        if (g_bakeLoaded) return;
+        g_bakeLoaded = true;
+        std::ifstream in(utf8_to_utf16(BakeFilePath()));
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            // room<TAB>size<TAB>time<TAB>path
+            BakeRoom r;
+            size_t a = line.find('\t'), b = a == std::string::npos ? a : line.find('\t', a + 1),
+                   c = b == std::string::npos ? b : line.find('\t', b + 1);
+            if (c == std::string::npos) continue;
+            r.roomDb = (float)atof(line.substr(0, a).c_str());
+            r.size = _strtoui64(line.substr(a + 1, b - a - 1).c_str(), nullptr, 10);
+            r.time = _strtoui64(line.substr(b + 1, c - b - 1).c_str(), nullptr, 10);
+            g_bakeRooms[line.substr(c + 1)] = r;
+        }
+    }
+
+    // Under g_bakeMutex.
+    void SaveBakeRooms() {
+        std::ofstream out(utf8_to_utf16(BakeFilePath()), std::ios::trunc);
+        if (!out.is_open()) return;
+        out << "; How loud each song can be made before its peaks reach the limiter (dB), so the\n"
+               "; Jukebox knows what part of a song's volume is in its file. Safe to delete.\n";
+        for (const auto& kv : g_bakeRooms) {
+            char room[32];
+            sprintf_s(room, "%.3f", kv.second.roomDb);
+            out << room << '\t' << kv.second.size << '\t' << kv.second.time << '\t' << kv.first << '\n';
+        }
+    }
+}
+
+void RememberBakeRoom(const std::string& sourcePath, float roomDb) {
+    if (sourcePath.empty() || !(roomDb > -200.0f && roomDb < 200.0f)) return;
+    BakeRoom r;
+    if (!StatSource(sourcePath, r.size, r.time)) return;
+    r.roomDb = roomDb;
+    r.checked = true;
+    std::lock_guard<std::mutex> lock(g_bakeMutex);
+    LoadBakeRooms();
+    const std::string key = NormalizedSourcePath(sourcePath);
+    auto it = g_bakeRooms.find(key);
+    if (it != g_bakeRooms.end() && it->second.size == r.size && it->second.time == r.time &&
+        std::fabs(it->second.roomDb - roomDb) < 0.001f) {
+        it->second.checked = true;
+        return;
+    }
+    g_bakeRooms[key] = r;
+    SaveBakeRooms();
+}
+
+bool FindBakeRoom(const std::string& sourcePath, float& roomDb) {
+    if (sourcePath.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_bakeMutex);
+    LoadBakeRooms();
+    auto it = g_bakeRooms.find(NormalizedSourcePath(sourcePath));
+    if (it == g_bakeRooms.end()) return false;
+    if (!it->second.checked) {
+        // Once a session: a file changed since it was measured is measured again when it is
+        // next converted (and converted again: its volume is in its file).
+        unsigned long long size = 0, time = 0;
+        if (!StatSource(sourcePath, size, time) || size != it->second.size || time != it->second.time) {
+            g_bakeRooms.erase(it);
+            return false;
+        }
+        it->second.checked = true;
+    }
+    roomDb = it->second.roomDb;
+    return true;
+}
+
+// ============================================================================
 // MP3 -> WMA transcoding via Windows Media Foundation
 // ============================================================================
 // Decodes the MP3 to PCM (44100 Hz stereo 16-bit, resampling / upmixing as
@@ -207,8 +322,9 @@ static bool TranscodeToWma(const std::string& srcPath,
         LogCustom("Decode failed for '%s': %s\n", srcPath.c_str(), decodeError.c_str());
         return false;
     }
+    const float peakDb = AudioDecode::HeadroomDb(pcmData);
     if (headroomOut)
-        *headroomOut = -AudioDecode::HeadroomDb(pcmData); // peak -6 dBFS -> +6 dB to spare
+        *headroomOut = -peakDb; // peak -6 dBFS -> +6 dB to spare
 
     // A file that has been through MP3Gain, foobar2000, loudgain or anything else that
     // writes ReplayGain already knows how far off a sensible level it is, and that number
@@ -218,7 +334,15 @@ static bool TranscodeToWma(const std::string& srcPath,
     if (tagGainOut)
         *tagGainOut = tag.found ? tag.trackGainDb : 0.0f;
 
-    const float effectiveGain = (tag.found ? tag.trackGainDb : 0.0f) + gainDb;
+    // Only what fits under the limiter is baked; the rest of a boost is played (BakeRoomDb).
+    const float tagDb = tag.found ? tag.trackGainDb : 0.0f;
+    const float room = BakeRoomDb(peakDb, tagDb);
+    RememberBakeRoom(srcPath, room);
+    const float bakedDb = BakedGainDb(gainDb, room);
+    if (bakedDb != gainDb)
+        LogCustom("Volume %+.1f dB for '%s': %+.1f dB in the file (its peaks' room), %+.1f dB played\n",
+            gainDb, srcPath.c_str(), bakedDb, gainDb - bakedDb);
+    const float effectiveGain = tagDb + bakedDb;
     AudioDecode::ApplyGainDb(pcmData, effectiveGain, TARGET_CHANNELS, TARGET_RATE);
 
     double pcmSeconds = (double)pcmData.size() / (TARGET_RATE * TARGET_CHANNELS * 2);
@@ -451,14 +575,23 @@ static bool TranscodeToPcm(const std::string& srcPath,
 
     // Identical to the WMA path, deliberately: same headroom sign convention, same
     // tag-plus-offset gain, so a track sounds the same whichever format it is built as.
+    const float peakDb = AudioDecode::HeadroomDb(pcmData);
     if (headroomOut)
-        *headroomOut = -AudioDecode::HeadroomDb(pcmData); // peak -6 dBFS -> +6 dB to spare
+        *headroomOut = -peakDb; // peak -6 dBFS -> +6 dB to spare
 
     const ReplayGain::Tag tag = ReplayGain::Read(srcPath);
     if (tagGainOut)
         *tagGainOut = tag.found ? tag.trackGainDb : 0.0f;
 
-    const float effectiveGain = (tag.found ? tag.trackGainDb : 0.0f) + gainDb;
+    // Only what fits under the limiter is baked; the rest of a boost is played (BakeRoomDb).
+    const float tagDb = tag.found ? tag.trackGainDb : 0.0f;
+    const float room = BakeRoomDb(peakDb, tagDb);
+    RememberBakeRoom(srcPath, room);
+    const float bakedDb = BakedGainDb(gainDb, room);
+    if (bakedDb != gainDb)
+        LogCustom("Volume %+.1f dB for '%s': %+.1f dB in the file (its peaks' room), %+.1f dB played\n",
+            gainDb, srcPath.c_str(), bakedDb, gainDb - bakedDb);
+    const float effectiveGain = tagDb + bakedDb;
     AudioDecode::ApplyGainDb(pcmData, effectiveGain, TARGET_CHANNELS, TARGET_RATE);
 
     const size_t frameBytes = TARGET_CHANNELS * 2; // 16-bit
@@ -1255,7 +1388,8 @@ bool ConvertAudioToPac(const std::string& srcPath,
 }
 
 std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(const CustomMusicProgressCallback& progress,
-                                                         const CustomMusicGainLookup& gainLookup) {
+                                                         const CustomMusicGainLookup& gainLookup,
+                                                         const std::vector<std::string>& extraPaths) {
     std::vector<CustomTrackInfo> result;
 
     // Media Foundation's MFT activation needs COM on this thread. The game's
@@ -1298,6 +1432,14 @@ std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(const CustomMusicProgre
             } while (FindNextFileW(hFind, &findData));
             FindClose(hFind);
         }
+    }
+    // Songs kept elsewhere: their full path is their name (id, volume and cue all key off it).
+    for (const std::string& extra : extraPaths) {
+        const DWORD attrs = GetFileAttributesW(utf8_to_utf16(extra).c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+            AudioDecode::IsSupportedExtension(GetExtensionLower(extra)) &&
+            std::find(mp3Files.begin(), mp3Files.end(), extra) == mp3Files.end())
+            mp3Files.push_back(extra);
     }
     if (mp3Files.empty()) {
         LogCustom("No supported audio files found in %s\n", GamePath(CUSTOM_DIR_REL).c_str());
@@ -1343,6 +1485,7 @@ std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(const CustomMusicProgre
     if (progress) progress(0, (int)mp3Files.size(), "Scanning custom music");
 
     std::vector<int> assignedIds;
+    std::vector<std::string> expectedNames;   // every song's .pac name now, converted or not
     for (size_t fileIndex = 0; fileIndex < mp3Files.size(); ++fileIndex) {
         const std::string& mp3Filename = mp3Files[fileIndex];
         if (progress) progress((int)fileIndex, (int)mp3Files.size(), mp3Filename);
@@ -1351,7 +1494,8 @@ std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(const CustomMusicProgre
             trackId = (trackId == 99999) ? 10000 : trackId + 1;
         }
         assignedIds.push_back(trackId);
-        std::string displayName = GetDisplayName(mp3Filename);
+        const bool external = mp3Filename.find_first_of("\\/") != std::string::npos;
+        std::string displayName = GetDisplayName(external ? mp3Filename.substr(mp3Filename.find_last_of("\\/") + 1) : mp3Filename);
         std::string sanitized = SanitizeCueName(displayName);
 
         // Cue name: "c<id>_<name>" capped at 14 chars. The id prefix alone
@@ -1363,8 +1507,9 @@ std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(const CustomMusicProgre
         if (cueName.size() > MAX_CUE_NAME_LEN) cueName.resize(MAX_CUE_NAME_LEN);
 
         std::string pacFilename = cueName; // without .pac extension
+        expectedNames.push_back(cueName);
         std::string pacPath = GamePath(std::string(BGM_DIR_REL) + "/" + cueName + ".pac");
-        std::string mp3Path = GamePath(std::string(CUSTOM_DIR_REL) + "/" + mp3Filename);
+        std::string mp3Path = external ? mp3Filename : GamePath(std::string(CUSTOM_DIR_REL) + "/" + mp3Filename);
 
         const float gainDb = gainLookup ? gainLookup(mp3Filename) : 0.0f;
 
@@ -1388,6 +1533,13 @@ std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(const CustomMusicProgre
             else
                 cachedGain = 0.0f; // no stamp means it was built before volumes existed
             gainMatches = (cachedGain == effectiveGain);
+            // A boost made before only part of one was baked (BakeRoomDb, 2026-12-20) had it
+            // all squashed into the file: made again, so the rest can be played on top.
+            float room = 0.0f;
+            if (gainMatches && gainDb > 0.0f && !FindBakeRoom(mp3Path, room)) {
+                LogCustom("'%s' was made at %+.1f dB before boosts were split: made again\n", mp3Filename.c_str(), gainDb);
+                gainMatches = false;
+            }
         }
         WIN32_FILE_ATTRIBUTE_DATA pacInfo = {}, mp3Info = {};
         bool pacExists = GetFileAttributesExA(pacPath.c_str(), GetFileExInfoStandard, &pacInfo) != 0;
@@ -1469,7 +1621,191 @@ std::vector<CustomTrackInfo> ConvertCustomMusicOnStartup(const CustomMusicProgre
     MFShutdown();
     if (coInitialized) CoUninitialize();
 
+    // A song renamed, moved or removed leaves its old c<id>_*.pac behind (the id comes from the
+    // file name): tens of MB each, never read again. Only this converter writes that pattern.
+    {
+        std::sort(expectedNames.begin(), expectedNames.end());
+        WIN32_FIND_DATAW fd;
+        const std::wstring dir = utf8_to_utf16(GamePath(std::string(BGM_DIR_REL) + "/"));
+        HANDLE h = FindFirstFileW((dir + L"c*.pac*").c_str(), &fd);
+        int removed = 0;
+        unsigned long long freed = 0;
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                const std::string name = utf16_to_utf8(fd.cFileName);
+                // c + five digits + '_' ... + ".pac" or ".pac.gain"
+                if (name.size() < 11 || name[6] != '_' || !std::all_of(name.begin() + 1, name.begin() + 6, ::isdigit)) continue;
+                const size_t ext = name.find(".pac");
+                if (ext == std::string::npos || (name.compare(ext, std::string::npos, ".pac") != 0 && name.compare(ext, std::string::npos, ".pac.gain") != 0)) continue;
+                if (std::binary_search(expectedNames.begin(), expectedNames.end(), name.substr(0, ext))) continue;
+                if (DeleteFileW((dir + fd.cFileName).c_str())) {
+                    ++removed;
+                    freed += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (removed)
+            LogCustom("Removed %d leftover file(s) of songs no longer in the list (%.0f MB)\n", removed, freed / 1048576.0);
+    }
+
     LogCustom("Custom music processing complete: %d track(s) ready\n", (int)result.size());
     if (progress) progress((int)mp3Files.size(), (int)mp3Files.size(), "Custom music ready");
     return result;
+}
+
+// ============================================================================
+// Shared songs: MS-ADPCM wave banks (Audio/MusicShare)
+// ============================================================================
+// The PCM layout with format tag 2. XACT's mini format stores an ADPCM block as the bytes
+// per channel less 22 (ADPCM_MINIWAVEFORMAT_BLOCKALIGN_CONVERSION_OFFSET); the samples per
+// block follow from it. PlayRegion is the whole blocks; no seek tables.
+// The wave bank header (everything before the audio) of one MS-ADPCM entry named `waveBankName`.
+static bool BuildAdpcmWaveBankHead(const std::string& waveBankName, size_t adpcmSize, unsigned int rate,
+                                   unsigned int channels, unsigned long long durationSamples,
+                                   std::vector<unsigned char>& head, std::string* errorOut) {
+    const unsigned int blockPerChannel = 256;
+    if ((channels != 1 && channels != 2) || rate < 8000 || rate > 48000 || adpcmSize == 0 ||
+        adpcmSize % (blockPerChannel * channels) != 0) {
+        if (errorOut) *errorOut = "not a valid shared song";
+        return false;
+    }
+    const unsigned int miniFormat = (2u & 0x3)                                  // ADPCM
+                                  | ((channels & 0x7) << 2)
+                                  | ((rate & 0x3FFFF) << 5)
+                                  | (((blockPerChannel - 22) & 0xFF) << 23);
+
+    std::vector<unsigned char> bankData(96, 0);
+    *(unsigned int*)&bankData[0] = 0x00080000;
+    *(unsigned int*)&bankData[4] = 1;
+    const size_t nameLen = (std::min)(waveBankName.size(), (size_t)MAX_BANK_NAME_LEN);
+    memcpy(&bankData[8], waveBankName.c_str(), nameLen);
+    *(unsigned int*)&bankData[72] = 24;
+    *(unsigned int*)&bankData[76] = 64;
+    *(unsigned int*)&bankData[80] = 4;
+
+    std::vector<unsigned char> entryMeta(24, 0);
+    *(unsigned int*)&entryMeta[0]  = (unsigned int)((durationSamples & 0x0FFFFFFFull) << 4);
+    *(unsigned int*)&entryMeta[4]  = miniFormat;
+    *(unsigned int*)&entryMeta[12] = (unsigned int)adpcmSize;
+
+    const unsigned int seg0_off = 52, seg0_len = (unsigned int)bankData.size();
+    const unsigned int seg1_off = seg0_off + seg0_len, seg1_len = (unsigned int)entryMeta.size();
+    const unsigned int seg4_off = (seg1_off + seg1_len + 3) & ~3u;
+    const unsigned int seg4_len = (unsigned int)adpcmSize;
+    head.assign(seg4_off, 0);
+    memcpy(&head[0], "WBND", 4);
+    *(unsigned int*)&head[4] = 46;
+    *(unsigned int*)&head[8] = 44;
+    *(unsigned int*)&head[12] = seg0_off; *(unsigned int*)&head[16] = seg0_len;
+    *(unsigned int*)&head[20] = seg1_off; *(unsigned int*)&head[24] = seg1_len;
+    *(unsigned int*)&head[44] = seg4_off; *(unsigned int*)&head[48] = seg4_len;
+    memcpy(&head[seg0_off], bankData.data(), bankData.size());
+    memcpy(&head[seg1_off], entryMeta.data(), entryMeta.size());
+    return true;
+}
+
+bool WriteAdpcmPac(const std::string& outPacPath, const std::string& waveBankName,
+                   const std::vector<unsigned char>& adpcm, unsigned int rate, unsigned int channels,
+                   unsigned long long durationSamples, std::string* errorOut) {
+    std::vector<unsigned char> head;
+    if (!BuildAdpcmWaveBankHead(waveBankName, adpcm.size(), rate, channels, durationSamples, head, errorOut))
+        return false;
+    const size_t nameLen = (std::min)(waveBankName.size(), (size_t)MAX_BANK_NAME_LEN);
+
+    // The custom songs' sound bank (cue 000_btl_rg), pointing at this wave bank by name.
+    std::vector<unsigned char> xsb = BuildSoundBank(CUSTOM_JUKEBOX_BANK_NAME);
+    memset(&xsb[0x8A], 0, 64);
+    memcpy(&xsb[0x8A], waveBankName.c_str(), nameLen);
+    // XACT checks a sound bank's CRC (CRC-16/X-25 of everything from +0x12, at +8) and
+    // refuses one that does not match, so the renamed reference needs a new one.
+    {
+        unsigned short crc = 0xFFFF;
+        for (size_t i = 0x12; i < xsb.size(); ++i) {
+            crc ^= xsb[i];
+            for (int k = 0; k < 8; ++k)
+                crc = (crc & 1) ? (unsigned short)((crc >> 1) ^ 0x8408) : (unsigned short)(crc >> 1);
+        }
+        crc ^= 0xFFFF;
+        memcpy(&xsb[8], &crc, 2);
+    }
+
+    size_t gap = 0;
+    const std::vector<unsigned char> fpac = BuildFpacHeader(CUSTOM_JUKEBOX_BANK_NAME, xsb.size(), head.size() + adpcm.size(), &gap);
+    std::vector<FilePiece> pieces;
+    pieces.push_back({ fpac.data(), fpac.size(), 0 });
+    pieces.push_back({ xsb.data(), xsb.size(), gap });
+    pieces.push_back({ head.data(), head.size(), 0 });
+    pieces.push_back({ adpcm.data(), adpcm.size(), 0 });
+    return WritePiecesAtomically(pieces, outPacPath, errorOut);
+}
+
+// The same MS-ADPCM wave bank under a shipped track's own sound bank (its cue name and authoring
+// values, byte for byte, as in BuildReplacementPacFromPac): the wave bank answers to the name the
+// sound bank asks for. Music sharing's overlay songs (Bang's theme, the Astrals) play from it.
+bool WriteAdpcmReplacementPac(const std::string& originalPacPath, const std::string& outPacPath,
+                              const std::vector<unsigned char>& adpcm, unsigned int rate, unsigned int channels,
+                              unsigned long long durationSamples, std::string* errorOut) {
+    std::vector<unsigned char> originalPac;
+    std::string readError;
+    if (!PacFile::Read(originalPacPath, originalPac, &readError)) {
+        if (errorOut) *errorOut = readError;
+        return false;
+    }
+    std::vector<unsigned char> originalXsb;
+    std::string baseName;
+    if (!ExtractPacSubFile(originalPac, ".xsb", &originalXsb, &baseName)) {
+        if (errorOut) *errorOut = "No sound bank inside '" + originalPacPath + "'";
+        return false;
+    }
+    std::vector<unsigned char>().swap(originalPac);
+    if (baseName.size() >= MAX_BANK_NAME_LEN) {
+        if (errorOut) *errorOut = "Track name too long for a wave bank name field";
+        return false;
+    }
+    std::vector<unsigned char> head;
+    if (!BuildAdpcmWaveBankHead(baseName, adpcm.size(), rate, channels, durationSamples, head, errorOut))
+        return false;
+    size_t gap = 0;
+    const std::vector<unsigned char> fpac = BuildFpacHeader(baseName, originalXsb.size(), head.size() + adpcm.size(), &gap);
+    return WritePiecesAtomically({ { fpac.data(), fpac.size(), 0 },
+                                   { originalXsb.data(), originalXsb.size(), gap },
+                                   { head.data(), head.size(), 0 },
+                                   { adpcm.data(), adpcm.size(), 0 } }, outPacPath, errorOut);
+}
+
+bool ConverterWritesWma() { return ChooseBankFormat() == BankFormat::Wma; }
+
+int PacWaveFormatTag(const std::string& pacPath) {
+    HANDLE f = CreateFileA(pacPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    unsigned char head[4096] = {};
+    DWORD got = 0;
+    ReadFile(f, head, sizeof(head), &got, NULL);
+    int tag = -1;
+    auto rd = [&](size_t o) -> unsigned { unsigned v = 0; if (o + 4 <= got) memcpy(&v, head + o, 4); return v; };
+    if (got >= 0x20 && memcmp(head, "FPAC", 4) == 0) {
+        const unsigned dataStart = rd(4), count = rd(12), nameField = rd(0x14);
+        const unsigned stride = count ? (dataStart - 0x20) / count : 0;
+        for (unsigned i = 0; i < count && i < 8 && nameField >= 4 && nameField <= 256; ++i) {
+            const size_t e = 0x20 + (size_t)i * stride;
+            if (e + nameField + 12 > got) break;
+            const size_t nl = strnlen((const char*)head + e, nameField);
+            if (nl < 4 || _strnicmp((const char*)head + e + nl - 4, ".xwb", 4) != 0) continue;
+            const size_t xwb = (size_t)dataStart + rd(e + nameField + 4);
+            // The wave bank's header and its first entry's format, read where they are.
+            unsigned char wb[64] = {};
+            LARGE_INTEGER at; at.QuadPart = (LONGLONG)xwb;
+            DWORD n = 0;
+            if (!SetFilePointerEx(f, at, NULL, FILE_BEGIN) || !ReadFile(f, wb, sizeof(wb), &n, NULL) || n < 0x34 || memcmp(wb, "WBND", 4) != 0) break;
+            unsigned seg1 = 0; memcpy(&seg1, wb + 20, 4);
+            at.QuadPart = (LONGLONG)(xwb + seg1 + 4);
+            unsigned mini = 0;
+            if (SetFilePointerEx(f, at, NULL, FILE_BEGIN) && ReadFile(f, &mini, 4, &n, NULL) && n == 4) tag = (int)(mini & 3);
+            break;
+        }
+    }
+    CloseHandle(f);
+    return tag;
 }

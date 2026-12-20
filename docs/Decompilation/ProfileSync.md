@@ -32,3 +32,30 @@ rest of the network code and behave correctly.
 | 0x00778D00 | (SHA-512) | 243 | L2 | CryptoAPI. |
 | 0x00778E00 | (RC4 decrypt) | 222 | L2 | CryptDeriveKey(CALG_RC4) over SHA-512. |
 | 0x00778EE0 | (RC4 encrypt) | 223 | L2 | Same, encrypt. |
+| 0x004A9DE0 | ProfileRecordMatchResult | 2249 | L1 | After an online match: picks the writer below by match kind and updates the own blob. |
+| 0x004A1CA0 | ProfileAddRankedResult | 293 | L2 | Kind 0 (ranked): row+0x24[opp]++, win: row+0xA4[opp]++, streaks, +0xC8 score; rank up/down. |
+| 0x004A1C60 | ProfileAddPlayerResult | 59 | L2 | Kinds 1/4: row+0x0C++, win: row+0x10++. |
+| 0x004A1C20 | ProfileAddOtherResult | 59 | L2 | Kind 3: row+0x14++, win: row+0x18++. |
+| 0x004BDFB0 | (ranked score gain) | 25 | L2 | 100 x n, at most 20000. |
+| 0x004A11F0 / 0x004A1310 | (ranked matches / wins of a character) | 58 | L2 | Sums of the two u16[64] arrays; the D-Code card's ranked numbers. |
+
+## Profile blob progress counters (mapped 2026-12-16)
+
+Used by the rollback check in `ProfileSync.cpp` (offsets in `GhidraDefs.h`, `OFFSET_ProfileCharRows`).
+64 character rows of 0x180 bytes from blob+0xD4, indexed by the game's character id.
+
+| Offset | Type | Meaning | Only grows? |
+|---|---|---|---|
+| +0xC0 | i32 | disconnect points (charged before each match, refunded after) | no |
+| +0xC8 | u32 | ranked score, + on each ranked win, capped 999,999,999 | yes |
+| +0xCC / +0xD0 | u32 | ranked win streak / best | streak no, best yes |
+| row+0x00 | packed | rank (FUN_004BE4B0 up, FUN_004BE320 down) | no |
+| row+0x0C / +0x10 | u32 | player matches / wins (kinds 1, 4) | yes |
+| row+0x14 / +0x18 | u32 | other online matches / wins (kind 3) | yes |
+| row+0x1C / +0x20 | u32 | ranked win streak / best, per character | streak no, best yes |
+| row+0x24 / +0xA4 | u16[64] | ranked matches / wins against each opponent | yes |
+
+Nothing in the exe lowers the "yes" fields except the whole-blob reset or a download.
+Checked on a real profile (Kokonoe row 24: ranked 3353 / 1502, the D-Code's 3,353 matches), and
+the mod's reads were compared against an independent Python reader of the same files.
+The meaning of kind 3 (vs 1/4) is not named yet; the UI calls it "other online matches".

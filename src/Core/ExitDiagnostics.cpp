@@ -1,6 +1,9 @@
 #include "ExitDiagnostics.h"
+#include "Game/ReplayAi/BotBuilder.h"
+#include "Game/ReplayAi/BotFarm.h"
 
 #include "Core/crashdump.h"
+#include "Core/GameFocus.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
 #include "Game/FrameStallWatchdog.h"
@@ -248,6 +251,18 @@ namespace
 				"worker thread right after this is a shutdown side effect, not the cause.",
 				g_exiting.load() ? " while the game was exiting" : "");
 		}
+		// A hidden Replay AI worker copy shows nothing: the box is answered as if OK was
+		// pressed (the log line above keeps what it said).
+		if (BotFarm::IsWorker())
+		{
+			if (text != nullptr && strncmp(text, "BB_Assert", 9) == 0)
+				BotBuilder::OnGameAssert(text);
+			return IDOK;
+		}
+		// The game's own assert during a build or test: its replay is rejected and the box answered
+		// (the game quits after it either way; a box left up stalled an unattended build for good).
+		if (text != nullptr && strncmp(text, "BB_Assert", 9) == 0 && BotBuilder::OnGameAssert(text))
+			return IDOK;
 		const int result = orig_MessageBoxA(owner, text, caption, type);
 		ExitDiagnostics::Note("MessageBoxA '%.60s' closed with %d", text ? text : "", result);
 		return result;
@@ -328,10 +343,137 @@ namespace
 			GetTickCount64() - start, atStart, *queued != 0 ? " - gave up, it is still busy" : "");
 	}
 
+	// "Thread Delete Time Out." on quit. exit() deletes the ranking thread manager (atexit
+	// 0x008481C0 -> DAT_00A29E04), whose two AASTEAM_CAsyncTaskThread workers each get 3000 ms
+	// to stop (AASTEAM_ThreadObject_Stop 0x0041AD90); a worker still inside a task misses it,
+	// the game shows that message box, and the task then runs into memory the static
+	// destructors already freed (project_exit_time_threadpool_crash). The tasks are the
+	// profile server's tus/read and tus/write (0x00422B00 / 0x00423A50), which a quit right
+	// after a match catches in flight: the result upload starts as the match ends. Vanilla
+	// waits 300 x 10 ms for an answer; LobbyFixes makes that 1100 x 10 ms so a slow answer is
+	// not re-sent with a dead token, so one slow request now keeps the worker busy up to ~11 s
+	// instead of ~3 s, and the 3 s stop wait times out far more often.
+	// Waiting here, while the game is still whole, lets the request end on its own (and the
+	// upload land) before anything is torn down. Worker layout (asm 0x0041A9E0): +4 state
+	// (1 running, 2 stopping), +8 thread handle, +0x28/+0x2C task queue begin/end, +0x34 set
+	// to 1 when a task is taken and back to 0 when the queue is found empty again.
+	// The request a profile task waits for is sent and answered by the work manager's
+	// strategies (StrategyDownloadTUS_Tick 0x428AC0: state 0 submits, state 1 parses), which
+	// only the main thread ticks, once a frame (CNetworker_PumpWorkMgr 0x41D410 ->
+	// SteamWorkMgr_Tick 0x428260). Waiting on the main thread without ticking them is waiting
+	// for nothing: Heythan 2026-12-20 20:00:05, a D-Code read (slot 3) queued at the quit, no
+	// request ever went out, 2 x 9 s waited, then "Thread Delete Time Out" anyway. So the wait
+	// at WM_QUIT (the game still whole) ticks them as the frame loop would.
+	bool PumpGameWorkManager()
+	{
+		constexpr uintptr_t kPumpWorkMgrRva = 0x0001D410;   // CNetworker_PumpWorkMgr, cdecl()
+		using Pump_t = void(__cdecl*)();
+		const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+		__try
+		{
+			reinterpret_cast<Pump_t>(base + kPumpWorkMgrRva)();
+			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+	}
+
+	// The expected code there (the asm the decompile shows): call 0x427CD0; mov ecx, eax;
+	// jmp 0x428260. Anything else (another game build): no ticking.
+	bool PumpLooksRight()
+	{
+		const uint8_t* const p = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + 0x0001D410);
+		if (IsBadReadPtr(p, 12) || p[0] != 0xE8 || p[5] != 0x8B || p[6] != 0xC8 || p[7] != 0xE9)
+			return false;
+		const uintptr_t call = reinterpret_cast<uintptr_t>(p) + 5 + *reinterpret_cast<const int32_t*>(p + 1);
+		const uintptr_t jump = reinterpret_cast<uintptr_t>(p) + 12 + *reinterpret_cast<const int32_t*>(p + 8);
+		const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+		return call == base + 0x00027CD0 && jump == base + 0x00028260;
+	}
+
+	bool g_asyncWaitGaveUp = false;
+
+	void WaitForGameAsyncTasks(bool pumpWorkManager)
+	{
+		// The exit-time wait after a quit-time one that ran out: the task is no closer to its
+		// end (nothing ticks it now); 9 more seconds only delay the box.
+		if (g_asyncWaitGaveUp)
+			return;
+		constexpr uintptr_t kRankingThreadManagerRva = 0x00629E04; // DAT_00A29E04
+		constexpr DWORD kLimitMs = 9000;  // the quit watchdog is started after this wait
+		const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+		const uintptr_t* const managerSlot = reinterpret_cast<const uintptr_t*>(base + kRankingThreadManagerRva);
+		if (IsBadReadPtr(managerSlot, 4) || *managerSlot == 0)
+			return;
+		const uintptr_t manager = *managerSlot;
+		if (IsBadReadPtr(reinterpret_cast<const void*>(manager), 0x0C))
+			return;
+
+		struct Worker { const uint8_t* object; HANDLE thread; };
+		Worker workers[2] = {};
+		int count = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			const uint8_t* const worker = *reinterpret_cast<const uint8_t* const*>(manager + 4 + 4 * i);
+			if (!worker || IsBadReadPtr(worker, 0x3C))
+				continue;
+			const int32_t state = *reinterpret_cast<const volatile int32_t*>(worker + 0x04);
+			const HANDLE thread = *reinterpret_cast<const HANDLE*>(worker + 0x08);
+			DWORD code = 0;
+			if (state != 1 || !thread || thread == INVALID_HANDLE_VALUE || !GetExitCodeThread(thread, &code) || code != STILL_ACTIVE)
+				continue;
+			workers[count++] = { worker, thread };
+		}
+
+		const auto busy = [](const Worker& w)
+		{
+			DWORD code = 0;
+			if (!GetExitCodeThread(w.thread, &code) || code != STILL_ACTIVE)
+				return false;
+			const uint32_t queueBegin = *reinterpret_cast<const volatile uint32_t*>(w.object + 0x28);
+			const uint32_t queueEnd = *reinterpret_cast<const volatile uint32_t*>(w.object + 0x2C);
+			return *reinterpret_cast<const volatile uint8_t*>(w.object + 0x34) != 0 || queueBegin != queueEnd;
+		};
+		const auto anyBusy = [&]()
+		{
+			for (int i = 0; i < count; ++i)
+				if (busy(workers[i]))
+					return true;
+			return false;
+		};
+
+		if (!anyBusy())
+		{
+			static bool s_idleNoted = false;
+			if (!s_idleNoted)
+				ExitDiagnostics::Note("The game's network tasks were idle at exit");
+			s_idleNoted = true;
+			return;
+		}
+		const bool pump = pumpWorkManager && PumpLooksRight();
+		const ULONGLONG start = GetTickCount64();
+		ULONGLONG lastPump = 0;
+		int pumps = 0;
+		while (anyBusy() && GetTickCount64() - start < kLimitMs)
+		{
+			// Once a frame, as the frame loop ticks it.
+			if (pump && GetTickCount64() - lastPump >= 16)
+			{
+				lastPump = GetTickCount64();
+				if (PumpGameWorkManager()) ++pumps;
+			}
+			Sleep(pump ? 2 : 10);
+		}
+		const bool stillBusy = anyBusy();
+		g_asyncWaitGaveUp = stillBusy;
+		ExitDiagnostics::Note("Waited %llu ms for the game's network task (profile server request) to end before exit (%d work manager ticks)%s",
+			GetTickCount64() - start, pumps, stillBusy ? " - gave up, it is still running (expect \"Thread Delete Time Out\")" : "");
+	}
+
 	void __cdecl hook_BbcfExit(int exitCode)
 	{
 		MarkExiting();
 		WaitForGameFileReader();
+		WaitForGameAsyncTasks(false);   // WinMain has torn the game down: nothing is ticked here
 		const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
 		const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 		if (caller == base + kAfterWinMainExitReturnRva)
@@ -397,6 +539,7 @@ namespace
 		{
 			const CWPSTRUCT* const message = reinterpret_cast<const CWPSTRUCT*>(lParam);
 			const HWND hwnd = message->hwnd;
+			GameFocus::OnSentMessage(hwnd, message->message, message->wParam, message->lParam);
 			switch (message->message)
 			{
 			case WM_CLOSE:
@@ -542,12 +685,15 @@ namespace
 				// unloads DLLs, and a suspension that lands in the middle of one is the worst
 				// case for anything the sampler does. Nothing is rendered past here anyway.
 				FrameStallWatchdog::Stop();
-				StartQuitWatchdog();
 				// Here, not only in exit(): WinMain frees a lot between the end of its loop and
 				// exit() (Crash_20261015_005941: closed mid rematch load with 16 loads queued,
 				// the reader inflated into a 12 MB buffer WinMain's teardown had already
 				// released, ~0.7 s after WM_QUIT and before exit() was reached).
 				WaitForGameFileReader();
+				WaitForGameAsyncTasks(true);
+				// After the two waits (both time-bounded, Sleep only): the watchdog's 15 s are
+				// for the game's own teardown, and the waits can take up to 14 s between them.
+				StartQuitWatchdog();
 			}
 			else if (message->message == WM_CLOSE)
 			{

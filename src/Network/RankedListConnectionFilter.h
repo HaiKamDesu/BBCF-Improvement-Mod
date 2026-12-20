@@ -198,6 +198,7 @@ public:
 		uint8_t netColor = 0xFF;    // entry+0x74, the row's native square icon color; 0xFF = unknown
 		int rank = -1;              // internalRankLevel (visible level - 1); -1 = unknown
 		int delayDigit = -1;        // 0-4 Delay/connection tag; -1 = unresolved
+		int rttMs = -1;             // entry+0x78, the ping behind delayDigit; -1 = unresolved
 		int members = -1;           // player rooms: current members; -1 = not a room / unknown
 		int memberMax = -1;         // player rooms: member limit
 	};
@@ -219,6 +220,16 @@ public:
 	bool IsListOpen(RoomListKind kind);
 	// The list the hidden peers / counts above belong to.
 	RoomListKind GetCurrentListKind() const { return m_listKind; }
+
+	// The connection filter follows what the lists show (ConnectionBadgeShowsMs): with the
+	// game's 0-4 tags it is a tag floor, with ms a typed ping ceiling. Only one of the two is
+	// in force at a time; the other returns 0 (off).
+	static int ConnectionTierFloor(RoomListKind kind);   // 0 = off, 1-4
+	static int ConnectionPingLimitMs(RoomListKind kind); // 0 = off, else the highest ping kept
+	static bool ConnectionFilterOn(RoomListKind kind)
+	{
+		return ConnectionTierFloor(kind) > 0 || ConnectionPingLimitMs(kind) > 0;
+	}
 
 private:
 	RankedListConnectionFilter();

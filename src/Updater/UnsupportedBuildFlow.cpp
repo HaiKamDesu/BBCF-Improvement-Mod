@@ -6,7 +6,6 @@
 #include "UpdateStateStore.h"
 #include "Core/info.h"
 #include "Core/Localization.h"
-#include "Core/RuntimePlatform.h"
 #include "Core/SupportedGameBuild.h"
 #include "Core/logger.h"
 
@@ -440,10 +439,6 @@ namespace Updater
 		if (MOD_FORCE_DISABLE_UPDATE_CHECK || ReadSettingInt(L"CheckUpdates", 1) == 0)
 		{
 			reason = L("Update checks are turned off (CheckUpdates in settings.ini), so the mod cannot look for a release that supports this game version. Check the mod's releases on GitHub.");
-		}
-		else if (IsWineOrProton())
-		{
-			reason = L("Automatic updates are not available under Wine/Proton. Check the mod's releases on GitHub for one that supports this game version.");
 		}
 		else
 		{

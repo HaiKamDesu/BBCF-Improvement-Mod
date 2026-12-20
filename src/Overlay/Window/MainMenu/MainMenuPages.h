@@ -17,4 +17,6 @@ namespace MainMenu
 	// The freeze / frame-step hotkeys. Polled from WindowManager::HandleButtons so they work
 	// with the mod menu shut; the Overlays page only draws their buttons.
 	void TickFreezeAndStepHotkeys();
+	// The "paused by the mod, press <key> to unpause" toast under the round timer.
+	void DrawFreezeToast();
 }

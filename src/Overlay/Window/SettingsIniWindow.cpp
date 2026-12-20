@@ -1,6 +1,10 @@
 #include "SettingsIniWindow.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Seasonal.h"
 
 #include "ProfileRestorePanel.h"
+#include "DisplayConfirm.h"
+#include "InterfaceSettingsPage.h"
 
 #include "Core/HotkeyManager.h"
 #include "Core/Localization.h"
@@ -21,11 +25,18 @@ namespace {
 		const char* displayName;
 		const char* category;
 		const char* tooltip;
+		// The name and the tooltip are keys in resource/localization/Localization.csv (every
+		// language has them): shown in the chosen language. Rows without it stay English.
+		bool localized = false;
 	};
 
 	static const SettingMetadata kSettingMetadata[] = {
 		{ "LobbyLinkHotkeysEnabled", "Room link hotkeys", "Hotkeys", "Master switch for the two room-link shortcuts below. Turn it off if those key combinations get in the way of something else." },
+		{ "FixBurstDesync", "Fix the false desync after a burst", "Netcode", "After you burst into a combo, the game shows DESYNC DETECTED for a few seconds even though nothing went wrong: it hashes a stats flag that only the burster's game sets. This leaves that flag out of the check. Only when both players have the mod (9.0 or newer) with this on: against anyone else the game checks as it always did, so nobody gets an edge from the mod. Changes nothing about how the game plays." },
+		{ "ConnectionBadgeShowsMs", "Connection badges show ms", "Lobby", "Shows the game's 0-4 connection badges (ranked list, player rooms, lobby, match found) as the measured ping in milliseconds instead, in the same colours. Only changes what you see; matchmaking and room requirements still use the 0-4 ratings." },
 		{ "ShowHpNumbers", "Show HP numbers in training", "Overlays", "Draws the exact remaining HP over each health bar while you are in training, the way Abyss mode already does. Training only - it stays off everywhere else." },
+		{ "DefaultStage", "Default stage", "Behaviour", "The stage character select starts on, so pressing confirm takes it. Set it from the stage picker (Game page, Change stage...). Empty = the game's own choice." },
+		{ "DefaultMusic", "Default music", "Behaviour", "The song character select starts on, as a track id. Set it from the music picker (Game page, Change music...). -1 = the game's own choice." },
 		{ "RememberLobbyAvatar", "Remember my lobby avatar", "Lobby", "Puts your lobby avatar, its colour and both accessory slots back on when you connect to network mode. The game only saves the accessories its own equip menu offers, so without this the hidden ones are gone every time you relaunch. Anything you change afterwards - on the Online page or in the game\'s equip menu - becomes what gets remembered." },
 		{ "LobbyAvatarIcon", "Remembered avatar", "Lobby", "The avatar icon that will be put back on when you connect to network mode. Set by the mod when you change your avatar; -1 means nothing has been remembered yet. Use the sliders on the Online page rather than editing this." },
 		{ "LobbyAvatarColor", "Remembered avatar colour", "Lobby", "The avatar colour that will be put back on when you connect to network mode. Set by the mod when you change your avatar; -1 means nothing has been remembered yet. Use the sliders on the Online page rather than editing this." },
@@ -35,11 +46,26 @@ namespace {
 		{ "RenderingWidth", "Custom render width", "Graphics", "How wide the game renders internally when Viewport mode is set to use a custom size. Set it below 1280x768 to trade image quality for framerate on a weak PC. Ignored unless the viewport mode uses it." },
 		{ "RenderingHeight", "Custom render height", "Graphics", "How tall the game renders internally when Viewport mode is set to use a custom size. Set it below 1280x768 to trade image quality for framerate on a weak PC. Ignored unless the viewport mode uses it." },
 		{ "Viewport", "Viewport mode", "Graphics", "How the picture is sized inside the window. Leave it on the default unless the game looks stretched or you are deliberately rendering at a lower resolution for performance." },
-		{ "AntiAliasing", "Anti-aliasing", "Graphics", "Smooths jagged edges, at some cost to framerate. -1 leaves the game to decide, which is what almost everyone wants. Higher numbers mean more smoothing; your graphics card may ignore values it does not support." },
-		{ "V-sync", "V-sync", "Graphics", "Locks the game's drawing to your monitor's refresh rate. On: no screen tearing. Off: slightly less input lag. Fighting game players usually leave it off." },
-		{ "MenuSize", "Menu size", "Interface", "How large the mod's own menus and text are. Turn it up if the menus are hard to read on a big screen or at high resolution." },
-		{ "Notifications", "Notifications", "Interface", "The small messages the mod pops up in the corner (palette loaded, update available, room link copied). Turn off if you find them distracting." },
-		{ "CheckUpdates", "Check for updates", "Interface", "Checks once at startup whether a newer version of the mod has been released, and tells you if so. It never installs anything without asking." },
+		{ "GameScaleFilter", "Picture scaling", "Graphics", "How the picture is enlarged to your window: smooth (the game's own soft filter) or sharp (every game pixel a crisp block). Restart to apply." },
+		{ "GameFit", "Fit", "Graphics", "How the game's picture fills the window when its resolution is not the window's size: stretched to fill (as the game always did), centered at its own size, or keeping its aspect ratio with bars around it. Set on the Interface page." },
+		{ "ModGuiScale", "Mod GUI scale", "Mod menus", "How big the mod's own windows and text are, as a multiplier (like a GUI scale). Set on the Interface page." },
+		{ "DisplayOptionsMigrated", "Display options moved into the game's", "System", "Set by the mod once the old V-sync and anti-aliasing overrides have been moved into the game's own Screen Option values. Leave it alone." },
+		{ "AntiAliasing", "Anti-aliasing (old override)", "System", "Older versions forced this over the game's own Anti-alias option. It has been moved into that option (Interface page or the game's Screen Option) and is no longer used." },
+		{ "V-sync", "V-sync (old override)", "System", "Older versions forced this over the game's own V-SYNC option. It has been moved into that option (Interface page or the game's Screen Option) and is no longer used." },
+		{ "SeasonalThemes", "Seasonal look", "Seasonal look", "Decorates the mod's windows for the holidays: Easter (Good Friday to Easter Monday), BBCF's anniversary (April 24-28), Halloween (October 24 - November 2), Christmas (December 15-26) and New Year (December 27 - January 15). Automatic follows your PC's date; Off keeps the usual look all year. Never changes anything in the game itself.", true },
+		{ "SeasonalGreeted", "Last holiday greeting shown", "Seasonal look", "Which one-time holiday greeting (Merry Christmas / Happy New Year) was already shown, so it only shows once. Clear it to see it again." },
+		{ "SeasonalHats", "Hats on characters", "Seasonal look", "Kokonoe wears the seasonal look's head piece in matches and on the character select's picture of her: a Santa hat at Christmas and New Year, bunny ears at Easter, a party hat on BBCF's anniversary, a witch hat at Halloween. No hat when no holiday look is on. Only on your screen - the other player's game, replays and the match itself are untouched. Only Kokonoe for now.", true },
+		{ "SeasonalSnow", "Seasonal snow", "Seasonal look", "The falling snow, petals, leaves or confetti inside the mod's windows, and the fireworks and bats behind the main menu, while a holiday look is on.", true },
+		{ "MenuSize", "Menu size", "Mod menus", "How large the mod's own menus and text are. Automatic picks the size that suits your screen's resolution, so the menus stay readable when you change monitor. Takes effect the next time the game starts." },
+		{ "Notifications", "Notifications", "Behaviour", "The small messages the mod pops up in the corner (palette loaded, update available, room link copied). Turn off if you find them distracting." },
+		{ "OfflineAfterMatch", "After an offline versus match", "Behaviour", "What follows an offline versus match. Character select and Rematch skip the winner quote and the result menu; Rematch also skips the VS screen and starts the same matchup again. Never affects online matches, arcade, training or replays." },
+		{ "OfflineSkipIntros", "Skip versus intros", "Behaviour", "Offline versus only: the character intros before round 1 are skipped as if Start were pressed. Online matches keep them." },
+		{ "RecordBotMatches", "Save replays of matches against Ghost Bots", "Replay Database", "Offline versus against a Ghost Bot: the game saves the match as a normal versus replay (the game only records human-vs-human matches on its own), so notes taken in those matches can be replayed and checked later. Needs the game's Replay Save (VS Mode) option on. Matches between two bots are never saved." },
+		{ "OfflineSkipRoundEnd", "Skip round-end poses", "Behaviour", "Offline versus only: after each round the winner's pose and the result announce are skipped as if Start were pressed, so the next round (or the rematch) comes sooner. Online matches are untouched." },
+		{ "BootInto", "Start the game on", "Behaviour", "Where the game opens. Main menu skips the logos, the opening movie and the title screen. The character select options (dev builds only) are handy for offline setups: versus gives player 2 to the second controller when one is plugged in. Takes effect the next time the game starts." },
+		{ "CheckUpdates", "Check for updates", "Behaviour", "Checks once at startup whether a newer version of the mod has been released, and tells you if so. It never installs anything without asking." },
+		{ "HideReplayInputHistory", "Hide replay input history", "Replay Playback", "Removes the scrolling input history down both sides of the screen while watching a replay. The live stick-and-button panels for each player stay. Only affects Replay Theater." },
+		{ "ReplayRewindIntervalFrames", "Replay rewind interval", "Replay Playback", "How far apart the rewind points are while watching a replay, in game time. Each press of Rewind goes back to the nearest point. Also set by the 1s / 3s / 9s buttons in Replay Extras, which remember your choice." },
 		{ "ShowHudWhenReplayPaused", "Keep input display on replay pause", "Replay Playback", "Pausing a replay normally makes the game hide its input display - the button columns down both sides and the two stick-and-button panels - which is exactly when you most want to read them. Turn this on to leave them on screen. Only affects Replay Theater, and pausing still pauses." },
 		{ "GenerateDebugLogs", "Generate debug logs", "Debug", "Writes a detailed DEBUG.txt log next to the game. Leave this on: if anything ever goes wrong, that file is what lets the mod's developers work out why. It costs almost nothing." },
 		{ "TriggerTimingProbe", "Trigger timing probe", "Debug", "For measuring, not for play. Every time the training dummy gets up, techs, rolls, recovers from a stagger, escapes a throw or blocks, the dummy presses A and B on alternate frames and DEBUG.txt records the first frame a move came out, next to the frame the mod predicted. Dummy-action triggers do not fire while this is on. Leave it off." },
@@ -57,6 +83,7 @@ namespace {
 		{ "ProfileSyncRewrite", "Protect your network profile", "Ranked", "When the game cannot download your network profile it says you have none and offers to create a new one, which wipes your real profile. This retries instead, and never lets an empty profile be uploaded over yours. Leave it on." },
 		{ "ProfileBackup", "Back up your network profile", "Ranked", "Keeps an encrypted copy of your network profile, refreshed every time the server confirms it. It is only used if the server ever says it has no profile for you at all. Leave it on." },
 		{ "ProfileSyncTestFailures", "Fail profile downloads (testing)", "Debug", "TESTING ONLY. Makes the next N network profile downloads fail, to check the retries and the retry dialog. Leave at 0." },
+		{ "SignInTestFailures", "Fail profile sign-ins (testing)", "Debug", "TESTING ONLY. Treats the next N sign-ins to the profile server as failed, to check the Retry / Continue question. Leave at 0." },
 		{ "ShowRankedProgress", "Show ranked progress", "Ranked", "Shows a small overlay with your ranked stats while you are in ranked." },
 		{ "ConnectionIcons", "Show connection icons", "Connection icons", "During online matches, shows a small PC icon and a connection icon (Wi-Fi or wired) for each player, green when fine, orange when borderline, red when it is the cause of lag, grey when unknown. Hover one for the numbers. The other player's icons need them to run this mod too." },
 		{ "ConnectionIconsSize", "Connection icon size", "Connection icons", "Height of each connection icon in pixels (12 to 256). Easier: drag the corner of any icon, all four follow." },
@@ -78,6 +105,7 @@ namespace {
 		{ "URT_RE_MaxBackups", "Replay takeover logs kept", "Replay Takeover Debug", "How many old replay takeover logs to keep. Only matters when the log above is on." },
 		{ "URT_RE_AllowSizeMismatchProbe", "Allow mismatched replay data (unsafe)", "Replay Takeover Debug", "Developer option that lets replay takeover use data that does not look right. Leave it off; turning it on can misbehave." },
 		{ "URT_RE_AllowUnsafeProbeLoad", "Allow unsafe replay load (unsafe)", "Replay Takeover Debug", "Developer option that skips replay takeover's safety checks. Leave it off; turning it on can crash the game." },
+		{ "FixAudioDeviceLossCrash", "Fix crash when audio device is lost", "System", "Stops the game crashing a few seconds after its sound output disappears (headphones or a headset unplugged, every output disabled). Sound comes back by itself once Windows has an output again. Leave it on. Requires a restart." },
 		{ "EnableInDevelopmentFeatures", "Show unfinished features", "System", "Reveals features that are still being worked on. They may be incomplete, ugly, or broken. Fine to explore, just do not rely on them." },
 		{ "RankedSlotWriteTrace", "Trace ranked LP writes (slow)", "Ranked Debug", "Developer tool that watches the memory holding your ranked points to find what writes it. It makes the game run extremely slowly and can hang it during screen transitions. Leave it off unless a developer asked you to turn it on." },
 		{ "EnableRankedListConnectionFilter", "Filter ranked list by connection", "Ranked list", "Lets you hide players in the ranked list whose connection to you is poor." },
@@ -89,15 +117,17 @@ namespace {
 		{ "LobbyFixes", "Lobby fixes", "Ranked list", "Fixes for the game's own online lobby code: searches no longer list rooms and ranked players that are already full, every player in the list gets a connection rating instead of some staying blank until you search again, a late 'room closed' or 'room info' message from a room you already left can no longer kick you out of or scramble the room you are in now, and a stuck profile upload before a ranked match times out instead of hanging. Works with players who do not have the mod. Leave it on." },
 		{ "LobbyTrace", "Lobby trace log", "Ranked list", "Writes what the online lobby system does (searches, joins, connections, the game's lobby messages, errors) to DEBUG.txt, so a failed join or a stuck room can be traced to its cause. Only writes when Generate debug logs is on. It changes nothing in the game." },
 		{ "RankedListNetworkFilter", "Minimum connection quality", "Ranked list", "Hides ranked players whose connection rating to you is below this level. 0 shows everyone. Players whose rating has not been measured yet stay visible until it is." },
+		{ "RankedListMaxPingMs", "Maximum ping (ms)", "Ranked list", "Used instead of the minimum connection quality while connection badges show ms: hides ranked players whose measured ping to you is above this many milliseconds. 0 shows everyone. Players whose ping has not been measured yet stay visible until it is." },
 		{ "HideUnmetRequirementRooms", "Hide rooms you cannot join", "Ranked list", "Hides rooms that demand a better connection than yours, so everything left in the list is actually joinable." },
 		{ "ShowPlayerRoomListFilterWindow", "Show player room list config window", "Player room list", "Shows the small sort and filter window next to the player room list. It keeps its own settings, separate from the ranked list's." },
 		{ "ShowPlayerRoomListHiddenPopup", "Show hidden rooms popup", "Player room list", "Remembers whether the \"hidden rooms\" popup was left open, so it comes back next time." },
 		{ "PlayerRoomListSortMode", "Player room list sort mode", "Player room list", "How the player room list is ordered." },
 		{ "PlayerRoomListNetworkFilter", "Minimum connection quality", "Player room list", "Hides rooms whose connection rating to you is below this level. 0 shows everything. Rooms whose rating has not been measured yet stay visible until it is." },
+		{ "PlayerRoomListMaxPingMs", "Maximum ping (ms)", "Player room list", "Used instead of the minimum connection quality while connection badges show ms: hides rooms whose measured ping to you is above this many milliseconds. 0 shows everything. Rooms whose ping has not been measured yet stay visible until it is." },
 		{ "PlayerRoomListHideUnmetRequirement", "Hide rooms you cannot join", "Player room list", "Hides rooms that demand a better connection than yours, so everything left in the list is actually joinable." },
 		{ "LoadForeignPalettesToggleDefault", "Show other players' palettes by default", "Palettes", "Whether custom colours made by other players are shown when you start the game. You can still flip this per session from the palette menu." },
 		{ "OnlineInputDelay", "Online input delay (frames)", "Netcode", "How many frames your own inputs are held back in online matches. The game always uses 2. Raising it gives both you and your opponent less rollback and gives you more input lag, which is the trade worth making on a bad connection. It cannot be set below 2, because a lower number does not speed you up - it makes your inputs reach your opponent later and pushes the rollback onto them and onto anyone spectating. Takes effect on your next online match." },
-		{ "LargeAddressSpace", "4 GB mode", "System", "Run the game with 4 GB of memory instead of 2, which stops the game closing when a match or replay loads late in a long session. The mod starts BBCF_IM_4GB.exe, a copy of BBCF.exe with one flag changed; BBCF.exe itself is never modified, so removing the mod runs the normal game again. \"Ask me in-game\" asks once. Takes effect the next time the game starts." },
+		{ "LargeAddressSpace", "4 GB mode", "System", "Run the game with 4 GB of memory instead of 2, which stops the game closing when a match or replay loads late in a long session. The mod sets the large-address-aware flag in BBCF.exe (one bit of its header). Uninstalling the mod clears it, and Steam's \"Verify integrity of game files\" also puts the original back (the mod then sets it again at the next start). \"Ask me in-game\" asks once. Takes effect the next time the game starts: the game restarts itself once." },
 		{ "AllowPaletteDownloads", "Let others save your palette", "Palettes", "Whether other players can save the custom colours they see you using. \"Not chosen yet\" means the mod will ask you once in-game." },
 		{ "CustomPalettesInCharSelect", "Show custom colours on character select", "Palettes", "Makes the colour preview on the character select screen use your custom palettes, so it matches what you will actually see in the match. The mod writes a modified copy of one of the game's data files into its own folder to do this - nothing the game shipped is changed. Turn it off if you would rather it did not write that file." },
 		{ "PaletteLegacyIndexToggle", "Old palette refresh method", "Palettes", "Uses the old way of making a custom palette appear: switching the character's colour number back and forth. Only turn this on if a character keeps showing its normal colours with a custom palette selected, and report which character." },
@@ -116,6 +146,7 @@ namespace {
 		{ "AutoRefreshFollowupDelayMs", "Controller detection: second check delay", "Controller detection", "How long to wait (in milliseconds) before double-checking controllers after the first check. Only matters with automatic detection on." },
 		{ "AutoRefreshTimerIntervalMs", "Controller detection: check interval", "Controller detection", "How often (in milliseconds) to look for controller changes. Lower reacts faster but does slightly more work each second." },
 		{ "UploadReplayData", "Share replays with the database", "Replay Database", "Whether your finished matches are uploaded to the community replay database. \"Ask\" means the mod asks you once in-game." },
+		{ "UploadReplayDataAskedIn", "Replay uploads question shown in", "Replay Database", "The mod version the replay uploads question was last shown in. Clear it to see the question again the next time the game starts." },
 		{ "UploadReplayDataHost", "Replay database address", "Replay Database", "Which server replays are sent to. Do not change this unless you are running your own replay server." },
 		{ "UploadReplayDataEndpoint", "Replay database upload path", "Replay Database", "The upload path on the replay server. Do not change this unless you are running your own replay server." },
 		{ "UploadReplayDataPort", "Replay database port", "Replay Database", "The port on the replay server. Do not change this unless you are running your own replay server." },
@@ -126,13 +157,21 @@ namespace {
 		{ "FrameHistorySpacing", "Input display: spacing", "Input history", "How much gap there is between squares in the input history display." },
 		{ "FrameHistoryAutoReset", "Input display: clear automatically", "Input history", "Clears the input history by itself between attempts, so each try starts from a clean slate." },
 		{ "FrameHistoryEnabled", "Show input history", "Input history", "Shows a strip of your recent inputs on screen, one square per frame." },
+		{ "MusicShareOn", "Share my music", "Listening party", "Online, when you own the listening party (you pick the stage and song), the others hear the CDs you play: your songs are sent to them. Off: they hear their own." },
+		{ "MusicListenAlong", "Listen along", "Listening party", "Online, when someone else owns the listening party, hear what they play. Their songs arrive in the background and stay in \"Shared with you\"." },
+		{ "MusicShareAsked", "Music sharing question answered", "Listening party", "Whether you have answered the question about sharing music with other players. Set it back to off to be asked again the next time the game starts." },
+		{ "SetupWizardDone", "Setup wizard finished", "System", "Whether you have finished the setup wizard that new players see on their first start. Set it back to off, together with the questions it asks (replay uploads, palette sharing, music sharing, 4 GB mode) left unanswered, to see it again the next time the game starts." },
+		{ "MusicPartyDefaultRole", "Default role in your party", "Listening party", "What players can do in a listening party you own, unless you gave them a role of their own: Listen + Request can ask you to play songs; Listen only cannot ask. DJs are given one by one in the Party window." },
+		{ "FrameHistoryShowAdvantage", "Frame history: advantage and gaps", "Input history", "Shows frame advantage (Adv) and the gap between blocked or hit moves (Gap) for each player at the right end of the frame history. It used to be its own Frame advantage window." },
 		{ "FrameHistoryTimeDirection", "Frame history: time direction", "Input history", "Which way time runs in the frame history bar. Newest on the left is how it has always looked; newest on the right reads like a timeline, oldest first." },
 		{ "FrameHistoryCountEmptyFrames", "Input display: count idle frames", "Input history", "Also counts frames where you pressed nothing. Off makes the display more compact; on makes the timing between inputs literal." },
-		{ "Language", "Language", "Interface", "The language the mod's own menus are shown in. This does not change the game's language." },
+		{ "Language", "Language", "Behaviour", "The language the mod's own menus are shown in. This does not change the game's language." },
 		{ "TrainingInputDelay", "Input delay (frames)", "Training", "Holds your own inputs back by this many frames in training mode, so you can practise at the delay online runs at. BBCF online always adds 2 frames of input delay whatever your ping, so 2 is the setting that matches a net match. 0 turns it off, 10 is the most it will take. The dummy is never delayed." },
 		{ "TrainingInputDelayIgnoreWhenFrozen", "Ignore input delay while frozen", "Training", "While the match is frozen with the freeze-frame hotkey, your inputs skip the training input delay above, so holding a button and stepping forward a frame at a time does what you expect. Turn this off to have the delay apply frame by frame as well." },
+		{ "TrainingDummyProximityBlock", "Dummy proximity block", "Training", "When the training dummy is set to block, it guards as soon as an attack is near, the way a player holding back does, instead of only at the moment it is hit. Training mode only, while the Training page's Training tools switch is on. Off by default: the plain game's dummy never does this." },
 		{ "DummyActionMaxRows", "Dummy actions: rows before scrolling", "Training", "How many actions a trigger on the Training page shows before the rest scroll inside the trigger. Six keeps the page compact; raise it if you would rather see a long list whole." },
 		{ "UnlimitedPlaybackLoopSetupSeconds", "Loop: setup time", "Playback loop", "How many seconds of breathing room you get at the start of each loop, before playback begins, so you can get into position." },
+		{ "UnlimitedPlaybackLoopSetupFreeze", "Loop: freeze during setup time", "Playback loop", "The setup time pauses the game instead of letting it run, like loading a save state: nothing you press is buffered, so the playback starts the way a round start does. The countdown runs in real time." },
 		{ "UnlimitedPlaybackLoopEndingSeconds", "Loop: wind-down time", "Playback loop", "How many seconds to wait at the end of each loop before it restarts." },
 		{ "UnlimitedPlaybackLoopRestartLabState", "Loop: reload training state", "Playback loop", "Reloads your saved training state every time the loop restarts, so positions and health are identical each repetition." },
 		{ "UnlimitedPlaybackLoopRestartMode", "Loop: restart position", "Playback loop", "Where the characters are put when the loop restarts - middle of the stage, a corner, or your own saved snapshot." },
@@ -158,11 +197,8 @@ namespace {
 
 	// Hotkey rows take their display name and tooltip from hotkeys.def rather than the table
 	// above, so the action list stays in one place.
-	static std::string HotkeyConflictWarning(HotkeyManager::Action action, const HotkeyBinding& binding)
+	static std::string HotkeyOtherHotkeyWarning(HotkeyManager::Action action, const HotkeyBinding& binding)
 	{
-		if (!binding.IsBound())
-			return "";
-
 		if (g_draft)
 		{
 #define HOTKEY(_id, _var, _ini, _default, _display, _tooltip) \
@@ -178,6 +214,20 @@ namespace {
 				"press while playing.";
 
 		return "";
+	}
+
+	static std::string HotkeyConflictWarning(HotkeyManager::Action action, const HotkeyBinding& binding)
+	{
+		if (!binding.IsBound())
+			return "";
+
+		// The key is also one of the player's game buttons (a plain "C" freeze key on a
+		// keyboard player's A, 2026-12-18): pressing it to play does this too.
+		const std::string gameButton = ImGuiHotkey::GameButtonConflict(action, binding);
+		const std::string other = HotkeyOtherHotkeyWarning(action, binding);
+		if (gameButton.empty())
+			return other;
+		return other.empty() ? gameButton : gameButton + "\n" + other;
 	}
 
 	static bool DrawHotkeyValueWidget(HotkeyManager::Action action, std::string& bindingText)
@@ -201,6 +251,12 @@ namespace {
 		return nullptr;
 	}
 
+	// A metadata row's name or tooltip as shown: translated when the row is localized.
+	static const char* MetadataText(const SettingMetadata* metadata, const char* text)
+	{
+		return metadata->localized ? L(text).c_str() : text;
+	}
+
 	// The settings used to be one long scroll of collapsing headers, which meant finding
 	// anything depended on remembering roughly how far down it was. They are paged now, the
 	// same way the mod menu is: a page is a place, a category is a heading inside it.
@@ -210,6 +266,7 @@ namespace {
 	enum SettingsPageId
 	{
 		SPage_General,
+		SPage_Interface,
 		SPage_Hotkeys,
 		SPage_LookAndSound,
 		SPage_Controllers,
@@ -229,9 +286,10 @@ namespace {
 	};
 
 	static const SettingsPageInfo kSettingsPages[SPage_Count] = {
-		{ "General",      "The mod's own menus: language, size, notifications, updates.",  "interface language menu size notification update general" },
+		{ "General",      "Language, notifications, updates and what the game skips.",     "language notification update general boot skip intro rematch" },
+		{ "Interface",    "How big the mod's menus are, and how the game's picture is sized and drawn.", "interface graphics video resolution display picture scaling sharp pixel crt 4:3 aspect viewport vsync anti-aliasing menu size" },
 		{ "Hotkeys",      "Every key and controller button the mod listens for.",          "hotkey keybind bind shortcut key button rebind" },
-		{ "Look & Sound", "How the game is drawn, what it sounds like, and palettes.",     "graphics video resolution viewport vsync audio music palette colour color" },
+		{ "Look & Sound", "What the game sounds like, palettes, and the holiday looks.",    "audio music sound palette colour color seasonal holiday christmas halloween easter snow theme" },
 		{ "Controllers",  "Which device is which, and how the mod notices them.",          "controller gamepad pad keyboard device detect steam" },
 		{ "Overlays",     "Information the mod draws on top of the game.",                 "overlay hud hp numbers input history frame display" },
 		{ "Training",     "Lab tools: recordings, loops and the dummy.",                   "training lab playback loop recording dummy practice" },
@@ -250,13 +308,15 @@ namespace {
 	// kSettingMetadata has to appear here or its settings become unreachable, so "Other" is
 	// the catch-all that BuildRows assigns to anything without metadata.
 	static const SettingsCategoryInfo kSettingsCategories[] = {
-		{ "Interface",             SPage_General },
+		{ "Behaviour",             SPage_General },
+		{ "Mod menus",             SPage_Interface },
+		{ "Graphics",              SPage_Interface },
 
 		{ "Hotkeys",               SPage_Hotkeys },
 
-		{ "Graphics",              SPage_LookAndSound },
 		{ "Audio",                 SPage_LookAndSound },
 		{ "Palettes",              SPage_LookAndSound },
+		{ "Seasonal look",         SPage_LookAndSound },
 
 		{ "Controller",            SPage_Controllers },
 		{ "Controller detection",  SPage_Controllers },
@@ -271,6 +331,7 @@ namespace {
 		{ "Connection icons",      SPage_Online },
 		{ "Lobby",                 SPage_Online },
 		{ "Ranked",                SPage_Online },
+		{ "Listening party",       SPage_Online },
 		{ "Ranked list",           SPage_Online },
 		{ "Player room list",      SPage_Online },
 
@@ -316,6 +377,33 @@ namespace {
 		{ 2, "Always" },
 	};
 
+	// Same order as the enum comment on BootInto in settings.def.
+	static const SettingEnumOption kBootIntoOptions[] = {
+		{ 0, "Title screen (normal)" },
+		{ 1, "Main menu" },
+		{ 2, "Training character select" },
+		{ 3, "Versus character select" },
+	};
+#ifdef BBCF_DEV_TOOLS
+	static const int kBootIntoOptionCount = (int)_countof(kBootIntoOptions);
+#else
+	// Player builds offer the title and the main menu; the character selects are dev-only.
+	static const int kBootIntoOptionCount = 2;
+#endif
+
+	// Same order as OfflineMode::AfterMatch and the enum comment in settings.def.
+	static const SettingEnumOption kOfflineAfterMatchOptions[] = {
+		{ 0, "Results screen (normal)" },
+		{ 1, "Character select" },
+		{ 2, "Rematch" },
+	};
+
+	static const SettingEnumOption kReplayRewindIntervalOptions[] = {
+		{ 60, "1 second" },
+		{ 180, "3 seconds" },
+		{ 540, "9 seconds" },
+	};
+
 	static const SettingEnumOption kPlatinumVoiceChoiceOptions[] = {
 		{ 0, "Default (random)" },
 		{ 1, "Luna" },
@@ -339,6 +427,10 @@ namespace {
 	};
 
 	// Order must match the enum comment in settings.def and ChooseBankFormat().
+	static const SettingEnumOption kMusicPartyDefaultRoleOptions[] = {
+		{ 0, "Listen + Request" },
+		{ 1, "Listen only" },
+	};
 	static const SettingEnumOption kMusicWaveBankFormatOptions[] = {
 		{ 0, "Auto (WMA if available, else PCM)" },
 		{ 1, "Always WMA (smaller; Windows only)" },
@@ -371,7 +463,42 @@ namespace {
 		{ 2, "Full memory (very large)" },
 	};
 
+	// Same order as the enum comment on SeasonalThemes in settings.def.
+	static const SettingEnumOption kSeasonalThemesOptions[] = {
+		{ 0, "Automatic (by date)" },
+		{ 1, "Off" },
+		{ 2, "Always Christmas" },
+		{ 3, "Always New Year" },
+		{ 4, "Always Easter" },
+		{ 5, "Always BBCF anniversary" },
+		{ 6, "Always Halloween" },
+	};
+
+	static const SettingEnumOption kMenuSizeOptions[] = {
+		{ 0, "Automatic (from your screen)" },
+		{ 1, "Small" },
+		{ 2, "Medium" },
+		{ 3, "Large" },
+		{ 4, "Very large" },
+	};
+
+	static const SettingEnumOption kGameScaleFilterOptions[] = {
+		{ 0, "Smooth" },
+		{ 1, "Sharp" },
+	};
+	static const SettingEnumOption kGameFitOptions[] = {
+		{ 0, "Stretch to fill" },
+		{ 1, "Centered" },
+		{ 2, "Keep aspect ratio" },
+	};
+
 	static const SettingEnumMetadata kSettingEnumMetadata[] = {
+		{ "GameScaleFilter", kGameScaleFilterOptions, _countof(kGameScaleFilterOptions) },
+		{ "GameFit", kGameFitOptions, _countof(kGameFitOptions) },
+		{ "MenuSize", kMenuSizeOptions, _countof(kMenuSizeOptions) },
+		{ "SeasonalThemes", kSeasonalThemesOptions, _countof(kSeasonalThemesOptions) },
+		{ "BootInto", kBootIntoOptions, kBootIntoOptionCount },
+		{ "OfflineAfterMatch", kOfflineAfterMatchOptions, _countof(kOfflineAfterMatchOptions) },
 		{ "FrameHistoryTimeDirection", kFrameHistoryDirectionOptions, _countof(kFrameHistoryDirectionOptions) },
 		{ "CrashDumpDetail", kCrashDumpDetailOptions, _countof(kCrashDumpDetailOptions) },
 		{ "AllowPaletteDownloads", kAskNoYesOptions, _countof(kAskNoYesOptions) },
@@ -379,11 +506,13 @@ namespace {
 		{ "TakeoverInputSlot", kTakeoverSlotOptions, _countof(kTakeoverSlotOptions) },
 		{ "UploadReplayData", kAskNoYesOptions, _countof(kAskNoYesOptions) },
 		{ "PlatinumVoiceChoice", kPlatinumVoiceChoiceOptions, _countof(kPlatinumVoiceChoiceOptions) },
+		{ "ReplayRewindIntervalFrames", kReplayRewindIntervalOptions, _countof(kReplayRewindIntervalOptions) },
 		{ "ResetLabUpAction", kResetLabActionOptions, _countof(kResetLabActionOptions) },
 		{ "ResetLabDownAction", kResetLabActionOptions, _countof(kResetLabActionOptions) },
 		{ "ResetLabLeftAction", kResetLabActionOptions, _countof(kResetLabActionOptions) },
 		{ "ResetLabRightAction", kResetLabActionOptions, _countof(kResetLabActionOptions) },
 		{ "MusicWaveBankFormat", kMusicWaveBankFormatOptions, _countof(kMusicWaveBankFormatOptions) },
+		{ "MusicPartyDefaultRole", kMusicPartyDefaultRoleOptions, _countof(kMusicPartyDefaultRoleOptions) },
 		{ "D3D9IatFallbackHook", kD3D9IatFallbackHookOptions, _countof(kD3D9IatFallbackHookOptions) },
 	};
 
@@ -405,7 +534,7 @@ namespace {
 
 	static bool DrawValueWidget(const char* id, bool& val)
 	{
-		return ImGui::Checkbox(id, &val);
+		return LabUi::Switch(id, &val);
 	}
 
 	// Plain int widget. Settings with enum metadata are routed to DrawEnumValueWidget
@@ -536,12 +665,12 @@ namespace {
 	static bool IsRestartRequired(const char* iniKey)
 	{
 		static const char* const kRestartKeys[] = {
-			"RenderingWidth", "RenderingHeight", "Viewport", "AntiAliasing", "V-sync", "MenuSize",
-			"DinputDllWrapper", "LargeAddressSpace",
+			"RenderingWidth", "RenderingHeight", "Viewport", "MenuSize",
+			"DinputDllWrapper", "LargeAddressSpace", "BootInto",
 			"SwapControllerPos", "EnableControllerHooks", "ForceEnableControllerSettingHooks", "NewControllerSystem",
 			"PrimaryKeyboardDeviceId", "IgnoredKeyboardIds", "KeyboardRenameMap", "KeyboardMappings",
 			"SpectatorSyncHooksEnabled",
-			"D3D9IatFallbackHook",
+			"D3D9IatFallbackHook", "FixAudioDeviceLossCrash",
 			"LogFrameStalls",
 			nullptr
 		};
@@ -594,6 +723,11 @@ namespace {
 	}
 }
 
+void SettingsIniWindow::RestartGameNow()
+{
+	RestartGame();
+}
+
 void SettingsIniWindow::DrawOpenButton()
 {
 	if (!ImGui::Button("Settings"))
@@ -618,6 +752,7 @@ void SettingsIniWindow::Open(const char* initialFilter)
 
 void SettingsIniWindow::BuildRows()
 {
+	InterfaceSettingsPage::OnOpen();
 	m_settingsDraft = Settings::settingsIni;
 	m_settingsFilter.Clear();
 	m_settingRows.clear();
@@ -636,11 +771,11 @@ void SettingsIniWindow::BuildRows()
 	m_settingRows.push_back({ \
 		_inistring, \
 		isHotkey_##_var ? HotkeyManager::DisplayName(hotkey_##_var) \
-			: (metadata_##_var ? metadata_##_var->displayName : _inistring), \
+			: (metadata_##_var ? MetadataText(metadata_##_var, metadata_##_var->displayName) : _inistring), \
 		isHotkey_##_var ? "Hotkeys" \
 			: (metadata_##_var ? metadata_##_var->category : "Other"), \
 		isHotkey_##_var ? HotkeyManager::Tooltip(hotkey_##_var) \
-			: (metadata_##_var ? metadata_##_var->tooltip : "No description available."), \
+			: (metadata_##_var ? MetadataText(metadata_##_var, metadata_##_var->tooltip) : "No description available."), \
 		_defaultval, \
 		[this]() -> bool { \
 			char buf[128] = "##"; \
@@ -654,6 +789,7 @@ void SettingsIniWindow::BuildRows()
 	});
 #include "Core/settings.def"
 #undef SETTING
+
 }
 
 bool SettingsIniWindow::RowMatchesFilter(const SettingRow& row) const
@@ -675,11 +811,60 @@ int SettingsIniWindow::VisibleRowCount(const char* category) const
 
 void SettingsIniWindow::DrawRow(SettingRow& row, bool& restartRowChanged)
 {
+	// One setting on one row, in the pages' look: its name and a faint first line of what it does
+	// on the left, the value on the right; the whole explanation (and the settings.ini key) when
+	// the mouse rests on it; right-click to put it back to its default.
+	const float em = LabUi::Em();
 	ImGui::PushID(row.name.c_str());
-	ImGui::TableNextRow();
-	ImGui::TableSetColumnIndex(0);
-	ImGui::TextUnformatted(row.displayName.c_str());
-	if (ImGui::BeginPopupContextItem("##reset_ctx"))
+	const ImVec2 start = ImGui::GetCursorScreenPos();
+	const float w = ImGui::GetContentRegionAvail().x;
+	const float lh = ImGui::GetTextLineHeight();
+	const float rowH = (std::max)(lh * 2.0f + 6.0f * em, ImGui::GetFrameHeight()) + 8.0f * em;
+	const float valueX = start.x + (std::max)(w * 0.52f, 240.0f * em);
+	ImDrawList* draw = ImGui::GetWindowDrawList();
+	const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+		&& ImGui::IsMouseHoveringRect(start, ImVec2(start.x + w, start.y + rowH));
+	if (hovered)
+		draw->AddRectFilled(start, ImVec2(start.x + w, start.y + rowH), LabUi::RowHover(), 6.0f * em);
+
+	// The name, then the first sentence of the explanation.
+	const float textX = start.x + 8.0f * em;
+	const float top = start.y + (rowH - (lh * 2.0f + 2.0f * em)) * 0.5f;
+	std::string name = row.displayName;
+	const bool needsRestart = row.isRestartRequired && row.differsFromOriginal();
+	LabUi::TextEllipsis(draw, ImVec2(textX, top), valueX - 10.0f * em, name.c_str(), row.differsFromOriginal() ? LabUi::Text() : LabUi::Soft());
+	std::string first = row.tooltip;
+	const size_t stop = first.find(". ");
+	if (stop != std::string::npos) first = first.substr(0, stop + 1);
+	if (needsRestart) first = "needs a restart  -  " + first;
+	LabUi::TextEllipsis(draw, ImVec2(textX, top + lh + 2.0f * em), valueX - 10.0f * em, first.c_str(), needsRestart ? LabUi::Gold() : LabUi::Faint());
+
+	// The value.
+	ImGui::SetCursorScreenPos(ImVec2(valueX, start.y + (rowH - ImGui::GetFrameHeight()) * 0.5f));
+	ImGui::PushItemWidth(start.x + w - valueX - 8.0f * em);
+	if (row.draw() && row.isRestartRequired)
+		restartRowChanged = true;
+	ImGui::PopItemWidth();
+	const bool valueHovered = ImGui::IsItemHovered();
+	// A value that drew more than one line (a hotkey's warning under its key) makes the row
+	// taller instead of running into the next one.
+	const float valueBottom = ImGui::GetItemRectMax().y + 6.0f * em;
+
+	if (hovered && !valueHovered && !ImGui::IsAnyItemActive())
+	{
+		ImGui::BeginTooltip();
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+		ImGui::TextUnformatted(row.displayName.c_str());
+		ImGui::Spacing();
+		ImGui::TextUnformatted(row.tooltip.c_str());
+		ImGui::Spacing();
+		ImGui::TextDisabled("settings.ini: %s  -  right-click to reset", row.name.c_str());
+		ImGui::PopTextWrapPos();
+		ImGui::EndTooltip();
+	}
+	if (hovered && !valueHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+		ImGui::OpenPopup("##reset_ctx");
+	if (ImGui::BeginPopup("##reset_ctx"))
 	{
 		char resetLabel[192];
 		const SettingEnumMetadata* enumMetadata = GetSettingEnumMetadata(row.name.c_str());
@@ -695,63 +880,34 @@ void SettingsIniWindow::DrawRow(SettingRow& row, bool& restartRowChanged)
 		}
 		ImGui::EndPopup();
 	}
-	ImGui::SameLine();
-	ImGui::ShowHelpMarker(row.tooltip.c_str());
-	ImGui::TextDisabled("%s", row.name.c_str());
 
-	// There is no "Live"/"Restart" column any more: it labelled every row in the mod for the
-	// sake of the handful that need a relaunch, and the Save button already turns into "Save
-	// and Restart" when one of them is pending. What is left is the one case where the answer
-	// is actually useful - this row, right now, is why it is asking.
-	if (row.isRestartRequired && row.differsFromOriginal())
-	{
-		ImGui::SameLine();
-		ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), "needs restart");
-	}
-
-	ImGui::TableSetColumnIndex(1);
-	if (row.draw() && row.isRestartRequired)
-		restartRowChanged = true;
-
+	ImGui::SetCursorScreenPos(start);
+	ImGui::Dummy(ImVec2(w, (std::max)(rowH, valueBottom - start.y)));
 	ImGui::PopID();
 }
 
 void SettingsIniWindow::DrawCategoryTable(const char* category, bool& restartRowChanged)
 {
 	ImGui::PushID(category);
+	const float em = LabUi::Em();
 
 	if (_stricmp(category, "Hotkeys") == 0)
 	{
-		if (ImGui::Button("Reset all hotkeys to defaults"))
+		if (LabUi::Button("Reset all hotkeys to defaults"))
 		{
 #define HOTKEY(_id, _var, _ini, _default, _display, _tooltip) m_settingsDraft._var = _default;
 #include "Core/hotkeys.def"
 #undef HOTKEY
 		}
 		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
 		ImGui::TextDisabled("Nothing is saved until you press Save at the bottom.");
 	}
 
-	// Tables rather than Columns: SetColumnWidth ran every frame, so dragging a separator was
-	// undone before the next frame drew. Here the pixel widths are only the initial layout.
-	const ImGuiTableFlags settingsTableFlags =
-		ImGuiTableFlags_Resizable |
-		ImGuiTableFlags_BordersInnerV |
-		ImGuiTableFlags_BordersInnerH |
-		ImGuiTableFlags_RowBg;
-
-	if (!ImGui::BeginTable("##settings_cols", 2, settingsTableFlags))
-	{
-		ImGui::PopID();
-		return;
-	}
-
-	ImGui::TableSetupColumn("Setting", ImGuiTableColumnFlags_WidthFixed, 285.0f);
-	ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
-	ImGui::TableHeadersRow();
-
+	LabUi::BeginCard("##settings_rows", 0.0f, 0.0f, 4.0f * em, false);
 	// Two passes so pinned rows lead their category regardless of settings.def order,
 	// which exists to keep settings.ini stable and is nobody's idea of a reading order.
+	bool firstRow = true;
 	for (int pass = 0; pass < 2; ++pass)
 	for (SettingRow& row : m_settingRows)
 	{
@@ -759,33 +915,64 @@ void SettingsIniWindow::DrawCategoryTable(const char* category, bool& restartRow
 			continue;
 		if (_stricmp(row.category.c_str(), category) != 0 || !RowMatchesFilter(row))
 			continue;
-
+		if (!firstRow)
+		{
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x + 8.0f * em, p.y), ImVec2(p.x + ImGui::GetContentRegionAvail().x - 8.0f * em, p.y), LabUi::Line(0.5f));
+		}
+		firstRow = false;
 		DrawRow(row, restartRowChanged);
 	}
-
-	ImGui::EndTable();
+	LabUi::EndCard();
 	ImGui::Spacing();
 	ImGui::PopID();
 }
 
+namespace
+{
+	// A heading inside the settings body: the name and a faint rule under it.
+	void SettingsHeading(const char* text)
+	{
+		ImGui::Spacing();
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", text);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + ImGui::GetContentRegionAvail().x, p.y), LabUi::Line());
+		ImGui::Dummy(ImVec2(1.0f, 4.0f * LabUi::Em()));
+	}
+}
+
 void SettingsIniWindow::DrawNav(float width, float height)
 {
-	ImGui::BeginChild("##settings_nav", ImVec2(width, height), true);
-
-	ImGui::SeparatorText("Pages");
-
+	const float em = LabUi::Em();
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel()));
+	ImGui::BeginChild("##settings_nav", ImVec2(width, height), false);
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+	ImGui::TextDisabled("  %s", "Pages");
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 	for (int i = 0; i < SPage_Count; ++i)
 	{
 		// Pages are never dimmed or hidden by the search: a page is a place, and one that
 		// disappears while you type is a place you can no longer get back to.
-		if (ImGui::Selectable(kSettingsPages[i].label, m_currentPage == i))
+		const bool on = m_currentPage == i && !m_settingsFilter.IsActive();
+		ImGui::PushID(i);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float rw = ImGui::GetContentRegionAvail().x, rh = ImGui::GetFrameHeight() + 2.0f * em;
+		if (ImGui::InvisibleButton("##page", ImVec2(rw, rh)))
 		{
 			m_currentPage = i;
 			m_settingsFilter.Clear();
 		}
+		const bool hovered = ImGui::IsItemHovered();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		if (on || hovered)
+			draw->AddRectFilled(ImVec2(p.x + 4.0f * em, p.y), ImVec2(p.x + rw - 4.0f * em, p.y + rh), on ? LabUi::Accent(0.22f) : LabUi::RowHover(), 5.0f * em);
+		if (on)
+			draw->AddRectFilled(ImVec2(p.x + 4.0f * em, p.y + 4.0f * em), ImVec2(p.x + 7.0f * em, p.y + rh - 4.0f * em), LabUi::Accent(), 2.0f * em);
+		draw->AddText(ImVec2(p.x + 14.0f * em, p.y + (rh - ImGui::GetTextLineHeight()) * 0.5f), on ? LabUi::Text() : LabUi::Soft(), kSettingsPages[i].label);
+		ImGui::PopID();
 	}
-
 	ImGui::EndChild();
+	ImGui::PopStyleColor();
 }
 
 void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
@@ -794,7 +981,6 @@ void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
 
 	ImGui::TextUnformatted(page.label);
 	ImGui::TextDisabled("%s", page.blurb);
-	ImGui::Separator();
 	ImGui::Spacing();
 
 	// Counted first: a page whose rows all sit in one category gets no group heading, because
@@ -803,6 +989,14 @@ void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
 	for (const SettingsCategoryInfo& info : kSettingsCategories)
 		if (info.page == m_currentPage && VisibleRowCount(info.name) > 0)
 			++categoriesWithRows;
+
+	// Drawn by hand: menu size and the game picture with a preview, rather than a table of rows.
+	if (m_currentPage == SPage_Interface)
+	{
+		if (InterfaceSettingsPage::Draw(m_settingsDraft))
+			restartRowChanged = true;
+		return;
+	}
 
 	if (categoriesWithRows == 0)
 	{
@@ -816,7 +1010,7 @@ void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
 			continue;
 
 		if (categoriesWithRows > 1)
-			ImGui::SeparatorText(info.name);
+			SettingsHeading(info.name);
 
 		DrawCategoryTable(info.name, restartRowChanged);
 	}
@@ -829,10 +1023,31 @@ void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
 
 void SettingsIniWindow::DrawSearchResults(bool& restartRowChanged)
 {
-	ImGui::TextUnformatted("Search results");
-	ImGui::TextDisabled("Every page at once. Clear the box, or pick a page on the left, to go back.");
-	ImGui::Separator();
-	ImGui::Spacing();
+	// The heading: what this is and how many settings matched (in a small pill), then how to
+	// get back to the pages.
+	{
+		const float em = LabUi::Em();
+		int matches = 0;
+		for (const SettingsCategoryInfo& info : kSettingsCategories)
+			matches += VisibleRowCount(info.name);
+		ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 1.15f);
+		ImGui::TextUnformatted(L("Search results").c_str());
+		ImGui::PopFont();
+		ImGui::SameLine(0.0f, 8.0f * em);
+		char countText[64];
+		snprintf(countText, sizeof(countText), L(matches == 1 ? "%d setting" : "%d settings").c_str(), matches);
+		const std::string count = countText;
+		const ImVec2 ts = ImGui::CalcTextSize(count.c_str());
+		const ImVec2 at = ImGui::GetCursorScreenPos();
+		const float pillH = ts.y + 4.0f * em;
+		const float y = at.y + (ImGui::GetTextLineHeight() * 1.15f - pillH) * 0.5f;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddRectFilled(ImVec2(at.x, y), ImVec2(at.x + ts.x + 14.0f * em, y + pillH), matches > 0 ? LabUi::Accent(0.22f) : LabUi::Field(), pillH * 0.5f);
+		draw->AddText(ImVec2(at.x + 7.0f * em, y + 2.0f * em), matches > 0 ? LabUi::Text() : LabUi::Faint(), count.c_str());
+		ImGui::Dummy(ImVec2(ts.x + 14.0f * em, ImGui::GetTextLineHeight()));
+		ImGui::TextDisabled("%s", L("Every page at once. Clear the box, or pick a page on the left, to go back.").c_str());
+		ImGui::Spacing();
+	}
 
 	int shown = 0;
 	for (const SettingsCategoryInfo& info : kSettingsCategories)
@@ -845,7 +1060,7 @@ void SettingsIniWindow::DrawSearchResults(bool& restartRowChanged)
 		// user goes straight there instead of searching for it again.
 		char heading[160];
 		snprintf(heading, sizeof(heading), "%s  >  %s", kSettingsPages[info.page].label, info.name);
-		ImGui::SeparatorText(heading);
+		SettingsHeading(heading);
 
 		DrawCategoryTable(info.name, restartRowChanged);
 	}
@@ -859,35 +1074,44 @@ void SettingsIniWindow::DrawModal()
 	if (m_settingRows.empty())
 		return;
 
-	const float footerHeight = m_needsRestart ? 64.0f : 40.0f;
+	const float footerHeight = (m_needsRestart ? 70.0f : 46.0f) * LabUi::Em();
 
-	ImGui::SetNextWindowSize(ImVec2(860, 640), ImGuiCond_Always);
-	if (!ImGui::BeginPopupModal("Settings##modal", nullptr, ImGuiWindowFlags_NoResize))
+	// The pages' look (2026-12-15): cards of rows, switches, the nav like the mod menu's.
+	LabUi::Scope look;
+	const float em = LabUi::Em();
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowSize(ImVec2((std::min)(940.0f * em, display.x * 0.92f), (std::min)(680.0f * em, display.y * 0.9f)), ImGuiCond_Always);
+	ImGui::SetNextWindowBgAlpha(0.98f);
+	if (!ImGui::BeginPopupModal("Settings##modal", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar))
 		return;
+	Seasonal::WindowBack();   // no-ops unless a seasonal look is on
 
-	ImGui::TextUnformatted("Settings");
-	ImGui::SameLine();
-	ImGui::TextDisabled("Hover (?) for details. Right-click a setting name to reset it to its default.");
-	m_settingsFilter.Draw("##settings_filter", -1.0f);
-	if (!m_settingsFilter.IsActive())
 	{
-		// ImGuiTextFilter has no placeholder support, so the hint is painted over the empty
-		// box - the same trick the mod menu's own search uses.
-		const ImVec2 min = ImGui::GetItemRectMin();
-		const ImVec2 padding = ImGui::GetStyle().FramePadding;
-		ImGui::GetWindowDrawList()->AddText(
-			ImVec2(min.x + padding.x, min.y + padding.y),
-			ImGui::GetColorU32(ImGuiCol_TextDisabled),
-			"Search every setting by name, page or key...");
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float side = ImGui::GetFrameHeight();
+		LabUi::DrawIcon(ImGui::GetWindowDrawList(), LabUi::Icon_Gear, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.8f, LabUi::Accent());
+		ImGui::Dummy(ImVec2(side, side));
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted("Settings");
+		ImGui::SameLine(0.0f, 12.0f * em);
+		ImGui::TextDisabled("Rest the mouse on a setting for what it does; right-click it to reset it.");
+		const float closeSide = ImGui::GetFrameHeight();
+		LabUi::SameLineRight(closeSide);
+		if (LabUi::IconButton("##settings_close", LabUi::Icon_Close, closeSide, LabUi::Soft(), "Close without saving", false))
+			ImGui::CloseCurrentPopup();
 	}
+	ImGui::SetNextItemWidth(-1.0f);
+	if (ImGui::InputTextWithHint("##settings_filter", "Search every setting by name, page or key...", m_settingsFilter.InputBuf, IM_ARRAYSIZE(m_settingsFilter.InputBuf)))
+		m_settingsFilter.Build();
 	ImGui::Spacing();
 
-	DrawNav(168.0f, -footerHeight);
-	ImGui::SameLine();
+	DrawNav(170.0f * em, -footerHeight);
+	ImGui::SameLine(0.0f, 8.0f * em);
 
 	bool anyRestartRowChangedThisFrame = false;
 
-	ImGui::BeginChild("##settings_scroll", ImVec2(0, -footerHeight), true);
+	ImGui::BeginChild("##settings_scroll", ImVec2(0, -footerHeight), false);
 	{
 		const ImGuiStyle& style = ImGui::GetStyle();
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, style.FramePadding.y + 1.0f));
@@ -913,27 +1137,50 @@ void SettingsIniWindow::DrawModal()
 	}
 
 	if (m_needsRestart)
-		ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s",
 			"Some changes require a restart to take effect.");
 
 	// Bottom left: the folder maintenance buttons. Bottom right: Cancel / Save / Restart.
 	m_maintenance.DrawButtons();
 	ImGui::SameLine();
 
-	const float saveButtonWidth = m_needsRestart ? 150.0f : 120.0f;
-	const float footerWidth = 120.0f + saveButtonWidth + 120.0f + ImGui::GetStyle().ItemSpacing.x * 2.0f;
-	ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),
-		ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - footerWidth));
+	const char* saveLabel = m_needsRestart ? "Save and Restart" : "Save";
+	const float footerWidth = ImGui::CalcTextSize("Cancel").x + ImGui::CalcTextSize(saveLabel).x + ImGui::CalcTextSize("Restart Game").x
+		+ 3.0f * 24.0f * em + 2.0f * 6.0f * em;
+	LabUi::SameLineRight(footerWidth);
 
-	if (ImGui::Button("Cancel", ImVec2(120, 0)))
+	if (LabUi::Button("Cancel"))
 		ImGui::CloseCurrentPopup();
 
-	ImGui::SameLine();
+	ImGui::SameLine(0.0f, 6.0f * em);
 
-	const char* saveLabel = m_needsRestart ? "Save and Restart" : "Save";
-	if (ImGui::Button(saveLabel, ImVec2(saveButtonWidth, 0)))
+	if (LabUi::Button(saveLabel, true))
 	{
 		const bool debugLogsWereEnabled = Settings::settingsIni.generateDebugLogs;
+
+		// Display settings that change on restart: remember what they replace, so the game can
+		// ask after the restart whether to keep them and put them back if nobody answers.
+		// The game's own Screen Option values first: applied (and saved by the game) the way its
+		// menu does it, before the settings below are stored.
+		std::vector<std::pair<std::string, std::string>> gamePrevious = InterfaceSettingsPage::CommitGame(m_settingsDraft);
+		{
+			std::vector<std::pair<std::string, std::string>> previous = gamePrevious;
+			const auto isDisplayKey = [](const char* key) {
+				for (int i = 0; InterfaceSettingsPage::kRestartKeys[i]; ++i)
+					if (_stricmp(key, InterfaceSettingsPage::kRestartKeys[i]) == 0)
+						return true;
+				return false;
+			};
+#define SETTING(_type, _var, _inistring, _defaultval) \
+			if (m_settingsDraft._var != Settings::settingsIni._var && isDisplayKey(_inistring)) \
+				previous.emplace_back(_inistring, SettingValueToString(Settings::settingsIni._var));
+#include "Core/settings.def"
+#undef SETTING
+			if (!previous.empty() && m_needsRestart)
+				DisplayConfirm::SavePending(previous);
+			else if (!gamePrevious.empty())
+				DisplayConfirm::StartLive(gamePrevious);   // no restart: ask now
+		}
 		const std::string languageBeforeSave = Settings::settingsIni.language;
 
 #define SETTING(_type, _var, _inistring, _defaultval) \
@@ -963,15 +1210,18 @@ void SettingsIniWindow::DrawModal()
 
 		ImGui::CloseCurrentPopup();
 
+		// After the game has saved any display options it is applying (its background save).
 		if (m_needsRestart)
-			RestartGame();
+			DisplayConfirm::RestartWhenSaved();
 	}
 
-	ImGui::SameLine();
+	ImGui::SameLine(0.0f, 6.0f * em);
 
-	if (ImGui::Button("Restart Game", ImVec2(120, 0)))
+	if (LabUi::Button("Restart Game"))
 		RestartGame();
+	LabUi::ItemTip("Closes the game and starts it again through Steam (nothing is saved first).");
 
+	Seasonal::WindowFront();
 	m_maintenance.DrawModals();
 
 	ImGui::EndPopup();

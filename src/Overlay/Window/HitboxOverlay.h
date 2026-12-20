@@ -23,9 +23,20 @@ public:
 		: IWindow(windowTitle, windowClosable, windowFlags) {}
 	void Update() override;
 	float& GetScale();
-	void DrawRectThicknessSlider();
-	void DrawRectFillTransparencySlider();
+	// The box outline width and fill opacity, for the Overlays page's steppers.
+	float& RectThickness() { return m_rectThickness; }
+	float& RectFillTransparency() { return m_rectFillTransparency; }
 	bool HasNullptrInData();
+
+	// Reimplements the engine's own active-hitbox test (BBCF.exe+0x18C3E0). Public: the frame
+	// history asks it too, so its Active frames are the ones that can really hit.
+	static bool CanEntityHit(const CharData* entity);
+	// The same test without the "hits already used" part: the attack is switched on, whether or
+	// not it has connected yet. What frame data counts as active - a move's active frames are
+	// the same whether its first frame hit or whiffed.
+	static bool IsAttackSwitchedOn(const CharData* entity);
+	// The second entity an attack's hitbox geometry can live on - Litchi's staff for her 5C.
+	static CharData* GetLinkedBoxProvider(const CharData* entity);
 
 protected:
 	// Draws boxes and takes no mouse input at all.
@@ -42,11 +53,6 @@ private:
 	void DrawCollisionBoxes(ImVec2 worldPos, float rotationRad, const CharData* charObj);
 	void DrawCollisionAreas(const CharData* charObj, const ImVec2 playerWorldPos,
 		bool drawHitboxes, bool drawHurtboxes, bool drawEntityOverlays);
-
-	// Reimplements the engine's own active-hitbox test (BBCF.exe+0x18C3E0).
-	static bool CanEntityHit(const CharData* entity);
-	// The second entity an attack's hitbox geometry can live on - Litchi's staff for her 5C.
-	static CharData* GetLinkedBoxProvider(const CharData* entity);
 
 	bool IsOwnerEnabled(CharData* ownerCharInfo);
 	bool WorldToScreen(LPDIRECT3DDEVICE9 pDevice, D3DXMATRIX* view, D3DXMATRIX* proj, D3DXVECTOR3* pos, D3DXVECTOR3* out);
@@ -69,7 +75,6 @@ private:
 
 	// Aspect ratio fixes
 	ImGuiIO io;
-	const float aspectRatio = 5.0f / 3.0f;
 	float displayRatio;
 	const char* aspectRatioAddress;
 

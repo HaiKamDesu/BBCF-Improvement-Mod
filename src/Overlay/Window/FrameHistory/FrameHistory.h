@@ -187,6 +187,10 @@ private:
     BackedUpCharData p2_old_data;
 
     bool getPlayerFrameStates(CharData* player1, CharData* player2, StatePair*);
+    // Active frames as the engine has them (puppet attacks included) and the startup before them.
+    void applyActiveFrames(CharData* player1, CharData* player2, StatePair* res);
+    // Per player: an active frame has been seen during the current state.
+    bool m_activeSeen[2] = { false, false };
     void loadCharData();
     void backupChars();
 };

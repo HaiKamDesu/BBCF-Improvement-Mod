@@ -70,6 +70,10 @@ namespace HotkeyManager
 	// delay/rate as a held key in a text field. For hotkeys you hold to keep doing something
 	// (stepping frames one at a time).
 	bool WasPressedOrRepeated(Action action);
+	// As WasPressed, but a keyboard binding also fires with extra Ctrl/Shift/Alt held, as long
+	// as that combination is not another action's binding. For a key that has to work while
+	// the player holds a modifier as a game button (unpausing the freeze).
+	bool WasPressedAnyModifiers(Action action);
 	// WasPressed, but clears the edge so a second call this frame returns false. For callers
 	// driven by a game hook rather than the render loop, which can tick more than once
 	// between Update() calls and would otherwise act on the same press twice.

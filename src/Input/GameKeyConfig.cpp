@@ -1003,6 +1003,20 @@ namespace LocalInput
 			return g_loaded ? g_vanilla[cls == BindClass::Pad ? 0 : 1][side & 1] : Defaults(cls);
 		}
 
+		GameBinds GameKeyboardRecords(int side)
+		{
+			const uint8_t* const opt = OptData();
+			if (!opt)
+				return Defaults(BindClass::Keyboard);
+			GameBinds kb;
+			std::memcpy(kb.setB, opt + kKbSetB, 40);
+			std::memcpy(kb.setA, opt + kKbSetA, 40);
+			kb.typeB = opt[kTypeBFlag] & 1;
+			kb.menuSet = opt[kMenuSet + (side & 1)] & 1;
+			Sanitize(kb, BindClass::Keyboard);
+			return kb;
+		}
+
 		bool Sanitize(GameBinds& binds, BindClass cls)
 		{
 			bool changed = false;

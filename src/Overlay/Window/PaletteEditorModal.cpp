@@ -1,4 +1,6 @@
 #include "PaletteEditorModal.h"
+#include "Overlay/Seasonal.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include "Core/HotkeyManager.h"
 #include "Core/interfaces.h"
@@ -245,11 +247,124 @@ namespace
 		}
 	};
 
+	// Between the toolbar's groups: a thin upright rule.
 	void VerticalSeparator()
 	{
-		ImGui::SameLine(0.0f, 12.0f);
-		ImGui::TextDisabled("|");
-		ImGui::SameLine(0.0f, 12.0f);
+		const float em = LabUi::Em();
+		ImGui::SameLine(0.0f, 10.0f * em);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float h = ImGui::GetFrameHeight();
+		ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + 4.0f * em), ImVec2(p.x, p.y + h - 4.0f * em), LabUi::Line(), 1.0f);
+		ImGui::Dummy(ImVec2(1.0f, h));
+		ImGui::SameLine(0.0f, 10.0f * em);
+	}
+
+	// --- The mod's current look (LabUi) for the editor and its dialogs ---------------------
+
+	// Popups at full opacity: the overlay's see-through setting would let the game show
+	// through a question that has to be answered.
+	struct SolidPopup
+	{
+		SolidPopup()
+		{
+			ImVec4 c = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+			c.w = 1.0f;
+			ImGui::PushStyleColor(ImGuiCol_PopupBg, c);
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+		}
+		~SolidPopup() { ImGui::PopStyleVar(); ImGui::PopStyleColor(); }
+	};
+
+	float ButtonWidth(const char* label)
+	{
+		return ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+	}
+	float IconTextButtonWidth(const char* label)
+	{
+		const float em = LabUi::Em();
+		return 10.0f * em + 16.0f * em + 6.0f * em + ImGui::CalcTextSize(label, nullptr, true).x + 10.0f * em;
+	}
+
+	// The next item starts `width` before the window's right edge (a dialog's row of buttons).
+	void RightAlign(float width)
+	{
+		ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - width));
+	}
+
+	// A dialog's title line: icon and title, then (faint, cut to fit) what it is about.
+	void DialogTitle(LabUi::Icon icon, ImU32 iconColour, const char* title, const char* subtitle = nullptr)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float side = ImGui::GetFrameHeight();
+		LabUi::DrawIcon(ImGui::GetWindowDrawList(), icon, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.78f, iconColour);
+		ImGui::Dummy(ImVec2(side, side));
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(title);
+		if (subtitle && *subtitle)
+		{
+			ImGui::SameLine(0.0f, 12.0f * em);
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Faint()), "%s", subtitle);
+		}
+	}
+
+	// A heading inside a panel: soft text, then a rule to the panel's edge.
+	void PanelHeading(const char* text)
+	{
+		const float em = LabUi::Em();
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", text);
+		ImGui::SameLine(0.0f, 8.0f * em);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float y = p.y + ImGui::GetTextLineHeight() * 0.5f;
+		const float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+		if (right > p.x)
+			ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, y), ImVec2(right, y), LabUi::Line());
+		ImGui::NewLine();
+	}
+
+	// A panel drawn over the canvas (the colour grid, the picker): the menu's panel colour,
+	// rounded, no border. Pair with EndOverlayPanel.
+	void BeginOverlayPanel()
+	{
+		const float em = LabUi::Em();
+		ImVec4 bg = ImGui::ColorConvertU32ToFloat4(LabUi::Panel());
+		bg.w = 0.96f;
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f * em);
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * em, 10.0f * em));
+	}
+	void EndOverlayPanel()
+	{
+		ImGui::PopStyleVar(3);
+		ImGui::PopStyleColor();
+	}
+
+	// A small round button drawn on the canvas, with an icon and (optionally) a label;
+	// returns hovered. Clicks are handled by the caller, which owns the canvas' input.
+	bool CanvasChip(const ImVec2& pos, LabUi::Icon icon, const char* label, ImVec2* outSize)
+	{
+		const float em = LabUi::Em();
+		const float h = 22.0f * em;
+		const float iconW = 14.0f * em;
+		const float textW = label ? ImGui::CalcTextSize(label).x : 0.0f;
+		const ImVec2 size(label ? 8.0f * em + iconW + 6.0f * em + textW + 10.0f * em : h, h);
+		const ImVec2 mouse = ImGui::GetIO().MousePos;
+		const bool hovered = ImGui::IsWindowHovered() &&
+			mouse.x >= pos.x && mouse.y >= pos.y && mouse.x < pos.x + size.x && mouse.y < pos.y + size.y;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), hovered ? LabUi::FieldHover() : LabUi::Panel(0.85f), h * 0.5f);
+		const ImU32 colour = hovered ? LabUi::Text() : LabUi::Soft();
+		const float iconX = label ? pos.x + 8.0f * em + iconW * 0.5f : pos.x + h * 0.5f;
+		LabUi::DrawIcon(draw, icon, ImVec2(iconX, pos.y + h * 0.5f), iconW, colour);
+		if (label)
+			draw->AddText(ImVec2(pos.x + 8.0f * em + iconW + 6.0f * em, pos.y + (h - ImGui::GetTextLineHeight()) * 0.5f), colour, label);
+		if (outSize)
+			*outSize = size;
+		return hovered;
 	}
 
 	std::string CanvasHelpText()
@@ -668,18 +783,29 @@ void PaletteEditorModal::Draw(const std::function<void()>& onSaved)
 
 void PaletteEditorModal::DrawEditor(const std::function<void()>& onSaved)
 {
-	const std::string title = L("Palette Editor") + (m_dirty ? " *" : "") + kEditorPopupId;
+	// The mod's current look (2026-12-16): its own title line with the steps on it, the
+	// toolbar's buttons, panels over the picture. Whoever opens it, it looks the same.
+	LabUi::Scope look;
+	const float em = LabUi::Em();
 	// The whole screen: the picture is the editor, and it wants every pixel it can get.
 	const ImGuiViewport* viewport = ImGui::GetMainViewport();
 	ImGui::SetNextWindowPos(viewport->WorkPos);
 	ImGui::SetNextWindowSize(viewport->WorkSize);
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-		ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse))
+	ImVec4 bg = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+	bg.w = (std::max)(bg.w, 0.97f);
+	ImGui::PushStyleColor(ImGuiCol_PopupBg, bg);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * em, 10.0f * em));
+	const bool open = ImGui::BeginPopupModal(kEditorPopupId, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
+		ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+	ImGui::PopStyleVar();
+	ImGui::PopStyleColor();
+	if (!open)
 		return;
+	Seasonal::WindowBack();   // no-ops unless a seasonal look is on
 
 	DrawStepHeader();
 
-	const float navHeight = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 4.0f;
+	const float navHeight = ImGui::GetFrameHeight() + 30.0f * em;
 	ImGui::BeginChild("##pe_step", ImVec2(0, -navHeight), ImGuiChildFlags_None,
 		ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	switch (m_step)
@@ -696,6 +822,7 @@ void PaletteEditorModal::DrawEditor(const std::function<void()>& onSaved)
 	DrawApplyPalettePopup();
 	DrawFadeSettingsPopup();
 	DrawRebaseConfirm();
+	Seasonal::WindowFront();
 	DrawDiscardConfirm();
 	DrawOverwriteConfirm(onSaved);
 	DrawSavedPopup();
@@ -714,92 +841,143 @@ void PaletteEditorModal::DrawEditor(const std::function<void()>& onSaved)
 
 void PaletteEditorModal::DrawStepHeader()
 {
-	// "1. Character > 2. Starting palette > 3. Edit colors > 4. Name and save", current lit.
+	// The title, then "(1) Character  (2) Starting palette  (3) Edit colors  (4) Name and
+	// save" as numbered steps - done ones ticked, the current one lit - then what is being
+	// edited, and the x (Cancel) at the right.
+	const float em = LabUi::Em();
+	ImDrawList* draw = ImGui::GetWindowDrawList();
+	const float side = ImGui::GetFrameHeight();
+	{
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		LabUi::DrawIcon(draw, LabUi::Icon_Edit, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.78f, LabUi::Accent());
+		ImGui::Dummy(ImVec2(side, side));
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(L("Palette Editor").c_str());
+		if (m_dirty)
+		{
+			ImGui::SameLine(0.0f, 6.0f * em);
+			const ImVec2 d = ImGui::GetCursorScreenPos();
+			draw->AddCircleFilled(ImVec2(d.x + 4.0f * em, d.y + side * 0.5f), 3.5f * em, LabUi::Gold());
+			ImGui::Dummy(ImVec2(8.0f * em, side));
+			LabUi::ItemTip(L("Unsaved changes").c_str());
+		}
+	}
+
 	const std::string names[4] = {
 		L("Character"), L("Starting palette"), L("Edit colors"), L("Name and save")
 	};
 	// Editing an installed palette skips the first two.
 	const int firstStep = m_editingExisting ? Step_Edit : Step_Character;
+	ImGui::SameLine(0.0f, 28.0f * em);
 	for (int i = firstStep; i < 4; i++)
 	{
 		if (i > firstStep)
 		{
-			ImGui::SameLine();
-			ImGui::TextDisabled(">");
-			ImGui::SameLine();
+			// A short rule from one step to the next.
+			ImGui::SameLine(0.0f, 8.0f * em);
+			const ImVec2 r = ImGui::GetCursorScreenPos();
+			draw->AddLine(ImVec2(r.x, r.y + side * 0.5f), ImVec2(r.x + 18.0f * em, r.y + side * 0.5f),
+				i <= (int)m_step ? LabUi::Accent(0.7f) : LabUi::Line(), 1.5f * em);
+			ImGui::Dummy(ImVec2(18.0f * em, side));
+			ImGui::SameLine(0.0f, 8.0f * em);
 		}
-		char label[128];
-		sprintf_s(label, "%d. %s", i - firstStep + 1, names[i].c_str());
-		if (i == (int)m_step)
-			ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s", label);
+		const bool current = i == (int)m_step;
+		const bool done = i < (int)m_step;
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float r = 9.0f * em;
+		const ImVec2 c(p.x + r, p.y + side * 0.5f);
+		if (current)
+			draw->AddCircleFilled(c, r, LabUi::Accent(), 24);
+		else if (done)
+			draw->AddCircleFilled(c, r, LabUi::Accent(0.30f), 24);
 		else
-			ImGui::TextDisabled("%s", label);
+			draw->AddCircle(c, r - 0.5f * em, LabUi::Line(), 24, 1.5f * em);
+		char number[8];
+		sprintf_s(number, "%d", i - firstStep + 1);
+		const ImVec2 ns = ImGui::CalcTextSize(number);
+		draw->AddText(ImVec2(c.x - ns.x * 0.5f, c.y - ns.y * 0.5f),
+			current ? IM_COL32(255, 255, 255, 255) : done ? LabUi::Text() : LabUi::Faint(), number);
+		ImGui::Dummy(ImVec2(r * 2.0f, side));
+		ImGui::SameLine(0.0f, 6.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(current ? LabUi::Text() : done ? LabUi::Soft() : LabUi::Faint()),
+			"%s", names[i].c_str());
 	}
 
+	// What is being edited, faint, then the close button.
+	std::string what;
 	if (m_step != Step_Character)
 	{
-		ImGui::SameLine(0.0f, 32.0f);
-		ImGui::TextUnformatted(getCharacterNameByIndexA(m_charIndex).c_str());
+		what = getCharacterNameByIndexA(m_charIndex);
 		if (m_step >= Step_Edit && m_loadedChoice.valid)
-		{
-			ImGui::SameLine();
-			ImGui::TextDisabled("(%s %s)", L("from").c_str(),
-				m_loadedChoice.isNative ? ColorLabel(m_loadedChoice.nativeIndex).c_str() : m_loadedChoice.name.c_str());
-		}
+			what += "  -  " + L("from") + " " +
+				(m_loadedChoice.isNative ? ColorLabel(m_loadedChoice.nativeIndex) : m_loadedChoice.name);
 	}
-	ImGui::Separator();
+	ImGui::SameLine(0.0f, 24.0f * em);
+	{
+		const ImVec2 at = ImGui::GetCursorScreenPos();
+		const float maxX = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - side - 12.0f * em;
+		if (!what.empty())
+			LabUi::TextEllipsis(draw, ImVec2(at.x, at.y + ImGui::GetStyle().FramePadding.y), maxX, what.c_str(), LabUi::Soft());
+		ImGui::Dummy(ImVec2(1.0f, side));
+	}
+	LabUi::SameLineRight(side);
+	if (LabUi::IconButton("##pe_close", LabUi::Icon_Close, side, LabUi::Soft(),
+			L("Close the editor without saving. Asks first if you changed anything.").c_str(), false))
+		RequestClose();
+
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 }
 
 void PaletteEditorModal::DrawNavigation(const std::function<void()>& onSaved)
 {
-	ImGui::Separator();
-
-	const float buttonWidth = 120.0f;
-	const ImGuiStyle& style = ImGui::GetStyle();
+	const float em = LabUi::Em();
+	{
+		ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+		const ImVec2 a = ImGui::GetCursorScreenPos();
+		ImGui::GetWindowDrawList()->AddLine(a, ImVec2(a.x + ImGui::GetContentRegionAvail().x, a.y), LabUi::Line());
+		ImGui::Dummy(ImVec2(1.0f, 5.0f * em));
+	}
 
 	ImGui::AlignTextToFramePadding();
 	if (!m_status.empty() && m_step != Step_Details)
-	{
-		ImGui::TextColored(m_statusIsError ? ImVec4(1.0f, 0.42f, 0.42f, 1.0f) : ImVec4(0.30f, 0.85f, 0.39f, 1.0f),
-			"%s", m_status.c_str());
-		ImGui::SameLine();
-	}
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(m_statusIsError ? LabUi::Bad() : LabUi::Good()), "%s", m_status.c_str());
+	else
+		ImGui::TextUnformatted("");
 
-	ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),
-		ImGui::GetWindowWidth() - buttonWidth * 3.0f - style.ItemSpacing.x * 2.0f - style.WindowPadding.x));
+	const std::string backLabel = L("< Back");
+	const std::string nextLabel = m_step == Step_Details ? std::string(Messages.Save()) : L("Next >");
+	const float gap = 6.0f * em;
+	LabUi::SameLineRight(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(backLabel.c_str()) + gap + ButtonWidth(nextLabel.c_str()));
 
-	if (ImGui::Button(Messages.Cancel(), ImVec2(buttonWidth, 0)))
+	if (LabUi::Button(Messages.Cancel()))
 		RequestClose();
 	Tip(L("Close the editor without saving. Asks first if you changed anything."));
 
-	ImGui::SameLine();
+	ImGui::SameLine(0.0f, gap);
 	const bool atFirstStep = m_step == Step_Character || (m_editingExisting && m_step == Step_Edit);
-	ImGui::BeginDisabled(atFirstStep);
-	if (ImGui::Button(L("< Back").c_str(), ImVec2(buttonWidth, 0)))
+	if (LabUi::Button(backLabel.c_str(), false, atFirstStep))
 	{
 		AcceptPick();
 		m_status.clear();
 		m_step = (Step)(m_step - 1);
 	}
-	ImGui::EndDisabled();
 	Tip(L("Go back a step. Your edits are kept unless you pick a different character or starting palette."));
 
-	ImGui::SameLine();
+	ImGui::SameLine(0.0f, gap);
 	if (m_step == Step_Details)
 	{
 		const std::string problem = NameProblem();
-		ImGui::BeginDisabled(!problem.empty());
-		if (ImGui::Button(Messages.Save(), ImVec2(buttonWidth, 0)))
+		if (LabUi::Button(nextLabel.c_str(), true, !problem.empty()))
 			Save(onSaved, false);
-		ImGui::EndDisabled();
 		Tip(!problem.empty() ? problem
 			: L("Write the palette to your palettes folder. It shows up in the Palettes window straight away."));
 		return;
 	}
 
 	const bool canContinue = !(m_step == Step_Base && !m_choice.valid);
-	ImGui::BeginDisabled(!canContinue);
-	if (ImGui::Button(L("Next >").c_str(), ImVec2(buttonWidth, 0)))
+	if (LabUi::Button(nextLabel.c_str(), true, !canContinue))
 	{
 		AcceptPick();
 		m_status.clear();
@@ -810,7 +988,6 @@ void PaletteEditorModal::DrawNavigation(const std::function<void()>& onSaved)
 		else if (m_step == Step_Edit)
 			m_step = Step_Details;
 	}
-	ImGui::EndDisabled();
 	Tip(m_step == Step_Edit ? L("Done recoloring: go on to naming and saving the palette.")
 		: L("Go on to the next step. Double-clicking a picture does the same."));
 }
@@ -1000,9 +1177,12 @@ void PaletteEditorModal::DrawThumbnailAdjust()
 bool PaletteEditorModal::DrawCell(int charIndex, const std::string& key, const char* paletteData,
 	const std::string& label, bool selected, float width, float spriteHeight, bool* doubleClicked)
 {
-	const float labelHeight = ImGui::GetTextLineHeight() + 4.0f;
+	// A tile like the stage picker's: rounded panel, picture, name, the accent when picked.
+	const float em = LabUi::Em();
+	const float pad = 4.0f * em;
+	const float labelHeight = ImGui::GetTextLineHeight() + 6.0f * em;
 	const ImVec2 cursor = ImGui::GetCursorScreenPos();
-	const ImVec2 size(width, spriteHeight + labelHeight);
+	const ImVec2 size(width, pad + spriteHeight + labelHeight);
 	const ImVec2 cellMax(cursor.x + size.x, cursor.y + size.y);
 
 	const bool clicked = ImGui::InvisibleButton("##cell", size);
@@ -1015,19 +1195,22 @@ bool PaletteEditorModal::DrawCell(int charIndex, const std::string& key, const c
 		return clicked;
 
 	ImDrawList* draw = ImGui::GetWindowDrawList();
-	if (selected || hovered)
-		draw->AddRectFilled(cursor, cellMax, ImGui::GetColorU32(selected ? ImGuiCol_Header : ImGuiCol_HeaderHovered), 4.0f);
+	draw->AddRectFilled(cursor, cellMax, selected ? LabUi::Accent(0.30f) : hovered ? LabUi::RowHover() : LabUi::Row(), 6.0f * em);
 
 	int texWidth = 0, texHeight = 0;
 	const ImTextureID texture = paletteData ?
 		PaletteThumbnails::Get(charIndex, key, paletteData, &texWidth, &texHeight) : 0;
+	const float spriteTop = cursor.y + pad;
 	if (texture && texWidth > 0 && texHeight > 0)
 	{
-		const float scale = (std::min)((width - 8.0f) / texWidth, (spriteHeight - 4.0f) / texHeight);
+		const float scale = (std::min)((width - 8.0f * em) / texWidth, (spriteHeight - 4.0f * em) / texHeight);
 		const float drawW = texWidth * scale;
 		const float drawH = texHeight * scale;
-		const ImVec2 topLeft(cursor.x + (width - drawW) * 0.5f, cursor.y + (spriteHeight - drawH));
+		const ImVec2 topLeft(cursor.x + (width - drawW) * 0.5f, spriteTop + (spriteHeight - drawH));
 		DrawAdjustedThumbnail(draw, texture, charIndex, topLeft, ImVec2(drawW, drawH), scale);
+		// The character picker only: on a palette grid a hat would hide the hair colours.
+		if (key == kTemplateKey)
+			Seasonal::HatOnSprite(draw, charIndex, topLeft, ImVec2(topLeft.x + drawW, topLeft.y + drawH));
 	}
 	else if (paletteData)
 	{
@@ -1036,22 +1219,21 @@ bool PaletteEditorModal::DrawCell(int charIndex, const std::string& key, const c
 		for (int i = 0; i < 8; i++)
 		{
 			const unsigned char* bytes = (const unsigned char*)paletteData + (1 + i * 12) * 4;
-			draw->AddRectFilled(ImVec2(cursor.x + 20.0f, cursor.y + i * swatchHeight),
-				ImVec2(cursor.x + width - 20.0f, cursor.y + (i + 1) * swatchHeight),
+			draw->AddRectFilled(ImVec2(cursor.x + 20.0f * em, spriteTop + i * swatchHeight),
+				ImVec2(cursor.x + width - 20.0f * em, spriteTop + (i + 1) * swatchHeight),
 				IM_COL32(bytes[2], bytes[1], bytes[0], 255));
 		}
 	}
 
-	// Centred name, clipped to the cell when it is too long; the tooltip has all of it.
+	// Centred name, cut with "..." when it is too long; the tooltip has all of it.
 	const ImVec2 textSize = ImGui::CalcTextSize(label.c_str());
-	const float textX = textSize.x < width - 4.0f ? cursor.x + (width - textSize.x) * 0.5f : cursor.x + 2.0f;
-	const float textY = cursor.y + spriteHeight + 2.0f;
-	draw->PushClipRect(ImVec2(cursor.x + 2.0f, textY), ImVec2(cellMax.x - 2.0f, cellMax.y), true);
-	draw->AddText(ImVec2(textX, textY), ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
-	draw->PopClipRect();
+	const float textX = textSize.x < width - 8.0f * em ? cursor.x + (width - textSize.x) * 0.5f : cursor.x + 4.0f * em;
+	const float textY = spriteTop + spriteHeight + 3.0f * em;
+	LabUi::TextEllipsis(draw, ImVec2(textX, textY), cellMax.x - 4.0f * em, label.c_str(),
+		selected || hovered ? LabUi::Text() : LabUi::Soft());
 
 	if (selected)
-		draw->AddRect(cursor, cellMax, ImGui::GetColorU32(ImGuiCol_CheckMark), 4.0f, 0, 2.0f);
+		draw->AddRect(cursor, cellMax, LabUi::Accent(), 6.0f * em, 0, 1.5f * em);
 
 	return clicked;
 }
@@ -1059,13 +1241,15 @@ bool PaletteEditorModal::DrawCell(int charIndex, const std::string& key, const c
 void PaletteEditorModal::DrawCharacterStep()
 {
 	DrawThumbnailAdjust();
+	const float em = LabUi::Em();
 
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 	ImGui::TextUnformatted(L("Which character is this palette for?").c_str());
-	ImGui::TextDisabled("%s", L("Click to choose, double-click to go straight to the next step.").c_str());
-	ImGui::Spacing();
+	LabUi::Hint(L("Click to choose, double-click to go straight to the next step.").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-	ImGui::BeginChild("##pe_chars", ImVec2(0, 0), ImGuiChildFlags_Borders);
-	const float cellWidth = 120.0f;
+	ImGui::BeginChild("##pe_chars", ImVec2(0, 0), ImGuiChildFlags_None);
+	const float cellWidth = 120.0f * em;
 	CellFlow flow(cellWidth);
 	for (int i = 0; i < getCharactersCount(); i++)
 	{
@@ -1073,7 +1257,7 @@ void PaletteEditorModal::DrawCharacterStep()
 		ImGui::PushID(i);
 		bool doubleClicked = false;
 		const std::string name = getCharacterNameByIndexA(i);
-		if (DrawCell(i, kTemplateKey, TemplateCharacterFile(i), name, i == m_charIndex, cellWidth, 150.0f, &doubleClicked))
+		if (DrawCell(i, kTemplateKey, TemplateCharacterFile(i), name, i == m_charIndex, cellWidth, 150.0f * em, &doubleClicked))
 		{
 			if (i != m_charIndex)
 			{
@@ -1103,9 +1287,11 @@ void PaletteEditorModal::DrawCharacterStep()
 
 void PaletteEditorModal::DrawBaseStep()
 {
+	const float em = LabUi::Em();
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 	ImGui::TextUnformatted(L("What should the palette start from?").c_str());
-	ImGui::TextDisabled("%s", L("One of the game's own colors, or a palette you already have. You recolor it in the next step.").c_str());
-	ImGui::Spacing();
+	LabUi::Hint(L("One of the game's own colors, or a palette you already have. You recolor it in the next step.").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
 	if (DrawBaseChooser("##pe_base_grid", ImVec2(0, 0), m_choice, m_baseFilter))
 		GoToEditStep();
@@ -1114,15 +1300,16 @@ void PaletteEditorModal::DrawBaseStep()
 bool PaletteEditorModal::DrawBaseChooser(const char* id, const ImVec2& size, BaseChoice& choice, ImGuiTextFilter& filter)
 {
 	bool activated = false;
-	const float cellWidth = 108.0f;
-	const float spriteHeight = 132.0f;
+	const float em = LabUi::Em();
+	const float cellWidth = 108.0f * em;
+	const float spriteHeight = 132.0f * em;
 
-	ImGui::BeginChild(id, size, ImGuiChildFlags_Borders);
+	ImGui::BeginChild(id, size, ImGuiChildFlags_None);
 
-	ImGui::SeparatorText(L("Game colors").c_str());
+	PanelHeading(L("Game colors").c_str());
 	NativeColour(m_charIndex, 0); // loads the character's colours if they are not yet
 	if (!m_nativeError.empty())
-		ImGui::TextColoredWrapped(ImVec4(1.0f, 0.42f, 0.42f, 1.0f), "%s", m_nativeError.c_str());
+		ImGui::TextColoredWrapped(ImGui::ColorConvertU32ToFloat4(LabUi::Bad()), "%s", m_nativeError.c_str());
 
 	{
 		CellFlow flow(cellWidth);
@@ -1157,10 +1344,11 @@ bool PaletteEditorModal::DrawBaseChooser(const char* id, const ImVec2& size, Bas
 		return activated;
 	}
 
-	ImGui::Spacing();
-	ImGui::SeparatorText(L("Your palettes").c_str());
-	const std::string filterLabel = L("Search") + "###pe_filter";
-	filter.Draw(filterLabel.c_str(), 260.0f);
+	ImGui::Dummy(ImVec2(1.0f, 6.0f * em));
+	PanelHeading(L("Your palettes").c_str());
+	ImGui::SetNextItemWidth(280.0f * em);
+	if (ImGui::InputTextWithHint("##pe_filter", L("Search your palettes by name...").c_str(), filter.InputBuf, IM_ARRAYSIZE(filter.InputBuf)))
+		filter.Build();
 	Tip(L("Only show your palettes whose name contains this."));
 
 	int shown = 0;
@@ -1200,7 +1388,7 @@ bool PaletteEditorModal::DrawBaseChooser(const char* id, const ImVec2& size, Bas
 		}
 	}
 	if (shown == 0)
-		ImGui::TextDisabled("%s", L("No palettes match the search.").c_str());
+		LabUi::Hint(L("No palettes match the search.").c_str());
 
 	ImGui::EndChild();
 	return activated;
@@ -1236,11 +1424,14 @@ void PaletteEditorModal::DrawEditStep()
 
 void PaletteEditorModal::DrawToolbar()
 {
+	const float em = LabUi::Em();
+	const float side = ImGui::GetFrameHeight();
+
 	// Which of the palette's eight files is on screen.
 	auto fileLabel = [](int file) {
 		return file == 0 ? L("Character colors") : FormatText(L("Effect %d").c_str(), file);
 	};
-	ImGui::SetNextItemWidth(170.0f);
+	ImGui::SetNextItemWidth(170.0f * em);
 	if (ImGui::BeginCombo("##pe_file", fileLabel(m_file).c_str()))
 	{
 		for (int f = 0; f < IMPL_PALETTE_FILES_COUNT; f++)
@@ -1268,16 +1459,12 @@ void PaletteEditorModal::DrawToolbar()
 
 	VerticalSeparator();
 
-	ImGui::BeginDisabled(m_undo.empty() && !PickChanged());
-	if (ImGui::Button(Messages.Undo()))
+	if (LabUi::IconButton("##pe_undo", LabUi::Icon_Reset, side, LabUi::Text(), nullptr, true, m_undo.empty() && !PickChanged()))
 		Undo();
-	ImGui::EndDisabled();
 	Tip(L("Take back the last change (Ctrl+Z)."));
-	ImGui::SameLine();
-	ImGui::BeginDisabled(m_redo.empty() || PickChanged());
-	if (ImGui::Button(Messages.Redo()))
+	ImGui::SameLine(0.0f, 4.0f * em);
+	if (LabUi::IconButton("##pe_redo", LabUi::Icon_Refresh, side, LabUi::Text(), nullptr, true, m_redo.empty() || PickChanged()))
 		Redo();
-	ImGui::EndDisabled();
 	Tip(L("Put back what Undo took (Ctrl+Y)."));
 
 	VerticalSeparator();
@@ -1291,28 +1478,36 @@ void PaletteEditorModal::DrawToolbar()
 		m_pan.y = centre.y - (centre.y - m_pan.y) * (m_zoom / old);
 	};
 
-	if (ImGui::Button("-"))
+	// - 95% +  Fit  1:1, as one group.
+	if (ImGui::Button("-", ImVec2(side, side)))
 		zoomAboutCentre(1.0f / 1.25f);
 	Tip(L("Zoom out. The mouse wheel over the picture zooms too."));
-	ImGui::SameLine();
-	if (ImGui::Button("+"))
+	ImGui::SameLine(0.0f, 4.0f * em);
+	{
+		char zoom[16];
+		sprintf_s(zoom, "%d%%", (int)(m_zoom * 100.0f + 0.5f));
+		const float w = ImGui::CalcTextSize("0000%").x;
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const ImVec2 ts = ImGui::CalcTextSize(zoom);
+		ImGui::GetWindowDrawList()->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (side - ts.y) * 0.5f), LabUi::Soft(), zoom);
+		ImGui::Dummy(ImVec2(w, side));
+	}
+	ImGui::SameLine(0.0f, 4.0f * em);
+	if (ImGui::Button("+", ImVec2(side, side)))
 		zoomAboutCentre(1.25f);
 	Tip(L("Zoom in. The mouse wheel over the picture zooms too."));
-	ImGui::SameLine();
-	if (ImGui::Button(L("Fit").c_str()))
+	ImGui::SameLine(0.0f, 4.0f * em);
+	if (LabUi::Button(L("Fit").c_str()))
 		m_fitPending = true;
 	Tip(L("Zoom so the whole sheet fits in the view."));
-	ImGui::SameLine();
-	if (ImGui::Button("1:1"))
+	ImGui::SameLine(0.0f, 4.0f * em);
+	if (LabUi::Button("1:1"))
 		zoomAboutCentre(1.0f / m_zoom);
 	Tip(L("Actual size: one sheet pixel per screen pixel."));
-	ImGui::SameLine();
-	ImGui::AlignTextToFramePadding();
-	ImGui::Text("%d%%", (int)(m_zoom * 100.0f + 0.5f));
 
 	VerticalSeparator();
 
-	if (ImGui::Button(L("Apply palette...").c_str()))
+	if (LabUi::IconTextButton("##pe_apply", LabUi::Icon_Swap, L("Apply palette...").c_str()))
 	{
 		AcceptPick();
 		m_applyChoice = m_loadedChoice;
@@ -1320,22 +1515,21 @@ void PaletteEditorModal::DrawToolbar()
 		m_requestApply = true;
 	}
 	Tip(L("Replace every color with another palette's - one of the game's or one of yours. Undo brings your colors back."));
-	ImGui::SameLine();
-	if (ImGui::Button(L("Fade out settings...").c_str()))
+	ImGui::SameLine(0.0f, 4.0f * em);
+	if (LabUi::IconTextButton("##pe_fade", LabUi::Icon_Settings, L("Fade out settings...").c_str()))
 		m_requestFadeSettings = true;
 	Tip(L("How the colors you are not editing are faded out while a color is open."));
 
 	VerticalSeparator();
 	const bool dialogBusy = NativeFileDialog::IsOpen();
-	ImGui::BeginDisabled(dialogBusy);
-	if (ImGui::Button(L("Export page...").c_str()))
+	if (LabUi::IconTextButton("##pe_export_page", LabUi::Icon_Export, L("Export page...").c_str(), false, dialogBusy))
 	{
 		AcceptPick();
 		BeginExportPage();
 	}
 	Tip(L("Save the colors on screen - the character colors, or this effect file - as a PNG. Import it on any palette's page to copy these exact colors over."));
-	ImGui::SameLine();
-	if (ImGui::Button(L("Import page...").c_str()))
+	ImGui::SameLine(0.0f, 4.0f * em);
+	if (LabUi::IconTextButton("##pe_import_page", LabUi::Icon_Import, L("Import page...").c_str(), false, dialogBusy))
 	{
 		AcceptPick();
 		NativeFileDialog::Request request;
@@ -1345,28 +1539,33 @@ void PaletteEditorModal::DrawToolbar()
 		NativeFileDialog::Open(kFileDialogOwner, request);
 	}
 	Tip(L("Replace the colors on screen with a PNG's - a page exported from here, or any palette PNG. Undo brings yours back."));
-	ImGui::EndDisabled();
 
-	VerticalSeparator();
-	if (LiveActive())
+	// Live preview, at the right end: a dot and what it means.
+	const bool live = LiveActive();
+	const std::string liveText = live ? L("Live in training") : L("Live preview off");
+	const float liveW = 14.0f * em + ImGui::CalcTextSize(liveText.c_str()).x;
+	LabUi::SameLineRight(liveW);
 	{
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + 4.0f * em, p.y + side * 0.5f), 4.0f * em,
+			live ? LabUi::Good() : LabUi::Faint(0.6f));
+		ImGui::Dummy(ImVec2(12.0f * em, side));
+		ImGui::SameLine(0.0f, 2.0f * em);
 		ImGui::AlignTextToFramePadding();
-		ImGui::TextColored(ImVec4(0.30f, 0.85f, 0.39f, 1.0f), "%s", L("Live in training").c_str());
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(live ? LabUi::Good() : LabUi::Faint()), "%s", liveText.c_str());
+	}
+	if (live)
 		Tip(L("The character in your training match is wearing this palette right now, open color included. Closing the editor puts their palette back, unless you saved.") + "\n\n" +
 			FormatText(L("Press %s to hide the overlay and look at them; press it again and the editor is back where you left it.").c_str(),
 				Settings::settingsIni.togglebutton.c_str()));
-	}
 	else
-	{
-		ImGui::AlignTextToFramePadding();
-		ImGui::TextDisabled("%s", L("Live preview off").c_str());
 		Tip(L("Open the editor during a training match with this character and they wear the palette live while you edit - effects included."));
-	}
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 }
 
 void PaletteEditorModal::DrawCanvas(float width, float height)
 {
-	ImGui::BeginChild("##pe_canvas", ImVec2(width, height), ImGuiChildFlags_Borders,
+	ImGui::BeginChild("##pe_canvas", ImVec2(width, height), ImGuiChildFlags_None,
 		ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoMove);
 	m_entryGridOnScreen = false; // DrawEntryGrid sets it, before the picker is drawn
 
@@ -1537,7 +1736,7 @@ void PaletteEditorModal::DrawCanvas(float width, float height)
 	ImDrawList* draw = ImGui::GetWindowDrawList();
 	const ImVec2 canvasMax(origin.x + size.x, origin.y + size.y);
 	draw->PushClipRect(origin, canvasMax, true);
-	draw->AddRectFilled(origin, canvasMax, ImGui::GetColorU32(g_canvasBackground));
+	draw->AddRectFilled(origin, canvasMax, ImGui::GetColorU32(g_canvasBackground), 8.0f * LabUi::Em());
 
 	const ImVec2 p0(origin.x + m_pan.x, origin.y + m_pan.y);
 	const ImVec2 p1(p0.x + imageW, p0.y + imageH);
@@ -1563,12 +1762,7 @@ void PaletteEditorModal::DrawCanvas(float width, float height)
 	}
 
 	// Always-there help, top left of the canvas, deliberately quiet.
-	const ImVec2 helpSize = ImGui::CalcTextSize("(?)");
-	const ImVec2 helpPos(origin.x + 6.0f, origin.y + 4.0f);
-	const bool helpHovered = ImGui::IsWindowHovered() &&
-		io.MousePos.x >= helpPos.x - 3.0f && io.MousePos.y >= helpPos.y - 3.0f &&
-		io.MousePos.x < helpPos.x + helpSize.x + 3.0f && io.MousePos.y < helpPos.y + helpSize.y + 3.0f;
-	DrawCanvasHelp(origin);
+	const bool helpHovered = DrawCanvasHelp(origin);
 	const bool toggleHovered = DrawGridToggle(origin, canvasMax, clickReleased);
 
 	if (!helpHovered && !toggleHovered && hovered && !panning && underMouse > 0)
@@ -1611,20 +1805,15 @@ void PaletteEditorModal::DrawCanvas(float width, float height)
 
 bool PaletteEditorModal::DrawGridToggle(const ImVec2& canvasMin, const ImVec2& canvasMax, bool clicked)
 {
-	// Quiet, like the (?) opposite it: text on the canvas, not a button.
+	// A small chip over the canvas' top-right corner, like the (?) opposite it.
+	const float em = LabUi::Em();
 	const std::string label = g_showColourGrid ? L("Hide color grid") : L("Show color grid");
-	const ImVec2 size = ImGui::CalcTextSize(label.c_str());
-	const ImVec2 pos(canvasMax.x - size.x - 10.0f, canvasMin.y + 4.0f);
-	const ImVec2 mouse = ImGui::GetIO().MousePos;
-	const bool hovered = ImGui::IsWindowHovered() &&
-		mouse.x >= pos.x - 3.0f && mouse.y >= pos.y - 3.0f &&
-		mouse.x < pos.x + size.x + 3.0f && mouse.y < pos.y + size.y + 3.0f;
-	ImDrawList* draw = ImGui::GetWindowDrawList();
-	const ImU32 colour = ImGui::GetColorU32(ImGuiCol_TextDisabled, hovered ? 1.0f : 0.7f);
-	draw->AddText(pos, colour, label.c_str());
+	// Against the right edge: its width is the chip's (CanvasChip) for this label.
+	const float width = 8.0f * em + 14.0f * em + 6.0f * em + ImGui::CalcTextSize(label.c_str()).x + 10.0f * em;
+	const ImVec2 pos(canvasMax.x - width - 8.0f * em, canvasMin.y + 8.0f * em);
+	const bool hovered = CanvasChip(pos, LabUi::Icon_Grid, label.c_str(), nullptr);
 	if (hovered)
 	{
-		draw->AddLine(ImVec2(pos.x, pos.y + size.y), ImVec2(pos.x + size.x, pos.y + size.y), colour);
 		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 		ImGui::SetTooltip("%s", L("All 256 colors of this file as a grid, next to the picture. Some colors are on no sprite and can only be reached from here.").c_str());
 		if (clicked)
@@ -1641,20 +1830,21 @@ void PaletteEditorModal::DrawSidePanel(const ImVec2& canvasMin, const ImVec2& ca
 	// Panels over the canvas' top-right corner rather than windows: they belong to the
 	// picture, and a window could be dragged off somewhere it hides what it is editing.
 	// Both start under the grid toggle.
-	const float margin = 10.0f;
-	float top = canvasMin.y + ImGui::GetTextLineHeight() + 10.0f;
+	const float em = LabUi::Em();
+	const float margin = 8.0f * em;
+	float top = canvasMin.y + 22.0f * em + 14.0f * em;
 	if (g_showColourGrid)
 	{
-		const float width = (std::min)(kPickerWidth, canvasMax.x - canvasMin.x - margin * 2.0f);
+		const float width = (std::min)(kPickerWidth * em, canvasMax.x - canvasMin.x - margin * 2.0f);
 		ImGui::SetCursorScreenPos(ImVec2(canvasMax.x - width - margin, top));
-		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_PopupBg));
+		BeginOverlayPanel();
 		ImGui::BeginChild("##pe_grid_panel", ImVec2(width, 0),
-			ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+			ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
 			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-		ImGui::PopStyleColor();
+		EndOverlayPanel();
 		DrawEntryGrid("##pe_side_grid", floorf(ImGui::GetContentRegionAvail().x / 16.0f), 1.0f);
 		ImGui::EndChild();
-		top = ImGui::GetItemRectMax().y + 6.0f;
+		top = ImGui::GetItemRectMax().y + 6.0f * em;
 	}
 	DrawPickerPanel(canvasMin, canvasMax, top);
 }
@@ -1727,7 +1917,7 @@ bool PaletteEditorModal::DrawEntryGrid(const char* id, float cell, float gap)
 	};
 	if (m_selected >= 0 && m_rampOn)
 		for (int i = RampLow(); i <= RampHigh(); i++)
-			outline(i, ImGui::GetColorU32(ImGuiCol_CheckMark), 1.5f);
+			outline(i, LabUi::Accent(), 1.5f);
 	if (underMouse >= 0)
 		outline(underMouse, IM_COL32(200, 200, 200, 255), 1.5f);
 	// Entries the scripts read as single colours (3D models, particles) are on no sprite,
@@ -1767,63 +1957,82 @@ void PaletteEditorModal::DrawPickerPanel(const ImVec2& canvasMin, const ImVec2& 
 		return;
 
 	// It grows with its contents but never past the canvas; beyond that it scrolls.
-	const float margin = 10.0f;
-	const float width = (std::min)(kPickerWidth, canvasMax.x - canvasMin.x - margin * 2.0f);
-	const float maxHeight = (std::max)(120.0f, canvasMax.y - top - margin);
+	const float em = LabUi::Em();
+	const float margin = 8.0f * em;
+	const float width = (std::min)(kPickerWidth * em, canvasMax.x - canvasMin.x - margin * 2.0f);
+	const float maxHeight = (std::max)(120.0f * em, canvasMax.y - top - margin);
 	ImGui::SetCursorScreenPos(ImVec2(canvasMax.x - width - margin, top));
 	ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, maxHeight));
-	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_PopupBg));
+	BeginOverlayPanel();
 	ImGui::BeginChild("##pe_picker", ImVec2(width, 0),
-		ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
-	ImGui::PopStyleColor();
+		ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+	EndOverlayPanel();
 
-	ImGui::Text("#%03d", m_selected + 1);
-	ImGui::SameLine();
-	if (m_extraCount > 0)
+	// The open colour: a swatch of what it becomes, its number, and what it paints.
 	{
-		ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s",
-			FormatText(L("+%d more").c_str(), m_extraCount).c_str());
-		Tip(L("Colors added with Ctrl+click. They keep their own color until you change the picker, then all take the picker's. Ctrl+click one again to take it back out."));
-		ImGui::SameLine();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const float side = ImGui::GetFrameHeight();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		draw->AddRectFilled(p, ImVec2(p.x + side, p.y + side), IM_COL32(m_pending[2], m_pending[1], m_pending[0], 255), 5.0f * em);
+		draw->AddRect(p, ImVec2(p.x + side, p.y + side), LabUi::Line(), 5.0f * em);
+		ImGui::Dummy(ImVec2(side, side));
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::Text("#%03d", m_selected + 1);
+		ImGui::SameLine(0.0f, 8.0f * em);
+		if (m_extraCount > 0)
+		{
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Accent()), "%s",
+				FormatText(L("+%d more").c_str(), m_extraCount).c_str());
+			Tip(L("Colors added with Ctrl+click. They keep their own color until you change the picker, then all take the picker's. Ctrl+click one again to take it back out."));
+			ImGui::SameLine(0.0f, 8.0f * em);
+		}
+		ImGui::AlignTextToFramePadding();
+		if (m_file != 0)
+			ImGui::TextDisabled("%s", FormatText(L("Effect %d").c_str(), m_file).c_str());
+		else if (m_usage[m_selected] > 0)
+			ImGui::TextDisabled("%s", FormatText(L("%d pixels on the sheet").c_str(), m_usage[m_selected]).c_str());
+		else
+			ImGui::TextDisabled("%s", L("Not shown on the sheet").c_str());
+		// Close at the right: the same as Cancel below.
+		LabUi::SameLineRight(side);
+		if (LabUi::IconButton("##pe_pick_close", LabUi::Icon_Close, side, LabUi::Soft(), nullptr, false))
+			CancelPick();
+		Tip(L("Throw this edit away, as if you never touched it (Escape). Anything else you do next keeps it."));
 	}
-	if (m_file != 0)
-		ImGui::TextDisabled("%s", FormatText(L("Effect %d").c_str(), m_file).c_str());
-	else if (m_usage[m_selected] > 0)
-		ImGui::TextDisabled("%s", FormatText(L("%d pixels on the sheet").c_str(), m_usage[m_selected]).c_str());
-	else
-		ImGui::TextDisabled("%s", L("Not shown on the sheet").c_str());
 
 	// Two ways to change things: this one entry, or a run of them at once.
-	bool rangeTab = false;
-	if (ImGui::BeginTabBar("##pe_pick_tabs"))
-	{
-		if (ImGui::BeginTabItem(L("One color").c_str(), nullptr,
-			m_forceSingleTab ? ImGuiTabItemFlags_SetSelected : 0))
-		{
-			DrawSingleColour();
-			ImGui::EndTabItem();
-		}
-		Tip(L("Change just the color you clicked."));
-		if (ImGui::BeginTabItem(L("Range / gradient").c_str()))
-		{
-			rangeTab = true;
-			DrawShadeRamp();
-			ImGui::EndTabItem();
-		}
-		Tip(L("Change a whole run of neighboring colors at once: recolor it keeping its shading, or fill it with a gradient between two colors."));
-		ImGui::EndTabBar();
-	}
+	if (m_forceSingleTab)
+		m_pickTab = 0;
 	m_forceSingleTab = false;
+	{
+		const std::string one = L("One color"), range = L("Range / gradient");
+		const char* tabs[2] = { one.c_str(), range.c_str() };
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		LabUi::Segment("##pe_pick_tabs", tabs, 2, &m_pickTab);
+		Tip(one + ": " + L("Change just the color you clicked.") + "\n\n" + range + ": " +
+			L("Change a whole run of neighboring colors at once: recolor it keeping its shading, or fill it with a gradient between two colors."));
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	}
+	const bool rangeTab = m_pickTab == 1;
+	if (rangeTab)
+		DrawShadeRamp();
+	else
+		DrawSingleColour();
 	m_rampOn = rangeTab;
 
-	ImGui::Spacing();
-	ImGui::Separator();
-	ImGui::Checkbox(L("Edit transparency").c_str(), &m_editAlpha);
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	LabUi::Check("##pe_edit_alpha", &m_editAlpha, L("Show an alpha slider too. Most palettes never touch it; the game draws some effects with it.").c_str());
+	ImGui::SameLine(0.0f, 8.0f * em);
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(L("Edit transparency").c_str());
 	Tip(L("Show an alpha slider too. Most palettes never touch it; the game draws some effects with it."));
 
 	// No Accept: clicking another color, empty space or anything else keeps the change.
-	ImGui::Spacing();
-	if (ImGui::Button(Messages.Cancel(), ImVec2(-FLT_MIN, 0)))
+	const std::string cancel = Messages.Cancel();
+	LabUi::SameLineRight(ButtonWidth(cancel.c_str()));
+	if (LabUi::Button(cancel.c_str()))
 		CancelPick();
 	Tip(L("Throw this edit away, as if you never touched it (Escape). Anything else you do next keeps it."));
 
@@ -2028,7 +2237,7 @@ void PaletteEditorModal::DrawShadeRamp()
 	const int before[2] = { RampLow(), RampHigh() };
 
 	// --- 1. Which colours ----------------------------------------------------------------
-	ImGui::SeparatorText(L("1. Choose the range").c_str());
+	PanelHeading(L("1. Choose the range").c_str());
 
 	// The color grid on screen already does this (DrawEntryGrid); two grids is one too many.
 	ImDrawList* draw = ImGui::GetWindowDrawList();
@@ -2084,7 +2293,7 @@ void PaletteEditorModal::DrawShadeRamp()
 			const int b = (std::min)(high, row * columns + columns - 1);
 			const ImVec2 r0(origin.x + (a % columns) * cell - 1.0f, origin.y + row * cell - 1.0f);
 			const ImVec2 r1(origin.x + (b % columns + 1) * cell, origin.y + (row + 1) * cell);
-			draw->AddRect(r0, r1, ImGui::GetColorU32(ImGuiCol_CheckMark), 0.0f, 0, 2.0f);
+			draw->AddRect(r0, r1, LabUi::Accent(), 0.0f, 0, 2.0f);
 		}
 	}
 
@@ -2114,7 +2323,7 @@ void PaletteEditorModal::DrawShadeRamp()
 	ImGui::TextDisabledWrapped("%s", L("Drag across the grid to choose, or Shift+click the character to move the end of the range.").c_str());
 
 	// --- 2. How --------------------------------------------------------------------------
-	ImGui::SeparatorText(L("2. Choose how").c_str());
+	PanelHeading(L("2. Choose how").c_str());
 	if (ImGui::RadioButton(L("Recolor, keep the shading").c_str(), m_rampMode == 0))
 		m_rampMode = 0;
 	Tip(L("Every color in the range takes the new color's hue, and keeps how much lighter or darker it was than the one you clicked. The usual way to recolor a whole material."));
@@ -2127,7 +2336,7 @@ void PaletteEditorModal::DrawShadeRamp()
 		ResetRampEnds();
 
 	// --- 3. Colours ----------------------------------------------------------------------
-	ImGui::SeparatorText(m_rampMode == 0 ? L("3. Choose the new color").c_str() : L("3. Choose the two colors").c_str());
+	PanelHeading(m_rampMode == 0 ? L("3. Choose the new color").c_str() : L("3. Choose the two colors").c_str());
 	if (m_rampMode == 0)
 	{
 		ImGui::TextDisabledWrapped("%s", FormatText(L("The color for #%03d. The rest of the range follows it.").c_str(), m_selected + 1).c_str());
@@ -2156,7 +2365,7 @@ void PaletteEditorModal::DrawShadeRamp()
 		}
 		if (m_rampEditEnd == end)
 			draw->AddRect(ImVec2(pos.x - 2.0f, pos.y - 2.0f), ImVec2(pos.x + swatchWidth + 2.0f, pos.y + 36.0f),
-				ImGui::GetColorU32(ImGuiCol_CheckMark), 3.0f, 0, 2.0f);
+				LabUi::Accent(), 3.0f, 0, 2.0f);
 		ImGui::EndGroup();
 		Tip(end == 0 ? L("The color the gradient starts from. Click to edit it with the picker below.")
 			: L("The color the gradient ends on. Click to edit it with the picker below."));
@@ -2186,17 +2395,11 @@ void PaletteEditorModal::DrawShadeRamp()
 
 // --- Effect files ------------------------------------------------------------------------
 
-void PaletteEditorModal::DrawCanvasHelp(const ImVec2& origin)
+bool PaletteEditorModal::DrawCanvasHelp(const ImVec2& origin)
 {
-	const char* label = "(?)";
-	const ImVec2 pos(origin.x + 6.0f, origin.y + 4.0f);
-	const ImVec2 size = ImGui::CalcTextSize(label);
-	const ImVec2 mouse = ImGui::GetIO().MousePos;
-	const bool hovered = ImGui::IsWindowHovered() &&
-		mouse.x >= pos.x - 3.0f && mouse.y >= pos.y - 3.0f &&
-		mouse.x < pos.x + size.x + 3.0f && mouse.y < pos.y + size.y + 3.0f;
-	ImGui::GetWindowDrawList()->AddText(pos, ImGui::GetColorU32(ImGuiCol_TextDisabled, hovered ? 1.0f : 0.55f), label);
-
+	// A round (?) chip at the canvas' top left; the help is its tooltip.
+	const float em = LabUi::Em();
+	const bool hovered = CanvasChip(ImVec2(origin.x + 8.0f * em, origin.y + 8.0f * em), LabUi::Icon_Question, nullptr, nullptr);
 	if (hovered)
 	{
 		ImGui::BeginTooltip();
@@ -2210,6 +2413,7 @@ void PaletteEditorModal::DrawCanvasHelp(const ImVec2& origin)
 		ImGui::PopTextWrapPos();
 		ImGui::EndTooltip();
 	}
+	return hovered;
 }
 
 void PaletteEditorModal::DrawEffectGrid()
@@ -2218,11 +2422,11 @@ void PaletteEditorModal::DrawEffectGrid()
 	const ImVec2 size = ImGui::GetContentRegionAvail();
 	const ImVec2 canvasMax(origin.x + size.x, origin.y + size.y);
 	ImDrawList* draw = ImGui::GetWindowDrawList();
-	draw->AddRectFilled(origin, canvasMax, ImGui::GetColorU32(g_canvasBackground));
+	draw->AddRectFilled(origin, canvasMax, ImGui::GetColorU32(g_canvasBackground), 8.0f * LabUi::Em());
 
 	// Room on the right for the picker, so it never sits on top of the swatches.
-	const float pickerRoom = m_selected >= 0 ? kPickerWidth + 20.0f : 0.0f;
-	const float top = 28.0f;
+	const float pickerRoom = m_selected >= 0 ? kPickerWidth * LabUi::Em() + 20.0f : 0.0f;
+	const float top = 38.0f * LabUi::Em();
 	const float cell = floorf((std::min)((size.x - pickerRoom - 20.0f) / 16.0f, (size.y - top - 12.0f) / 16.0f));
 	if (cell < 4.0f)
 	{
@@ -2249,7 +2453,8 @@ void PaletteEditorModal::DrawEffectGrid()
 		note = m_effectNote + " " + L("Showing the colors as a grid instead.");
 	else
 		note = L("No effect sprite could be read for this file; showing the colors as a grid instead.");
-	draw->AddText(ImVec2(origin.x + 30.0f, origin.y + 5.0f), ImGui::GetColorU32(ImGuiCol_TextDisabled), note.c_str());
+	draw->AddText(ImVec2(origin.x + 38.0f * LabUi::Em(), origin.y + 8.0f * LabUi::Em() + (22.0f * LabUi::Em() - ImGui::GetTextLineHeight()) * 0.5f),
+		LabUi::Soft(), note.c_str());
 
 	ImGui::SetCursorScreenPos(gridOrigin);
 	const bool hovered = DrawEntryGrid("##pe_effect_grid", cell, 2.0f);
@@ -2382,7 +2587,7 @@ void PaletteEditorModal::EyedropperButton(const char* id, unsigned char* target,
 	ImGui::SameLine();
 	ImGui::AlignTextToFramePadding();
 	if (picking)
-		ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s", L("Click anywhere to take its color...").c_str());
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Accent()), "%s", L("Click anywhere to take its color...").c_str());
 	else
 		ImGui::TextDisabled("%s", L("Pick from screen").c_str());
 }
@@ -2556,16 +2761,23 @@ std::string PaletteEditorModal::NameProblem() const
 
 void PaletteEditorModal::DrawDetailsStep()
 {
-	// The finished palette on the left, big, and what it will be saved as on the right.
-	const float previewWidth = (std::max)(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
-	ImGui::BeginChild("##pe_details_preview", ImVec2(previewWidth, 0), ImGuiChildFlags_Borders,
+	// The finished palette on the left, big, and what it will be saved as on a card at the right.
+	const float em = LabUi::Em();
+	const float previewWidth = (std::max)(320.0f * em, ImGui::GetContentRegionAvail().x * 0.58f);
+	ImGui::BeginChild("##pe_details_preview", ImVec2(previewWidth, 0), ImGuiChildFlags_None,
 		ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	DrawDetailsPreview();
 	ImGui::EndChild();
 
-	ImGui::SameLine();
-	ImGui::BeginChild("##pe_details_form", ImVec2(0, 0),
-		ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+	ImGui::SameLine(0.0f, 10.0f * em);
+	ImVec4 cardBg = ImGui::ColorConvertU32ToFloat4(LabUi::Panel());
+	cardBg.w *= LabUi::kCardAlpha;
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f * em);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * em, 14.0f * em));
+	ImGui::BeginChild("##pe_details_form", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor();
 	DrawDetailsForm();
 	ImGui::EndChild();
 }
@@ -2619,7 +2831,8 @@ void PaletteEditorModal::DrawDetailsPreview()
 
 void PaletteEditorModal::DrawDetailsForm()
 {
-	ImGui::PushFont(NULL, ImGui::GetFontSize() * 1.3f);
+	const float em = LabUi::Em();
+	ImGui::PushFont(NULL, ImGui::GetFontSize() * 1.2f);
 	ImGui::TextUnformatted(L("Name and save").c_str());
 	ImGui::PopFont();
 
@@ -2630,20 +2843,18 @@ void PaletteEditorModal::DrawDetailsForm()
 			changed++;
 	}
 	const std::string from = m_loadedChoice.isNative ? ColorLabel(m_loadedChoice.nativeIndex) : m_loadedChoice.name;
-	ImGui::TextDisabledWrapped("%s", FormatText(L("%d of 256 colors changed from %s.").c_str(), changed, from.c_str()).c_str());
-	ImGui::Spacing();
-	ImGui::Separator();
-	ImGui::Spacing();
+	LabUi::Hint(FormatText(L("%d of 256 colors changed from %s.").c_str(), changed, from.c_str()).c_str());
+	ImGui::Dummy(ImVec2(1.0f, 8.0f * em));
 
 	// One labelled field: label and a length counter on one line, the box full width,
 	// a hint underneath.
-	auto field = [](const char* id, const std::string& label, bool required, char* buffer, size_t size,
+	auto field = [em](const char* id, const std::string& label, bool required, char* buffer, size_t size,
 		const std::string& hint) {
-		ImGui::TextUnformatted(label.c_str());
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", label.c_str());
 		if (required)
 		{
 			ImGui::SameLine(0.0f, 2.0f);
-			ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1.0f), "*");
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Bad()), "*");
 		}
 		char counter[16];
 		sprintf_s(counter, "%d/%d", (int)strlen(buffer), (int)size - 1);
@@ -2653,9 +2864,8 @@ void PaletteEditorModal::DrawDetailsForm()
 		ImGui::SetNextItemWidth(-FLT_MIN);
 		ImGui::InputText(id, buffer, size, ImGuiInputTextFlags_CallbackCharFilter, FilterPaletteNameChars);
 		Tip(hint);
-		ImGui::TextDisabledWrapped("%s", hint.c_str());
-		ImGui::Spacing();
-		ImGui::Spacing();
+		LabUi::Hint(hint.c_str());
+		ImGui::Dummy(ImVec2(1.0f, 8.0f * em));
 	};
 
 	field("##pe_name", Messages.Palette_name(), true, m_name, sizeof(m_name),
@@ -2665,24 +2875,27 @@ void PaletteEditorModal::DrawDetailsForm()
 	field("##pe_desc", Messages.Palette_description_optional(), false, m_desc, sizeof(m_desc),
 		L("A short note about the palette, stored in the palette file."));
 
-	ImGui::Checkbox(Messages.Save_with_bloom_effect(), &m_bloom);
-	Tip(L("Saves the palette with the bloom (glow) effect on.") + "\n" + Messages.Bloom_effects_cannot_be_changed_until_a_new_round_is_started());
-	ImGui::TextDisabledWrapped("%s", Messages.Bloom_effects_cannot_be_changed_until_a_new_round_is_started());
+	LabUi::OptionSwitch("##pe_bloom", &m_bloom, Messages.Save_with_bloom_effect(),
+		Messages.Bloom_effects_cannot_be_changed_until_a_new_round_is_started(),
+		(L("Saves the palette with the bloom (glow) effect on.") + "\n" + Messages.Bloom_effects_cannot_be_changed_until_a_new_round_is_started()).c_str());
 
-	ImGui::Spacing();
-	ImGui::Separator();
-	ImGui::Spacing();
+	ImGui::Dummy(ImVec2(1.0f, 6.0f * em));
+	{
+		const ImVec2 a = ImGui::GetCursorScreenPos();
+		ImGui::GetWindowDrawList()->AddLine(a, ImVec2(a.x + ImGui::GetContentRegionAvail().x, a.y), LabUi::Line());
+		ImGui::Dummy(ImVec2(1.0f, 8.0f * em));
+	}
 
 	// Where it goes, and anything that will get in the way, before pressing Save.
 	const std::string problem = NameProblem();
 	const std::string name = Trimmed(m_name);
 	if (!problem.empty())
 	{
-		ImGui::TextColoredWrapped(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "%s", problem.c_str());
+		ImGui::TextColoredWrapped(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s", problem.c_str());
 	}
 	else
 	{
-		ImGui::TextDisabled("%s", L("Will be saved as").c_str());
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", L("Will be saved as").c_str());
 		ImGui::TextWrapped("%s", PalettePath(m_charIndex, name).c_str());
 
 		const bool sameAsOpened = !m_originalName.empty() && _stricmp(name.c_str(), m_originalName.c_str()) == 0;
@@ -2690,16 +2903,16 @@ void PaletteEditorModal::DrawDetailsForm()
 			(g_interfaces.pPaletteManager &&
 			 g_interfaces.pPaletteManager->FindCustomPalIndex((CharIndex)m_charIndex, name.c_str()) > 0);
 		if (sameAsOpened)
-			ImGui::TextDisabledWrapped("%s", L("This replaces the palette you opened.").c_str());
+			LabUi::Hint(L("This replaces the palette you opened.").c_str());
 		else if (taken)
-			ImGui::TextColoredWrapped(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "%s",
+			ImGui::TextColoredWrapped(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s",
 				L("You already have a palette with this name. Saving asks before replacing it.").c_str());
 	}
 
 	if (!m_status.empty())
 	{
 		ImGui::Spacing();
-		ImGui::TextColoredWrapped(m_statusIsError ? ImVec4(1.0f, 0.42f, 0.42f, 1.0f) : ImVec4(0.30f, 0.85f, 0.39f, 1.0f),
+		ImGui::TextColoredWrapped(ImGui::ColorConvertU32ToFloat4(m_statusIsError ? LabUi::Bad() : LabUi::Good()),
 			"%s", m_status.c_str());
 	}
 }
@@ -2714,28 +2927,35 @@ void PaletteEditorModal::DrawApplyPalettePopup()
 		ImGui::OpenPopup(kApplyId);
 	}
 
-	const std::string title = L("Apply palette") + kApplyId;
-	ImGui::SetNextWindowSize(ImVec2(1100, 760), ImGuiCond_FirstUseEver);
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, 0))
+	const float em = LabUi::Em();
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowSize(ImVec2((std::min)(1100.0f * em, display.x * 0.9f), (std::min)(760.0f * em, display.y * 0.85f)), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal(kApplyId, nullptr, ImGuiWindowFlags_NoTitleBar))
 		return;
 
-	ImGui::TextWrapped("%s", L("Pick a palette to take every color from. Your current colors are replaced, but Undo brings them back.").c_str());
-	ImGui::Spacing();
+	DialogTitle(LabUi::Icon_Swap, LabUi::Accent(), L("Apply palette").c_str(), getCharacterNameByIndexA(m_charIndex).c_str());
+	LabUi::Hint(L("Pick a palette to take every color from. Your current colors are replaced, but Undo brings them back.").c_str());
 
-	const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
+	const float footer = ImGui::GetFrameHeight() + 30.0f * em;
 	bool apply = DrawBaseChooser("##pe_apply_grid", ImVec2(0, -footer), m_applyChoice, m_applyFilter);
 
-	const float buttonWidth = 120.0f;
-	ImGui::SetCursorPosX(ImGui::GetWindowWidth() - buttonWidth * 2.0f - ImGui::GetStyle().ItemSpacing.x -
-		ImGui::GetStyle().WindowPadding.x);
-	if (ImGui::Button(Messages.Cancel(), ImVec2(buttonWidth, 0)))
+	{
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		const ImVec2 a = ImGui::GetCursorScreenPos();
+		ImGui::GetWindowDrawList()->AddLine(a, ImVec2(a.x + ImGui::GetContentRegionAvail().x, a.y), LabUi::Line());
+		ImGui::Dummy(ImVec2(1.0f, 5.0f * em));
+	}
+	const std::string applyLabel = L("Apply");
+	const float gap = 6.0f * em;
+	RightAlign(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(applyLabel.c_str()));
+	if (LabUi::Button(Messages.Cancel()) || (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive()))
 		ImGui::CloseCurrentPopup();
 	Tip(L("Keep your colors as they are."));
-	ImGui::SameLine();
-	ImGui::BeginDisabled(!m_applyChoice.valid);
-	if (ImGui::Button(L("Apply").c_str(), ImVec2(buttonWidth, 0)))
+	ImGui::SameLine(0.0f, gap);
+	if (LabUi::Button(applyLabel.c_str(), true, !m_applyChoice.valid))
 		apply = true;
-	ImGui::EndDisabled();
 	Tip(L("Replace every color with the selected palette's (double-clicking a picture does the same)."));
 
 	if (apply && m_applyChoice.valid)
@@ -2774,21 +2994,33 @@ void PaletteEditorModal::DrawFadeSettingsPopup()
 
 	// A plain popup, not a modal: a modal would dim the very picture these settings are
 	// about. Clicking anywhere else closes it.
-	if (!ImGui::BeginPopup(kFadeId))
+	const float em = LabUi::Em();
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+	const bool open = ImGui::BeginPopup(kFadeId);
+	ImGui::PopStyleVar();
+	if (!open)
 		return;
 
-	ImGui::TextUnformatted(L("Fade out settings").c_str());
-	ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
-	ImGui::TextDisabled("%s", L("While a color is open, everything it does not paint is faded like this. Open a color to see changes live.").c_str());
+	DialogTitle(LabUi::Icon_Settings, LabUi::Accent(), L("Fade out settings").c_str());
+	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 340.0f * em);
+	LabUi::Hint(L("While a color is open, everything it does not paint is faded like this. Open a color to see changes live.").c_str());
 	ImGui::PopTextWrapPos();
-	ImGui::Separator();
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
 
 	bool changed = false;
-	const float width = 240.0f;
+	const float labelW = 150.0f * em;
+	const float width = 210.0f * em;
+	// One row: the name on the left, the control lined up after it.
+	auto label = [labelW](const std::string& text) {
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", text.c_str());
+		ImGui::SameLine(labelW);
+	};
 
 	float colour[3] = { g_fade.red / 255.0f, g_fade.green / 255.0f, g_fade.blue / 255.0f };
+	label(L("Fade color"));
 	ImGui::SetNextItemWidth(width);
-	if (ImGui::ColorEdit3(L("Fade color").c_str(), colour))
+	if (ImGui::ColorEdit3("##pe_fade_colour", colour))
 	{
 		g_fade.red = (unsigned char)(colour[0] * 255.0f + 0.5f);
 		g_fade.green = (unsigned char)(colour[1] * 255.0f + 0.5f);
@@ -2798,8 +3030,9 @@ void PaletteEditorModal::DrawFadeSettingsPopup()
 	Tip(L("The color faded-out parts are pulled towards. Gray keeps things neutral; something loud makes the edited color pop."));
 
 	int strength = (int)(g_fade.strength * 100.0f + 0.5f);
+	label(L("Strength"));
 	ImGui::SetNextItemWidth(width);
-	if (ImGui::SliderInt(L("Strength").c_str(), &strength, 0, 100, "%d%%"))
+	if (ImGui::SliderInt("##pe_fade_strength", &strength, 0, 100, "%d%%"))
 	{
 		g_fade.strength = strength / 100.0f;
 		changed = true;
@@ -2807,8 +3040,9 @@ void PaletteEditorModal::DrawFadeSettingsPopup()
 	Tip(L("How far faded-out parts move towards the fade color. 0% leaves them untouched, 100% replaces them."));
 
 	int shading = (int)(g_fade.shading * 100.0f + 0.5f);
+	label(L("Keep shading"));
 	ImGui::SetNextItemWidth(width);
-	if (ImGui::SliderInt(L("Keep shading").c_str(), &shading, 0, 100, "%d%%"))
+	if (ImGui::SliderInt("##pe_fade_shading", &shading, 0, 100, "%d%%"))
 	{
 		g_fade.shading = shading / 100.0f;
 		changed = true;
@@ -2816,29 +3050,31 @@ void PaletteEditorModal::DrawFadeSettingsPopup()
 	Tip(L("How much of each part's own light and shadow survives, so you can still make out the shapes. 0% is one flat color."));
 
 	int opacity = (int)(g_fade.opacity * 100.0f + 0.5f);
+	label(L("Opacity"));
 	ImGui::SetNextItemWidth(width);
-	if (ImGui::SliderInt(L("Opacity").c_str(), &opacity, 0, 100, "%d%%"))
+	if (ImGui::SliderInt("##pe_fade_opacity", &opacity, 0, 100, "%d%%"))
 	{
 		g_fade.opacity = opacity / 100.0f;
 		changed = true;
 	}
 	Tip(L("How see-through faded-out parts are. Lower lets the canvas background show through them."));
 
+	label(L("Canvas background"));
 	ImGui::SetNextItemWidth(width);
-	if (ImGui::ColorEdit3(L("Canvas background").c_str(), &g_canvasBackground.x))
+	if (ImGui::ColorEdit3("##pe_fade_canvas", &g_canvasBackground.x))
 		changed = true;
 	Tip(L("The color behind the sheet. A different one helps when a palette's colors are close to it."));
 
-	ImGui::Separator();
-	if (ImGui::Button(L("Reset to defaults").c_str()))
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+	if (LabUi::IconTextButton("##pe_fade_reset", LabUi::Icon_Reset, L("Reset to defaults").c_str()))
 	{
 		g_fade = kDefaultFade;
 		g_canvasBackground = kDefaultCanvasBackground;
 		changed = true;
 	}
 	Tip(L("Put every fade setting back how it was."));
-	ImGui::SameLine();
-	if (ImGui::Button(Messages.Close()))
+	LabUi::SameLineRight(ButtonWidth(Messages.Close()));
+	if (LabUi::Button(Messages.Close()))
 		ImGui::CloseCurrentPopup();
 	Tip(L("Settings are kept; they are remembered between sessions."));
 
@@ -2856,23 +3092,24 @@ void PaletteEditorModal::DrawRebaseConfirm()
 		ImGui::OpenPopup(kRebaseId);
 	}
 
-	const std::string title = L("Start over?") + kRebaseId;
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(420.0f * em, 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal(kRebaseId, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
 		return;
 
-	ImGui::TextUnformatted(L("You picked a different character or starting palette.").c_str());
-	ImGui::TextUnformatted(L("Starting from it throws away the colors you have edited so far.").c_str());
-	ImGui::Spacing();
+	DialogTitle(LabUi::Icon_Reset, LabUi::Gold(), L("Start over?").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	ImGui::TextWrapped("%s", L("You picked a different character or starting palette.").c_str());
+	LabUi::Hint(L("Starting from it throws away the colors you have edited so far.").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
 
-	if (ImGui::Button(L("Start over").c_str(), ImVec2(160, 0)))
-	{
-		m_dirty = false;
-		GoToEditStep();
-		ImGui::CloseCurrentPopup();
-	}
-	Tip(L("Load the new pick and lose the current edits."));
-	ImGui::SameLine();
-	if (ImGui::Button(L("Keep my edits").c_str(), ImVec2(160, 0)))
+	const std::string startOver = L("Start over");
+	const std::string keep = L("Keep my edits");
+	const float gap = 6.0f * em;
+	RightAlign(ButtonWidth(keep.c_str()) + gap + ButtonWidth(startOver.c_str()));
+	if (LabUi::Button(keep.c_str()))
 	{
 		// Back to exactly what the edits were built on.
 		m_charIndex = m_loadedChar;
@@ -2881,6 +3118,14 @@ void PaletteEditorModal::DrawRebaseConfirm()
 		ImGui::CloseCurrentPopup();
 	}
 	Tip(L("Go back to editing what you had."));
+	ImGui::SameLine(0.0f, gap);
+	if (LabUi::Button(startOver.c_str(), true))
+	{
+		m_dirty = false;
+		GoToEditStep();
+		ImGui::CloseCurrentPopup();
+	}
+	Tip(L("Load the new pick and lose the current edits."));
 
 	ImGui::EndPopup();
 }
@@ -2893,22 +3138,31 @@ void PaletteEditorModal::DrawDiscardConfirm()
 		ImGui::OpenPopup(kDiscardId);
 	}
 
-	const std::string title = L("Unsaved changes") + kDiscardId;
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(420.0f * em, 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal(kDiscardId, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
 		return;
 
-	ImGui::TextUnformatted(L("Close the editor and lose the changes since the last save?").c_str());
-	ImGui::Spacing();
-	if (ImGui::Button(L("Discard").c_str(), ImVec2(120, 0)))
+	DialogTitle(LabUi::Icon_Close, LabUi::Gold(), L("Unsaved changes").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	ImGui::TextWrapped("%s", L("Close the editor and lose the changes since the last save?").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+
+	const std::string discard = L("Discard");
+	const float gap = 6.0f * em;
+	RightAlign(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(discard.c_str()));
+	if (LabUi::Button(Messages.Cancel()))
+		ImGui::CloseCurrentPopup();
+	Tip(L("Keep editing."));
+	ImGui::SameLine(0.0f, gap);
+	if (LabUi::Button(discard.c_str(), true))
 	{
 		ImGui::CloseCurrentPopup();
 		m_closeAfterPopup = true;
 	}
 	Tip(L("Close without saving."));
-	ImGui::SameLine();
-	if (ImGui::Button(Messages.Cancel(), ImVec2(120, 0)))
-		ImGui::CloseCurrentPopup();
-	Tip(L("Keep editing."));
 	ImGui::EndPopup();
 }
 
@@ -2920,23 +3174,31 @@ void PaletteEditorModal::DrawOverwriteConfirm(const std::function<void()>& onSav
 		ImGui::OpenPopup(kOverwriteId);
 	}
 
-	const std::string title = L("Overwrite?") + kOverwriteId;
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(420.0f * em, 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal(kOverwriteId, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
 		return;
 
+	DialogTitle(LabUi::Icon_Export, LabUi::Gold(), L("Overwrite?").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 	const std::string fileName = Trimmed(m_name) + IMPL_FILE_EXTENSION;
-	ImGui::Text(Messages.Overwrite_confirmation_prompt(), fileName.c_str());
-	ImGui::Separator();
-	if (ImGui::Button(Messages.OK(), ImVec2(120, 0)))
+	ImGui::TextWrapped(Messages.Overwrite_confirmation_prompt(), fileName.c_str());
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+
+	const float gap = 6.0f * em;
+	RightAlign(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(Messages.OK()));
+	if (LabUi::Button(Messages.Cancel()))
+		ImGui::CloseCurrentPopup();
+	Tip(L("Go back and pick another name."));
+	ImGui::SameLine(0.0f, gap);
+	if (LabUi::Button(Messages.OK(), true))
 	{
 		ImGui::CloseCurrentPopup();
 		Save(onSaved, true);
 	}
 	Tip(L("Replace the existing palette with this one."));
-	ImGui::SameLine();
-	if (ImGui::Button(Messages.Cancel(), ImVec2(120, 0)))
-		ImGui::CloseCurrentPopup();
-	Tip(L("Go back and pick another name."));
 	ImGui::EndPopup();
 }
 
@@ -2948,15 +3210,21 @@ void PaletteEditorModal::DrawSavedPopup()
 		ImGui::OpenPopup(kSavedId);
 	}
 
-	const std::string title = L("Palette saved") + kSavedId;
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(420.0f * em, 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal(kSavedId, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
 		return;
 
-	ImGui::Text(Messages.s_saved_successfully(), (m_savedName + IMPL_FILE_EXTENSION).c_str());
-	ImGui::TextDisabled("%s", FormatText(L("It is in the Palettes window under %s.").c_str(),
+	DialogTitle(LabUi::Icon_StarFilled, LabUi::Good(), L("Palette saved").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	ImGui::TextWrapped(Messages.s_saved_successfully(), (m_savedName + IMPL_FILE_EXTENSION).c_str());
+	LabUi::Hint(FormatText(L("It is in the Palettes window under %s.").c_str(),
 		getCharacterNameByIndexA(m_charIndex).c_str()).c_str());
-	ImGui::Spacing();
-	if (ImGui::Button(Messages.OK(), ImVec2(120, 0)))
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+	RightAlign(ButtonWidth(Messages.OK()));
+	if (LabUi::Button(Messages.OK(), true) || ImGui::IsKeyPressed(ImGuiKey_Enter, false))
 	{
 		ImGui::CloseCurrentPopup();
 		m_closeAfterPopup = true;

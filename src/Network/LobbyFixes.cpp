@@ -54,6 +54,17 @@ namespace LobbyFixes
 		const uint8_t kTusWaitCmp[] = { 0x81, 0xFF, 0x2C, 0x01, 0x00, 0x00, 0x7D };   // cmp edi,300; jge
 		constexpr uint32_t kTusWaitTicks = 1100;
 
+		// The user/login strategy (StrategyLogin_Tick 0x0042E660) gives the answer 180 frames,
+		// about 3 s, then fails the login: the network entry shows LOBBY_CannotLogin, sets the
+		// TUS latch and goes online with no sign-in, so the own profile is never downloaded,
+		// D-codes stay empty and nothing saves. The request keeps running (curl allows 10 s),
+		// so a slow but good answer is thrown away: 2026-12-16 (crippov, 8.9.3) the server
+		// answered HTTP 200 after 4719 ms, 1.3 s after the game had given up. Waiting 660
+		// frames (11 s, past curl's own timeout) keeps every answer curl can still deliver.
+		constexpr uintptr_t kLoginWaitRva = 0x2E702;
+		const uint8_t kLoginWaitCmp[] = { 0x81, 0x7E, 0x08, 0xB4, 0x00, 0x00, 0x00, 0x7E };   // cmp [esi+8],180; jle
+		constexpr uint32_t kLoginWaitFrames = 660;
+
 		// The game's join handshake on P2P channel 0. On the wire every message is preceded by a
 		// u16 data length (CNetworker_FlushSendQueue 0x0041D260), so: +0 wire length, +2 message
 		// length, +4 type. These only
@@ -439,6 +450,19 @@ namespace LobbyFixes
 		else
 		{
 			LOG(1, "[LobbyFixes] profile request waits did not match (%d/2 patched)\n", tusPatched);
+		}
+
+		const uintptr_t loginWait = gameBase + kLoginWaitRva;
+		if (!IsBadReadPtr(reinterpret_cast<const void*>(loginWait), sizeof(kLoginWaitCmp)) &&
+			std::memcmp(reinterpret_cast<const void*>(loginWait), kLoginWaitCmp, sizeof(kLoginWaitCmp)) == 0)
+		{
+			uint32_t frames = kLoginWaitFrames;
+			WriteToProtectedMemory(loginWait + 3, reinterpret_cast<char*>(&frames), sizeof(frames));
+			LOG(1, "[LobbyFixes] sign-in waits up to 11 s for the profile server (vanilla gives up at 3 s)\n");
+		}
+		else
+		{
+			LOG(1, "[LobbyFixes] sign-in wait did not match; not patched\n");
 		}
 	}
 

@@ -68,6 +68,12 @@ namespace EffectSheets
 	const unsigned int* Render(const char* paletteData, const unsigned char* highlightMask,
 		const PaletteThumbnails::SheetFade& fade, unsigned int background, bool* changed);
 
+	// The character's idle pose (<prefix>000_00.hip from char_XX_img.pac) at full size, cropped,
+	// as palette indices (0 = nothing drawn): the big art on the bot cards, where the 160x200
+	// palette thumbnail is stretched past its size. Loaded on a worker thread the first time
+	// it is asked for and kept (a few hundred KB per character); false until then, or when
+	// the game files have no such sprite. The pointer stays valid for the process.
+	bool GetIdle(int charIndex, const unsigned char** indices, int* width, int* height);
 	// Frees everything that has been loaded, once nothing is using it. Safe to call while
 	// a load is still running; its result is simply dropped.
 	void Release();

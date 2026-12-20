@@ -1,3 +1,4 @@
+#include "Overlay/Seasonal.h"
 #include "BgmReplacementWindow.h"
 
 #include "MusicListStyle.h"
@@ -325,7 +326,7 @@ void BgmReplacementWindow::DrawStatus()
 		ImGui::TextColoredWrapped(kAmber, "%s", label.c_str());
 		char percent[16];
 		snprintf(percent, sizeof(percent), "%d%%", (int)(packFraction * 100.0f + 0.5f));
-		ImGui::ProgressBar(packFraction, ImVec2(-1, 0.0f), percent);
+		Seasonal::ProgressBar(packFraction, ImVec2(-1, 0.0f), percent);
 	}
 	else if (!m_packMessage.empty())
 	{
@@ -343,7 +344,7 @@ void BgmReplacementWindow::DrawStatus()
 		if (total > 1)
 			text += "  " + std::to_string((std::min)(done + 1, total)) + " / " + std::to_string(total);
 		ImGui::TextColored(StateColor(BgmReplacementState::Converting), "%s", text.c_str());
-		ImGui::ProgressBar(mgr.GetBatchProgress(), ImVec2(-1, total > 1 ? 0.0f : 3.0f), total > 1 ? nullptr : "");
+		Seasonal::ProgressBar(mgr.GetBatchProgress(), ImVec2(-1, total > 1 ? 0.0f : 3.0f), total > 1 ? nullptr : "");
 	}
 	else if (!m_lastMessage.empty())
 	{

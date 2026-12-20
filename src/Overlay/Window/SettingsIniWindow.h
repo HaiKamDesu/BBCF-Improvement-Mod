@@ -22,6 +22,9 @@ public:
 
 	void DrawModal();
 
+	// Relaunches the game (through Steam when it can) and exits this copy.
+	static void RestartGameNow();
+
 private:
 	struct SettingRow
 	{

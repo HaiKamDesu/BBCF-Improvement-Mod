@@ -8,6 +8,12 @@
 "Logo_Oceanya.png" RCDATA "branding\\Logo_Oceanya.png"
 "Logo_Laboratories.png" RCDATA "branding\\Logo_Laboratories.png"
 "Logo_O_Centered.png" RCDATA "branding\\Logo_O_Centered.png"
+"Backdrop_Match.jpg" RCDATA "branding\\Backdrop_Match.jpg"
+"Backdrop_Match_16x10.jpg" RCDATA "branding\\Backdrop_Match_16x10.jpg"
+"Backdrop_Match_5x3.jpg" RCDATA "branding\\Backdrop_Match_5x3.jpg"
+"Backdrop_Match_4x3.jpg" RCDATA "branding\\Backdrop_Match_4x3.jpg"
+// The replay database website's logo, top left of the replay database window as on the site.
+"ReplayDb_Logo.png" RCDATA "branding\\ReplayDb_Logo.png"
 
 // Config templates. Releases ship only the DLL and the updater, so the mod writes these
 // out itself on first run (and refreshes the updater's ".default" copies every launch).
@@ -29,3 +35,25 @@
 // The updater, for Settings > Uninstall: extracted to %TEMP% and run with --uninstall, so the
 // uninstaller always matches this DLL. Copied into build\embedded by the EmbedUpdater target.
 "BBCFIMUpdater.exe" RCDATA "..\\build\\embedded\\BBCFIMUpdater.exe"
+
+// The Replay AI training script (BotTrainer writes it next to the Python it downloads).
+"replayai_train.py" RCDATA "replayai\\replayai_train.py"
+"replayai_eval.py" RCDATA "..\\tools\\replayai_eval.py"
+"replayai_scorecard.py" RCDATA "..\\tools\\replayai_scorecard.py"
+"replayai_routes.py" RCDATA "..\\tools\\replayai_routes.py"
+"replayai_pickscore.py" RCDATA "..\\tools\\replayai_pickscore.py"
+"replayai_stepedges.py" RCDATA "..\\tools\\replayai_stepedges.py"
+// Rebellion III (2026-12-13): a mod-only third version of Ragna's theme, offered next to
+// Rebellion and Rebellion II (Audio/RebellionIII.h). Ogg Vorbis so it decodes everywhere.
+"Rebellion_III.ogg" RCDATA "music\\Rebellion_III.ogg"
+"Rebellion_III_portrait.png" RCDATA "music\\Rebellion_III_portrait.png"
+// Pictures of the hidden stages the game has none for (Game/StageCatalog.cpp, 2026-12-16):
+// screenshots of each stage with the characters and the HUD hidden, framed like the game's own.
+"stage_ama2.png" RCDATA "stages\\stage_ama2.png"
+"stage_ama4.png" RCDATA "stages\\stage_ama4.png"
+"stage_blug.png" RCDATA "stages\\stage_blug.png"
+"stage_embo.png" RCDATA "stages\\stage_embo.png"
+"stage_trn2.png" RCDATA "stages\\stage_trn2.png"
+"stage_downbb.png" RCDATA "stages\\stage_downbb.png"
+"stage_test1.png" RCDATA "stages\\stage_test1.png"
+"stage_test2.png" RCDATA "stages\\stage_test2.png"

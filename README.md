@@ -28,30 +28,41 @@ If the game won't start at all, deleting `dinput8.dll` stops the mod from loadin
 
 ### On Linux and Steam Deck
 
-The mod runs under Proton, with one extra step and a few known limits.
+The mod runs under Proton. Install it exactly as on Windows (drop the files next to
+`BBCF.exe`).
 
-**Add this to the game's launch options** (right-click BlazBlue Centralfiction → Properties → General → Launch Options):
+**Proton 11 or newer: nothing else to do.** Proton 11 loads the mod's `dinput8.dll` from
+the game folder by itself.
+
+**Proton 9 or older (and Proton 8, still the default on some setups): add this to the
+game's launch options once** (right-click BlazBlue Centralfiction → Properties → General →
+Launch Options):
 
 ```
 WINEDLLOVERRIDES="dinput8=n,b" %command%
 ```
 
-Without it Wine may load its own built-in `dinput8` in preference to the one you just
-dropped in, and the mod never loads at all — no error, no log, nothing in the F1 menu. If
-the mod appears to do nothing on Linux, check this first.
+On those versions Proton loads its own built-in `dinput8` instead of the mod's, and the mod
+never starts — no error, no log, nothing in the F1 menu. The first time the mod does start it
+records the override inside the game's Proton prefix, so later starts work even without the
+launch option. Leaving the option in place is harmless on every version.
+
+`PROTON_FORCE_LARGE_ADDRESS_AWARE=1` is not needed: Proton already runs the game with 4 GB
+of memory by default, and the mod detects that and applies its 4 GB fixes on its own.
 
 What is different once it is running:
 
-- **Controller features are switched off.** Assignment and reordering, keyboard separation,
-  multiple keyboards, controller position swap, pad hotkeys and TAS mode are disabled under
-  Wine, because they misbehave there in ways that have not yet been diagnosed. You can
-  force them on with `ForceEnableControllerSettingHooks = 1` in `settings.ini`, at your own
-  risk. The game's own controller support is unaffected either way.
+- **Controller features work as on Windows.** Under Proton every pad shows up as an Xbox-style
+  controller (that is how Proton presents pads); assignment, hotplug and the Controllers page work
+  the same. If you turned them off with an older version's prompt, turn `EnableControllerHooks`
+  back on in the Settings.
+- **Automatic updates work** as on Windows.
 - **Custom music works, and the files are larger.** Wine provides no audio encoder, so the
   mod stores converted tracks uncompressed instead — roughly ten times the size of the same
   track on Windows. It selects this automatically; you do not need to change anything.
-- **`.opus`, `.m4a`, `.aac` and `.wma` may not import.** These rely on codecs Windows
-  supplies and Wine does not. `.mp3`, `.wav`, `.flac` and `.ogg` work everywhere.
+- **`.m4a` and `.opus` import under Proton** (tested on Proton 11), through Proton's own media
+  decoders. `.aac` and `.wma` are untested and may not import, and plain Wine without Proton may
+  lack those decoders too. `.mp3`, `.wav`, `.flac` and `.ogg` work everywhere.
 
 If something else misbehaves, `BBCF_IM/DEBUG.txt` now records your Wine version, distro and
 Deck/gamescope status at the top, so a bug report with that file attached is far easier to

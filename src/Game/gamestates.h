@@ -81,6 +81,7 @@ enum GameMode
 };
 
 bool isPaletteEditingEnabledInCurrentState();
+bool isFramePauseEnabledInCurrentState();
 bool isHitboxOverlayEnabledInCurrentState();
 bool isGameModeSelectorEnabledInCurrentState();
 bool isStageSelectorEnabledInCurrentState();

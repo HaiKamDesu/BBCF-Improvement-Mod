@@ -26,6 +26,11 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <deque>
+#ifdef BBCF_DEV_TOOLS
+#include "Network/TestLink.h"
+#include "Game/GhidraDefs.h"
+#endif
 
 namespace {
 const char* kDefaultProfileName = "default.upl";
@@ -538,6 +543,88 @@ void UnlimitedPlaybackManager::RunPreTick() {
     ExecutePendingPlayNow();
 }
 
+// Training test commands (developer builds, TestLink) ----------------------------------------
+// What the throw-tech trigger was verified with, kept for the next trigger test. A script
+// writes them to BBCF_IM\testlink_cmd.txt (docs/TestLink.md); nothing needs the focus.
+//   dev.input <side 0|1> <step>...  queue battle inputs on one side: "6:120 5:2 6BC:3" = hold
+//                                    6 for 120 game frames, neutral 2, 6+B+C 3. The side is
+//                                    let go once the queue runs out.
+//   dev.topt <TRI_name> <value>      set a vanilla training-menu item through the game's own
+//                                    setter (TRI_ThrowReject 1 = the dummy techs every throw;
+//                                    it only does with TRI_CounterHit 0, see FUN_006CD070).
+#ifdef BBCF_DEV_TOOLS
+namespace TrainingTestCommands {
+    struct Step { uint16_t packed; int frames; };
+    std::deque<Step> g_queue[2];
+    int g_left[2] = {};
+    bool g_on[2] = {};
+    int g_lastFrame = -1;
+
+    uint16_t ParseToken(const std::string& t, int* frames) {
+        uint16_t packed = 5; *frames = 1;
+        size_t colon = t.find(':');
+        std::string head = colon == std::string::npos ? t : t.substr(0, colon);
+        if (colon != std::string::npos) *frames = atoi(t.c_str() + colon + 1);
+        for (char c : head) {
+            if (c >= '1' && c <= '9') packed = static_cast<uint16_t>(c - '0');
+        }
+        for (char c : head) {
+            if (c == 'A' || c == 'a') packed += 16;
+            if (c == 'B' || c == 'b') packed += 32;
+            if (c == 'C' || c == 'c') packed += 64;
+            if (c == 'D' || c == 'd') packed += 128;
+        }
+        return packed;
+    }
+    void Register() {
+        static bool done = false;
+        if (done || !TestLink::Active()) return;
+        done = true;
+        TestLink::RegisterCommand("dev.input", [](const std::string& args) {
+            std::istringstream in(args);
+            int side = 0; in >> side; side = side ? 1 : 0;
+            std::string tok;
+            while (in >> tok) { int f = 1; uint16_t p = ParseToken(tok, &f); g_queue[side].push_back({ p, (std::max)(1, f) }); }
+            LOG(1, "[TestCmd] dev.input: %u steps queued on side %d\n", (unsigned)g_queue[side].size(), side);
+        });
+        TestLink::RegisterCommand("dev.topt", [](const std::string& args) {
+            char name[32] = {}; int value = 0;
+            sscanf_s(args.c_str(), "%31s %d", name, (unsigned)sizeof(name), &value);
+            typedef void(__stdcall* SetByNameFn)(const char*, int);
+            typedef int(__stdcall* GetByNameFn)(const char*);
+            const uintptr_t base = reinterpret_cast<uintptr_t>(GetBbcfBaseAdress());
+            char buf[32] = {}; strncpy_s(buf, sizeof(buf), name, _TRUNCATE);
+            const int before = reinterpret_cast<GetByNameFn>(base + ADDR_TrainingMenuItem_GetByName)(buf);
+            reinterpret_cast<SetByNameFn>(base + ADDR_TrainingMenuItem_SetByName)(buf, value);
+            const int after = reinterpret_cast<GetByNameFn>(base + ADDR_TrainingMenuItem_GetByName)(buf);
+            LOG(1, "[TestCmd] dev.topt: %s %d -> %d -> %d\n", buf, before, value, after);
+        });
+    }
+    void Tick(bool inMatch) {
+        Register();
+        if (!inMatch || !g_gameVals.pFrameCount) return;
+        const int frame = *g_gameVals.pFrameCount;
+        const bool newFrame = frame != g_lastFrame;
+        g_lastFrame = frame;
+        for (int side = 0; side < 2; ++side) {
+            if (!newFrame) break;
+            if (g_on[side]) {
+                if (--g_left[side] > 0) continue;
+                g_on[side] = false;
+            }
+            if (!g_queue[side].empty()) {
+                Step s = g_queue[side].front(); g_queue[side].pop_front();
+                OverrideBattleInputPacked(side, s.packed, 0);
+                g_on[side] = true; g_left[side] = s.frames;
+            }
+            else if (IsBattleInputOverrideActive(side)) {
+                ClearBattleInputOverride(side);
+            }
+        }
+    }
+}
+#endif
+
 void UnlimitedPlaybackManager::Tick() {
     // Marks everything below as running inside the game's frame update, so nothing reached
     // from here builds a SnapshotApparatus. RAII because Tick has a dozen early returns.
@@ -554,6 +641,9 @@ void UnlimitedPlaybackManager::Tick() {
         (*g_gameVals.pGameState == GameState_InMatch) &&
         (GetGameSceneStatus() >= GameSceneStatus_Running) &&
         !TrainingSide::Dummy().IsCharDataNullPtr();
+#ifdef BBCF_DEV_TOOLS
+    TrainingTestCommands::Tick(inTrainingMatch);
+#endif
 
     if (!inTrainingMatch) {
         if (m_runtimeSlotRestorePending || m_runtimeSlotBackupValid) {
@@ -928,6 +1018,17 @@ bool UnlimitedPlaybackManager::IsLoopActive() const {
 }
 
 bool UnlimitedPlaybackManager::GetLoopSetupCountdown(float* outRemainingSeconds, float* outTotalSeconds) const {
+    if (m_loopSetupFreezeActive) {
+        // Frozen: the game's frame counter stands still, the countdown is real time.
+        const float total = m_loopSetupSeconds;
+        const float remaining = total - (GetTickCount64() - m_loopSetupFreezeStartMs) / 1000.0f;
+        if (remaining <= 0.0f || total <= 0.0f) {
+            return false;
+        }
+        if (outRemainingSeconds) { *outRemainingSeconds = remaining; }
+        if (outTotalSeconds) { *outTotalSeconds = total; }
+        return true;
+    }
     if (!m_loopActive || m_loopPhase != LoopPhase_Setup || !m_loopRestartAppliedForCycle || !g_gameVals.pFrameCount) {
         return false;
     }
@@ -2534,6 +2635,20 @@ bool UnlimitedPlaybackManager::ExecuteResolvedAction(TriggerType trigger, Resolv
         return false;
     }
 
+    // An animation forces the dummy's state on the spot: unlike inputs, nothing buffers it until
+    // the game allows a move. Fired early (a negative trigger delay, which is for buffered
+    // inputs), it played in the middle of a tech's hop - the dummy hopped and attacked in the
+    // air. So it waits for the frame before the first actionable one (forced now, it starts on
+    // that frame), the way a perfectly buffered reversal comes out. A late delay still counts.
+    if (resolved.animation && !resolved.viaActionOverride && resolved.actionIndex >= 0) {
+        const int toActionable = m_triggerEvents[trigger].framesToActionable;
+        if (toActionable > 1) {
+            LOG(1, "[UP] Animation '%s' on '%s' held %d frame(s) for the first actionable frame\n",
+                resolved.name.c_str(), TriggerDisplayName(trigger), toActionable - 1);
+            resolved.delayFrames += toActionable - 1;
+        }
+    }
+
     // The action's own delay, whatever its source. It starts now that the trigger has fired
     // (after any delay the trigger itself has) and picked this action; the action is resolved
     // again and played by ProcessPendingActionDelays.
@@ -2855,7 +2970,25 @@ void UnlimitedPlaybackManager::ProcessLoopTick(int currentFrame) {
             m_loopRestartAppliedForCycle = true;
             m_loopPhaseStartFrame = currentFrame;
         }
-        if ((currentFrame - m_loopPhaseStartFrame) >= LoopSecondsToFrames(m_loopSetupSeconds)) {
+        // Every cycle, the first included (it starts already at the reset position, without a
+        // restart): frozen like a save-state load, so no frame runs and nothing is buffered.
+        // TickLoopSetupFreeze counts the time down and lets the game go.
+        const bool freezeSetup = Settings::settingsIni.unlimitedPlaybackLoopSetupFreeze && LoopSecondsToFrames(m_loopSetupSeconds) > 0;
+        if (freezeSetup && !m_loopSetupFreezeActive && !m_loopSetupFreezeDone) {
+            m_loopSetupFreezeActive = true;
+            m_loopSetupFreezeStartMs = GetTickCount64();
+            g_gameVals.isFrameFrozen = true;
+            LOG(1, "[UP] Loop setup: game frozen for %.2f s at frame %d\n", m_loopSetupSeconds, currentFrame);
+            return;
+        }
+        if (m_loopSetupFreezeActive) {
+            return;
+        }
+        const bool setupOver = freezeSetup
+            ? m_loopSetupFreezeDone
+            : (currentFrame - m_loopPhaseStartFrame) >= LoopSecondsToFrames(m_loopSetupSeconds);
+        if (setupOver) {
+            m_loopSetupFreezeDone = false;
             if (TryStartLoopPlayback()) {
                 m_loopPhase = LoopPhase_Playing;
                 m_loopPhaseStartFrame = currentFrame;
@@ -3008,9 +3141,37 @@ void UnlimitedPlaybackManager::ProcessLoopPositionSetup(int currentFrame) {
     m_loopRestartAppliedForCycle = true;
 }
 
+void UnlimitedPlaybackManager::EndLoopSetupFreeze() {
+    if (!m_loopSetupFreezeActive) {
+        return;
+    }
+    m_loopSetupFreezeActive = false;
+    g_gameVals.isFrameFrozen = false;
+}
+
+void UnlimitedPlaybackManager::TickLoopSetupFreeze() {
+    if (!m_loopSetupFreezeActive) {
+        return;
+    }
+    const bool inTraining = g_gameVals.pGameMode && g_gameVals.pGameState &&
+        *g_gameVals.pGameMode == GameMode_Training && *g_gameVals.pGameState == GameState_InMatch;
+    if (!m_loopActive || m_loopPhase != LoopPhase_Setup || !inTraining) {
+        EndLoopSetupFreeze();
+        return;
+    }
+    if (GetTickCount64() - m_loopSetupFreezeStartMs >= (unsigned long long)(m_loopSetupSeconds * 1000.0f)) {
+        EndLoopSetupFreeze();
+        m_loopSetupFreezeDone = true;   // the next game frame starts the playback
+        LOG(1, "[UP] Loop setup: unfrozen after %llu ms at frame %d\n", GetTickCount64() - m_loopSetupFreezeStartMs,
+            g_gameVals.pFrameCount ? *g_gameVals.pFrameCount : -1);
+    }
+}
+
 void UnlimitedPlaybackManager::StopLoop(const char* reason) {
     // A start still waiting for its snapshot must not fire after the user has stopped.
     m_loopStartRequested = false;
+    EndLoopSetupFreeze();
+    m_loopSetupFreezeDone = false;
     const bool wasActive = m_loopActive;
     const bool inTrainingMatch =
         g_gameVals.pGameMode &&
@@ -3731,14 +3892,21 @@ enum TimingRule {
     // CmnActUkemiLandF/B (FUN_005C0640 dir +-1): enables no move; the per-frame handler cuts the
     // script's 200-frame hold to 25 - actionTime, so the next sprite starts on frame 25.
     Rule_Roll,
-    // CmnActUkemiStagger (FUN_005BD6C0: overdrive only), CmnActLockReject / AirLockReject
-    // (FUN_005BFF10: nothing): script end.
+    // CmnActUkemiStagger (FUN_005BD6C0: overdrive only): script end.
     Rule_ScriptEnd,
+    // CmnActLockReject / CmnActAirLockReject, the throw tech (one handler, FUN_005BFF10; the air
+    // flag only picks the entry animation). Enables no move, and its per-frame branch (phase 3,
+    // 0x5C01A3) sets the current sprite's length to 29 - actionTime through vtable +0x830, the
+    // call the roll uses. So the state runs exactly 29 frames for every character, whatever its
+    // script says (Ragna's ground one is 25, his air one 23, Jin's 48), and the dummy acts on
+    // frame 30. Measured 2026-12-18: 29 frames, ground and air.
+    Rule_ThrowReject,
 };
 static const int kGetupSpecialsAt = 14;   // FUN_005BE340: cmp [ebx+160h],0Eh at 0x5BE3D3
 static const int kGetupNormalsAt = 20;    // FUN_005BE340: cmp eax,14h at 0x5BE40B
 static const int kTechLandingActsAt = 2;  // FUN_005BD580: actionTime == 2
 static const int kRollNextSpriteAt = 25;  // FUN_005C0640: len = 0x19 - actionTime
+static const int kThrowRejectFrames = 29; // FUN_005BFF10: len = 0x1D - actionTime at 0x5C01A3
 
 struct TimedState {
     const char* name;
@@ -3755,8 +3923,8 @@ static const TimedState kTimedStates[] = {
     { "CmnActUkemiLandF",        UnlimitedPlaybackManager::Trigger_Wakeup,    Rule_Roll,         30 },
     { "CmnActUkemiLandB",        UnlimitedPlaybackManager::Trigger_Wakeup,    Rule_Roll,         30 },
     { "CmnActUkemiStagger",      UnlimitedPlaybackManager::Trigger_Wakeup,    Rule_ScriptEnd,     7 },
-    { "CmnActLockReject",        UnlimitedPlaybackManager::Trigger_ThrowTech, Rule_ScriptEnd,    29 },
-    { "CmnActAirLockReject",     UnlimitedPlaybackManager::Trigger_ThrowTech, Rule_ScriptEnd,    29 },
+    { "CmnActLockReject",        UnlimitedPlaybackManager::Trigger_ThrowTech, Rule_ThrowReject,  29 },
+    { "CmnActAirLockReject",     UnlimitedPlaybackManager::Trigger_ThrowTech, Rule_ThrowReject,  29 },
 };
 
 static const TimedState* FindTimedState(const std::string& name) {
@@ -3801,6 +3969,11 @@ int UnlimitedPlaybackManager::PredictStateFrames(const CharData* dummy, const ch
     sprintf_s(key, sizeof(key), "%d:%s", dummy->charIndex, stateName);
     const auto learned = m_learnedStateFrames.find(key);
     const TimedState* ts = FindTimedState(stateName);
+    if (ts && ts->rule == Rule_ThrowReject) {
+        // Fixed by the engine, not the script (see Rule_ThrowReject).
+        if (outSource) { *outSource = "engine: a throw tech runs 29 frames"; }
+        return kThrowRejectFrames;
+    }
     if (ts && ts->rule == Rule_NeutralTech) {
         if (learned != m_learnedStateFrames.end()) {
             if (outSource) { *outSource = "measured (this character)"; }
@@ -3874,12 +4047,14 @@ int UnlimitedPlaybackManager::PredictActionableAt(const CharData* dummy, const c
         return length + 1 + (kTechLandingActsAt - 1);
     case Rule_Roll:
     case Rule_ScriptEnd:
+    case Rule_ThrowReject:
     default:
         if (length <= 0) {
             return -1;
         }
         if (outSource) {
             *outSource = (ts->rule == Rule_Roll) ? "engine: roll ends (no cancel), frame after"
+                : (ts->rule == Rule_ThrowReject) ? "engine: throw tech ends (no cancel), frame after"
                                                  : "engine: no cancel, frame after the script end";
         }
         return length + 1;
@@ -4092,6 +4267,18 @@ void UnlimitedPlaybackManager::UpdateTriggerTiming(int currentFrame) {
     if (m_timedWindowTrigger >= 0) {
         TriggerFrameEvents& ev = m_triggerEvents[m_timedWindowTrigger];
         ev.stateName = m_timedWindowState;
+        // Still in the hop when the predicted landing comes: this hop is longer than the one
+        // measured. Nothing can start before the landing's frame 2, and the landing is at the
+        // earliest next frame, so the first actionable frame moves with it until it lands
+        // (continuesTech above then sets it exactly). Without this the window closed in the
+        // air: an early action went off mid-hop and the landing opened a second window.
+        if (ts && ts->rule == Rule_NeutralTech && m_timedWindowState
+            && strcmp(m_timedWindowState, ts->name) == 0
+            && m_timedActionableFrame >= 0 && currentFrame + kTechLandingActsAt > m_timedActionableFrame) {
+            LOG(1, "[UP][TIMING] %s still airborne on its frame %d: first actionable frame moved from game frame %d to %d\n",
+                ts->name, actionTime, m_timedActionableFrame, currentFrame + kTechLandingActsAt);
+            m_timedActionableFrame = currentFrame + kTechLandingActsAt;
+        }
         if (m_timedActionableFrame >= 0) {
             ev.framesToActionable = m_timedActionableFrame - currentFrame;
             if (currentFrame == m_timedActionableFrame) {
@@ -4440,12 +4627,17 @@ bool UnlimitedPlaybackManager::ShouldTriggerThrowTech() {
         return false;
     }
 
-    // The escape animation (CmnActLockReject, or the air one) is 24-48 frames depending on
-    // the character, and the dummy acts on the frame after its last one. That length is read
-    // from the dummy's script, so the delay-0 frame is its last frame and a negative delay
-    // counts back from there - the single "29" this used to test timeAfterTechIsPerformed
-    // against was late for the short ones and well early for the long ones. It is kept only
-    // for the case where the script has not been parsed.
+    // A tech is the dummy entering CmnActLockReject (ground) or CmnActAirLockReject (air), and
+    // only the side that techs goes there: the throw tech check (FUN_005B8260) moves the
+    // thrown character LockWait -> LockReject, and the thrower stays in its ThrowExe until the
+    // reject's push knocks it into CmnActGuardBreakStand/Air. So the player teching the
+    // dummy's throw, a whiff, and a throw that lands never put the dummy in these states.
+    //
+    // The state runs 29 frames for every character (Rule_ThrowReject) and the dummy acts on
+    // frame 30, which is the delay-0 moment, the same "first frame it can act" convention as the
+    // wakeup; a negative delay counts back from there, and -28 or lower fires on the frame of
+    // the tech itself. The window is opened once per entry by UpdateTriggerTiming, so this
+    // fires once per tech.
     const std::string currentAction = dummy->currentAction;
     const TimedState* ts = FindTimedState(currentAction);
     const int lead = (std::max)(0, -m_triggers[Trigger_ThrowTech].delayFrames);
@@ -4458,10 +4650,6 @@ bool UnlimitedPlaybackManager::ShouldTriggerThrowTech() {
             cond = (ev.framesToActionable == lead + 1)
                 || (ev.windowStart && ev.framesToActionable < lead + 1);
         }
-        else {
-            const int wantTime = (std::max)(1, ts->fallbackActionTime - lead);
-            cond = (dummy->timeAfterTechIsPerformed == wantTime);
-        }
     }
 
     const bool edge = (cond && !m_prevThrowTechCondition);
@@ -4470,10 +4658,9 @@ bool UnlimitedPlaybackManager::ShouldTriggerThrowTech() {
         const TriggerFrameEvents& ev = m_triggerEvents[Trigger_ThrowTech];
         const char* source = "none";
         const int predicted = PredictStateFrames(dummy, ts->name, &source);
-        LOG(1, "[UP][TIMING] Throw tech fires: state=%s actionTime=%d techTime=%d framesToActionable=%d lead=%d (delay %d) predicted=%d via %s%s\n",
-            currentAction.c_str(), dummy->actionTime, dummy->timeAfterTechIsPerformed,
-            ev.framesToActionable, lead, m_triggers[Trigger_ThrowTech].delayFrames, predicted, source,
-            ev.framesToActionable >= 0 ? "" : " [FALLBACK CONSTANT]");
+        LOG(1, "[UP][TIMING] Throw tech fires: state=%s (from %s) actionTime=%d framesToActionable=%d lead=%d (delay %d) predicted=%d via %s\n",
+            currentAction.c_str(), dummy->lastAction, dummy->actionTime,
+            ev.framesToActionable, lead, m_triggers[Trigger_ThrowTech].delayFrames, predicted, source);
         m_traceFramesLeft = 12;
     }
     return edge;

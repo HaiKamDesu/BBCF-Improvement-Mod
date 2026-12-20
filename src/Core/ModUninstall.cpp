@@ -5,6 +5,7 @@
 #include "Core/logger.h"
 #include "Core/NvidiaProfileMirror.h"
 #include "Core/utils.h"
+#include "Game/ReplayFiles/ReplayLinks.h"
 
 #include <Windows.h>
 
@@ -27,6 +28,7 @@ namespace ModUninstall
 {
 	bool UninstallAndExit(bool keepUserData, std::string* error)
 	{
+		ReplayLinks::Unregister();   // bbcfim:// (the link program goes with the BBCF_IM folder)
 		std::string updater;
 		if (!LoadEmbeddedResource(L"BBCFIMUpdater.exe", updater) || updater.size() < 2 || updater[0] != 'M' || updater[1] != 'Z')
 		{
@@ -53,17 +55,13 @@ namespace ModUninstall
 		while (!root.empty() && (root.back() == L'\\' || root.back() == L'/'))
 			root.pop_back();
 
-		// The updater waits for this process and, in 4 GB mode, for the stock BBCF.exe that
-		// launched it (it keeps dinput8.dll loaded until this copy exits).
+		// The updater waits for this process, then also clears 4 GB mode's flag in BBCF.exe.
 		std::wstring command = L"\"" + exe + L"\" --uninstall \"" + root + L"\" --wait-pid " + std::to_wstring(GetCurrentProcessId());
-		wchar_t parent[32] = {};
-		if (GetEnvironmentVariableW(L"BBCF_IM_LAA_PARENT", parent, 32) > 0)
-			command += std::wstring(L" --wait-pid ") + parent;
 		if (!keepUserData)
 			command += L" --wipe";
 
 		// Before the game closes: the driver settings are edited through nvapi.dll, which the
-		// updater does not load.
+		// updater does not load. Only an entry a version before 9.0 made for its 4 GB copy.
 		LOG(0, "[Uninstall] NVIDIA: %s\n", NvidiaProfileMirror::Remove());
 
 		STARTUPINFOW si = { sizeof(si) };

@@ -43,6 +43,8 @@ Keep this file small. It is always loaded; deeper context is opt-in.
 - Replay/URT: `src/Game/ReplayTakeover`, `src/Game/ReplayRewind`, `src/Game/ReplayStates`, `docs/replay_takeover`.
 - Networking/Steam: `src/Network`, `src/SteamApiWrapper`.
 - Palettes: `src/Palette`, `resource/palettes.ini`.
+- Replay AI (ghost bots): `src/Game/ReplayAi`, overview `docs/GhostBots.md`; the scripts the mod runs are
+  `tools/replayai_*` and `resource/replayai/`.
 
 ## Avoid Unless Requested
 - Build/runtime output: `bin/`, `build/`, `.vs/`, `BBCF_IM/`, crash dumps, logs.

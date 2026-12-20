@@ -1,3 +1,4 @@
+#include "Game/ReplayAi/ReplaySim.h"
 #include "update_check.h"
 
 #include "url_downloader.h"
@@ -101,7 +102,14 @@ void StartAsyncUpdateCheck()
 
 
 void StartAsyncReplayUpload() {
-	if (!Settings::settingsIni.uploadReplayData || g_modVals.uploadReplayDataVeto) {
+	// Only on a yes (1): -1 is "not chosen yet", which must never upload (it passed the old !value check).
+	if (Settings::settingsIni.uploadReplayData <= 0 || g_modVals.uploadReplayDataVeto) {
+		return;
+	}
+	// A Ghost Bot match saved by RecordBotMatches is half a bot's inputs: kept locally (offline testing), never uploaded
+	// (2026-12-13: the recording tests had sent such matches to the database as "Offline player" vs "Offline player").
+	if (ReplaySim::RecordingBotMatch()) {
+		LOG(1, "[Upload] skipped: a recorded Ghost Bot match is not uploaded\n");
 		return;
 	}
 		CloseHandle(CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)UploadReplayBinary, nullptr, 0, nullptr));

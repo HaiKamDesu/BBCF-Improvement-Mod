@@ -33,16 +33,71 @@ SETTING(std::string, dinputDllWrapper, "DinputDllWrapper", "none");
 SETTING(int, renderwidth, "RenderingWidth", "1920");
 SETTING(int, renderheight, "RenderingHeight", "1080");
 SETTING(int, viewport, "Viewport", "1");
+// How the game's picture fills the window when the game's resolution is not the window's size
+// (borderless at another resolution; src/D3D9EXWrapper/ScreenScaling.h, set on the Settings window's
+// Interface page). enum: 0 = stretch to fill (what the game always did), 1 = centered at its own
+// size, 2 = keep its aspect ratio (as large as fits, bars around it). Display only.
+SETTING(int, gameFit, "GameFit", "0");
+// enum: 0 = smooth (the game's own filter), 1 = sharp (nearest-neighbour, crisp pixels).
+SETTING(int, gameScaleFilter, "GameScaleFilter", "0");
+// The mod's own windows and text, as a multiplier on the menu size (0.5 - 3). Live.
+SETTING(float, modGuiScale, "ModGuiScale", "1.0");
+// The legacy V-sync / AntiAliasing below used to override the game's own options on the device.
+// Moved into the game's options once (same result), then this is 1 and they are no longer read.
+SETTING(bool, displayOptionsMigrated, "DisplayOptionsMigrated", "0");
 SETTING(int, antialiasing, "AntiAliasing", "-1");
 SETTING(bool, vsync, "V-sync", "0");
-SETTING(int, menusize, "MenuSize", "2");
+SETTING(int, menusize, "MenuSize", "0");
+// Holiday looks for the mod's windows (src/Overlay/Seasonal.h): Easter (Good Friday - Easter Monday),
+// BBCF anniversary (Apr 24 - 28), Halloween (Oct 24 - Nov 2), Christmas (Dec 15 - 26), New Year
+// (Dec 27 - Jan 15). enum: 0 = automatic (by the PC's date, read at startup), 1 = off, 2 = always
+// Christmas, 3 = always New Year, 4 = always Easter, 5 = always BBCF anniversary, 6 = always
+// Halloween (1 + Seasonal::Theme). Live.
+SETTING(int, seasonalThemes, "SeasonalThemes", "0");
+// The last one-time festive greeting shown ("christmas-2026", "newyear-2027"), so it shows once.
+SETTING(std::string, seasonalGreeted, "SeasonalGreeted", "");
+// The falling snow inside the mod's windows while a seasonal look is on.
+SETTING(bool, seasonalSnow, "SeasonalSnow", "1");
+// The seasonal head piece on the characters themselves, drawn by the game's own sprite pass in
+// matches and on the character select's picture of them (src/Game/HatRenderer.h). Only Kokonoe for
+// now (the placements the mod ships, src/Game/HatPlacements.h). Independent of SeasonalThemes: the
+// piece follows the look on screen (Easter bunny ears, anniversary party hat, Halloween witch hat,
+// otherwise - Christmas, New Year, no look - the Santa hat). Local drawing only: never touches game
+// state, netplay or replays; the other player's Kokonoe wears one on this screen too. Live.
+SETTING(bool, seasonalHats, "SeasonalHats", "1");
 SETTING(bool, notifications, "Notifications", "1");
 SETTING(bool, checkupdates, "CheckUpdates", "1");
+// Where the game opens. enum: 0 = title screen (vanilla), 1 = main menu, 2 = training character
+// select, 3 = versus character select. 1-3 also skip the logos and opening movie. Read at
+// startup. Versus gives P2 to the second controller when one is connected. See
+// src/Core/Automation.h (same order in SettingsIniWindow's kBootIntoOptions).
+SETTING(int, bootInto, "BootInto", "0");
+// Offline versus only (game mode 5; never online, ladders, training or replays). See
+// src/Core/OfflineMode.h and docs/OfflineMode.md.
+// After a match. enum: 0 = results screen (vanilla), 1 = character select, 2 = rematch (no VS
+// screen). Same order as OfflineMode::AfterMatch and SettingsIniWindow's kOfflineAfterMatchOptions.
+SETTING(int, offlineAfterMatch, "OfflineAfterMatch", "0");
+// Skip the character intros before round 1, as if Start were pressed (without its fade).
+SETTING(bool, offlineSkipIntros, "OfflineSkipIntros", "0");
+// Skip the winner's pose and the result announce after each round, as if Start were pressed.
+SETTING(bool, offlineSkipRoundEnd, "OfflineSkipRoundEnd", "0");
+// Offline versus against a Ghost Bot: the game's own replay recorder runs as if both seats were
+// human (it records only human-vs-human), so the match is saved like any versus replay - with the
+// bot's inputs - when the game's "Replay Save (VS Mode)" option is on. Bot-vs-bot matches (tests)
+// are not recorded. See ReplaySim::InstallGamePatches (RecorderBothSidesHuman). OFF: work in progress -
+// the saved replay does not play the match back yet (the Ghost Bots development notes, 2026-12-09).
+SETTING(bool, recordBotMatches, "RecordBotMatches", "0");
 // Pausing a replay makes the game hide its input display - the button columns down both sides
 // and the two stick-and-button panels. With this on, they stay up while paused. Only affects
 // Replay Theater, and the pause still pauses; see src/Game/ReplayPauseHud.h for why that last
 // part is worth saying out loud.
 SETTING(bool, showHudWhenReplayPaused, "ShowHudWhenReplayPaused", "0");
+// Hides the game's scrolling input-history columns down both sides of a replay, keeping the
+// live stick-and-button panels. Replay Theater only; see ReplayPauseHud::SetHideInputHistory.
+SETTING(bool, hideReplayInputHistory, "HideReplayInputHistory", "0");
+// Replay Extras' rewind interval, in game frames: how far apart the rewind checkpoints are.
+// The 1s/3s/9s radios write 60/180/540; anything else is snapped to the nearest of those.
+SETTING(int, replayRewindIntervalFrames, "ReplayRewindIntervalFrames", "540");
 SETTING(bool, generateDebugLogs, "GenerateDebugLogs", "1");
 // Diagnostic only, off by default. While on, every time the training dummy enters a timed
 // state (getup, tech, roll, stagger recovery, throw escape) or starts blocking, the dummy is
@@ -150,6 +205,9 @@ SETTING(bool, profileBackup, "ProfileBackup", "1");
 // A forced failure can never trigger the backup restore; only a real "no data" answer from
 // the server can, or this switch would be a way to roll a profile back.
 SETTING(int, profileSyncTestFailures, "ProfileSyncTestFailures", "0");
+// TEST ONLY: treat the first N successful sign-ins at network entry as failed (the game is
+// signed out again first), to show the Retry / Continue question of src/Network/SignInRetry.cpp.
+SETTING(int, signInTestFailures, "SignInTestFailures", "0");
 // TEST ONLY: corrupt one byte of the live session token so the server rejects
 // it exactly the way the real bug does (result 11 / status 3), to exercise the
 // re-login fix above end-to-end without waiting days for a natural occurrence.
@@ -276,6 +334,9 @@ SETTING(bool, showRankedListFilterWindow, "ShowRankedListFilterWindow", "1");
 SETTING(bool, showRankedListHiddenPopup, "ShowRankedListHiddenPopup", "0");
 SETTING(int, rankedListSortMode, "RankedListSortMode", "0");
 SETTING(int, rankedListNetworkFilter, "RankedListNetworkFilter", "0");
+// With ConnectionBadgeShowsMs on, the list filters by ping instead of the 0-4 rating: rows whose
+// measured ping is above this many ms are hidden. 0 = no limit.
+SETTING(int, rankedListMaxPingMs, "RankedListMaxPingMs", "0");
 SETTING(bool, hideUnmetRequirementRooms, "HideUnmetRequirementRooms", "0");
 // The player room list (Network > Player Match > Search) gets its own copy of the list
 // config: same window, separate state. No reachability probing here - only the ranked list
@@ -285,6 +346,7 @@ SETTING(bool, showPlayerRoomListHiddenPopup, "ShowPlayerRoomListHiddenPopup", "0
 // enum: PlayerRoomListSortMode_ in Network/RankedListConnectionFilter.h
 SETTING(int, playerRoomListSortMode, "PlayerRoomListSortMode", "0");
 SETTING(int, playerRoomListNetworkFilter, "PlayerRoomListNetworkFilter", "0");
+SETTING(int, playerRoomListMaxPingMs, "PlayerRoomListMaxPingMs", "0");
 SETTING(bool, playerRoomListHideUnmetRequirement, "PlayerRoomListHideUnmetRequirement", "0");
 SETTING(bool, loadforeignpalettes, "LoadForeignPalettesToggleDefault", "1");
 // -1 = unset (the mod asks once via an in-game popup), 0 = deny, 1 = allow.
@@ -313,6 +375,11 @@ SETTING(bool, paletteLegacyIndexToggle, "PaletteLegacyIndexToggle", "0");
 // on colours 12-24 stays off default. Only has an effect when this client is the room host, and
 // every member (spectators too) receives the host's result, so it cannot desync anyone.
 SETTING(bool, fixOnlineMirrorColour, "FixOnlineMirrorColour", "1");
+// The game crashes a few seconds after its audio output device disappears (headphones or a USB/
+// Bluetooth headset unplugged with nothing to fall back to, every output disabled): XAudio2 2.7,
+// which the game's XACT engine uses, runs a stale commit marker with a NULL target once its
+// engine has stopped. 1 = drop those markers (src/Audio/AudioDeviceLossFix.cpp). Read at boot.
+SETTING(bool, fixAudioDeviceLossCrash, "FixAudioDeviceLossCrash", "1");
 SETTING(int, takeoverInputSlot, "TakeoverInputSlot", "0");
 SETTING(bool, swapControllerPos, "SwapControllerPos", "0");
 // The local input system (src/Input/LocalInputManager.h): every keyboard and controller is
@@ -340,6 +407,9 @@ SETTING(int, autoRefreshSteamGraceMs, "AutoRefreshSteamGraceMs", "0");
 SETTING(int, autoRefreshFollowupDelayMs, "AutoRefreshFollowupDelayMs", "500");
 SETTING(int, autoRefreshTimerIntervalMs, "AutoRefreshTimerIntervalMs", "100");
 SETTING(int, uploadReplayData, "UploadReplayData", "-1");
+// The mod version the replay-upload question was last shown in. With uploads off, the question
+// comes back once in each new version.
+SETTING(std::string, uploadReplayDataAskedIn, "UploadReplayDataAskedIn", "");
 SETTING(std::string, uploadReplayDataHost, "UploadReplayDataHost", "89.167.76.6");
 SETTING(std::string, uploadReplayDataEndpoint, "UploadReplayDataEndpoint", "/upload");
 SETTING(int, uploadReplayDataPort, "UploadReplayDataPort", "5000");
@@ -357,6 +427,9 @@ SETTING(float, FrameHistorySpacing, "FrameHistorySpacing", "6.0");
 SETTING(bool, frameHistoryAutoReset, "FrameHistoryAutoReset", "1");
 SETTING(bool, frameHistoryEnabled, "FrameHistoryEnabled", "0");
 SETTING(bool, frameHistoryCountEmptyFrames, "FrameHistoryCountEmptyFrames", "0");
+// Frame history also shows frame advantage and the gaps in blockstrings (what the old Frame
+// advantage window showed), as a narrow column at its right end: the bar never gets taller.
+SETTING(bool, frameHistoryShowAdvantage, "FrameHistoryShowAdvantage", "1");
 // Which way time runs in the frame history bar. enum: 0 = newest frame on the left, older
 // ones shift right as they arrive (how it has always been); 1 = oldest on the left, newest
 // pinned to the right edge. Same order as SettingsIniWindow.cpp's kFrameHistoryDirectionOptions.
@@ -369,6 +442,10 @@ SETTING(std::string, language, "Language", "en");
 SETTING(std::string, unlimitedPlaybackTriggerKey, "UnlimitedPlaybackTriggerKeyCode", "F6");
 SETTING(std::string, unlimitedPlaybackLoopKey, "UnlimitedPlaybackLoopKeyCode", "F7");
 SETTING(float, unlimitedPlaybackLoopSetupSeconds, "UnlimitedPlaybackLoopSetupSeconds", "0.0");
+// The loop's setup time freezes the game (like a save-state load) instead of running it, so
+// nothing can be buffered for the playback's first frame - round-start practice. Off: the
+// game runs during setup as before.
+SETTING(bool, unlimitedPlaybackLoopSetupFreeze, "UnlimitedPlaybackLoopSetupFreeze", "0");
 SETTING(float, unlimitedPlaybackLoopEndingSeconds, "UnlimitedPlaybackLoopEndingSeconds", "0.0");
 SETTING(bool, unlimitedPlaybackLoopRestartLabState, "UnlimitedPlaybackLoopRestartLabState", "0");
 SETTING(int, unlimitedPlaybackLoopRestartMode, "UnlimitedPlaybackLoopRestartMode", "0");
@@ -389,6 +466,13 @@ SETTING(int, dummyActionMaxRows, "DummyActionMaxRows", "6");
 // step, step, step, nothing, nothing, then it comes out". Turn it off to keep the delay
 // applied even frame by frame.
 SETTING(bool, trainingInputDelayIgnoreWhenFrozen, "TrainingInputDelayIgnoreWhenFrozen", "1");
+// Training dummy behaviour fixes (Game/TrainingDummyGuard.*). Both off by default: they change
+// how the vanilla dummy behaves, and labs built around the vanilla dummy should keep working.
+// Training mode only, and only while the Training page's master switch is on.
+// The dummy enters the game's proximity guard (GuardPre/GuardLoop) when it is set to block and
+// an attack is near, the way a player holding back does. Vanilla excludes the training dummy
+// from that path (FUN_005B87D0 tests FUN_006CC4C0), so it only ever guards on impact.
+SETTING(bool, trainingDummyProximityBlock, "TrainingDummyProximityBlock", "0");
 // SETTING(std::string, replayDatabaseFrontendUrl, "ReplayDatabaseFrontendUrl", "http://89.167.76.6:2000/");
 
 // Lobby avatar persistence. Puts the avatar, colour and both accessory slots you last had
@@ -422,6 +506,13 @@ SETTING(bool, trainingInputDelayIgnoreWhenFrozen, "TrainingInputDelayIgnoreWhenF
 // nothing has been remembered yet, and so does anything outside the Online page's ranges
 // (icon 0-47, colour 0-3, accessories 0-207).
 SETTING(bool, rememberLobbyAvatar, "RememberLobbyAvatar", "0");
+// The stage and the song character select starts on (2026-12-13, Kam): the mod moves the
+// stage / music cursor there each time character select builds them, so pressing confirm
+// takes it; you can still pick something else. DefaultStage is the stage's picture file code
+// ("mnl2" = Altar, see Game/StageCatalog.cpp), "" = the game's own choice. DefaultMusic is a
+// BGM track id (-1 = the game's own choice).
+SETTING(std::string, defaultStage, "DefaultStage", "");
+SETTING(int, defaultMusic, "DefaultMusic", "-1");
 SETTING(int, lobbyAvatarIcon, "LobbyAvatarIcon", "-1");
 SETTING(int, lobbyAvatarColor, "LobbyAvatarColor", "-1");
 SETTING(int, lobbyAvatarAccessory1, "LobbyAvatarAccessory1", "-1");
@@ -433,6 +524,30 @@ SETTING(int, lobbyAvatarAccessory2, "LobbyAvatarAccessory2", "-1");
 // src/Hooks/hooks_bbcf.cpp.
 SETTING(bool, showHpNumbers, "ShowHpNumbers", "0");
 
+// Draw the game's 0-4 connection badges (ranked list, player rooms, lobby, match found) as the
+// measured ping in ms instead. Display only, read live; the tiers still drive matchmaking.
+// See src/Network/ConnectionBadgeMs.h.
+SETTING(bool, connectionBadgeShowsMs, "ConnectionBadgeShowsMs", "0");
+// The false "DESYNC DETECTED" after a burst into a combo: masks the game's local-only burst-hit
+// flag out of the desync checksum (DesyncChecksumFix). Changes only the checksum, never the game.
+// Applied only online when the opponent has the fix too (mod against mod), never against vanilla.
+SETTING(bool, fixBurstDesync, "FixBurstDesync", "1");
+
 // How long the game freezes after a replay takeover loads, so you can get your hands into
 // position before the recorded side starts moving. Set from the takeover dialog itself.
 SETTING(float, replayTakeoverSetupSeconds, "ReplayTakeoverSetupSeconds", "1.0");
+
+// Listening party (music sharing online). Kept here so the Settings window has them too; the
+// party window's settings button edits the same values. Before 2026-12-15 they lived in
+// BBCF_IM/MusicSharing.ini (moved over once).
+SETTING(bool, musicShareOn, "MusicShareOn", "1");
+SETTING(bool, musicListenAlong, "MusicListenAlong", "1");
+// Whether the music-sharing question has been answered (asked once).
+SETTING(bool, musicShareAsked, "MusicShareAsked", "0");
+// Whether the setup wizard for new players has been finished (SetupWizardWindow). It shows once,
+// in place of the start-up questions, when none of them has been answered yet; closing it early
+// leaves this 0 and the questions come back one by one at the next start.
+SETTING(bool, setupWizardDone, "SetupWizardDone", "0");
+// enum: 0 = Listener (can ask for songs), 1 = Listen only (cannot ask). The role players get in
+// a party this side owns, unless given one of their own.
+SETTING(int, musicPartyDefaultRole, "MusicPartyDefaultRole", "0");

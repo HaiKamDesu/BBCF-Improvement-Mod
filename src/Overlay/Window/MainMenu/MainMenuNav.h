@@ -67,13 +67,14 @@ namespace MainMenu
 		Online_RoomSettings,
 		Online_Avatar,
 		Online_ForeignPalettes,
+		Online_ConnectionMs,
 		Online_InputDelay,
 		Online_Performance,
 
 		Replays_Rewind,
-		Replays_Files,
 		Replays_Capture,
 		Replays_Takeover,
+		Replays_ReplayAi,
 		Replays_Database,
 
 		Look_Palettes,

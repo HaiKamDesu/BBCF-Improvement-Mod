@@ -1,4 +1,7 @@
 #include "PalettesConfigWindow.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Widget/SteamUserMenu.h"
+#include "Overlay/Seasonal.h"
 
 #include "Core/NativeFileDialog.h"
 
@@ -6,7 +9,11 @@
 #include "Core/Localization.h"
 #include "Core/Settings.h"
 #include "Core/utils.h"
+#include "Network/TestLink.h"
 #include "Game/characters.h"
+#include "Game/ReplayAi/ReplayBrowser.h"
+#include "Game/ReplayAi/ReplayDb.h"
+#include "Overlay/SteamAvatars.h"
 #include "Overlay/imgui_utils.h"
 #include "Overlay/Logger/ImGuiLogger.h"
 #include "Palette/impl_templates.h"
@@ -32,7 +39,6 @@ namespace
 {
 	const int kPaletteSlotCount = 24;    // in-game color slots per character
 	const int kSwatchColorCount = 10;    // preview colors shown per palette
-	const ImVec4 kAssignedColor(0.30f, 0.85f, 0.39f, 1.0f);
 
 	bool NamesEqual(const std::string& a, const std::string& b)
 	{
@@ -123,6 +129,40 @@ namespace
 		return _strnicmp(suffix, "_effect0", 8) == 0 || _stricmp(suffix, "_effectbloom") == 0;
 	}
 
+	// Every file of a palette under a folder (subfolders too): the .cfpl / .hpl itself and its
+	// _effect0X / _effectbloom companions - the same set DeletePaletteFilesRecursive removes.
+	// The characters a palette name may have: the same set the editor's Save palette field allows.
+	int FilterPaletteNameChars(ImGuiInputTextCallbackData* data)
+	{
+		if (data->EventChar < 256 && strchr(" qwertzuiopasdfghjklyxcvbnmQWERTZUIOPASDFGHJKLYXCVBNM0123456789_.()[]!@&+-'^,;{}$=", (char)data->EventChar))
+			return 0;
+		return 1;
+	}
+
+	void CollectPaletteFilesRecursive(const std::string& folder, const std::string& palName, std::vector<std::string>& out)
+	{
+		WIN32_FIND_DATAA data;
+		HANDLE hFind = FindFirstFileA((folder + "*").c_str(), &data);
+		if (hFind == INVALID_HANDLE_VALUE)
+			return;
+		do
+		{
+			if (strcmp(data.cFileName, ".") == 0 || strcmp(data.cFileName, "..") == 0)
+				continue;
+			if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			{
+				CollectPaletteFilesRecursive(folder + data.cFileName + "\\", palName, out);
+				continue;
+			}
+			const std::string fileName = data.cFileName;
+			if (!HasExtension(fileName, IMPL_FILE_EXTENSION) && !HasExtension(fileName, LEGACY_HPL_FILE_EXTENSION))
+				continue;
+			if (MatchesPaletteOrCompanion(fileName.substr(0, fileName.rfind('.')), palName))
+				out.push_back(folder + fileName);
+		} while (FindNextFileA(hFind, &data));
+		FindClose(hFind);
+	}
+
 	void DeletePaletteFilesRecursive(const std::string& folder, const std::string& palName, int& deletedCount)
 	{
 		WIN32_FIND_DATAA data;
@@ -182,11 +222,8 @@ void PalettesConfigWindow::RegisterLayoutSettings()
 	PaletteEditorModal::RegisterLayoutSettings();
 }
 
-void PalettesConfigWindow::DrawOpenButton()
+void PalettesConfigWindow::Open()
 {
-	if (!ImGui::Button(Messages.Palettes()))
-		return;
-
 	BuildRows();
 	// "###" keeps the popup ID stable regardless of the UI language.
 	ImGui::OpenPopup("###palettes_modal");
@@ -321,6 +358,346 @@ namespace
 			g_imGuiLogger->Log("%s", logLine);
 		if (g_notificationBar)
 			g_notificationBar->AddNotification(notification.c_str());
+	}
+
+	// --- The mod's current look (LabUi), for this window and its dialogs ---------------------
+
+	// Popups at full opacity: the overlay's see-through setting would let the game show through
+	// the text of a question that has to be answered.
+	struct SolidPopup
+	{
+		SolidPopup()
+		{
+			ImVec4 c = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+			c.w = 1.0f;
+			ImGui::PushStyleColor(ImGuiCol_PopupBg, c);
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+		}
+		~SolidPopup() { ImGui::PopStyleVar(); ImGui::PopStyleColor(); }
+	};
+
+	// A dialog's title line: icon, title, and (faint, cut to fit) what it is about. With a close
+	// id, an x at the right that returns true when clicked.
+	bool DialogTitle(LabUi::Icon icon, ImU32 iconColour, const char* title, const char* subtitle = nullptr,
+		const char* closeId = nullptr, const char* closeTip = nullptr)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float side = ImGui::GetFrameHeight();
+		LabUi::DrawIcon(ImGui::GetWindowDrawList(), icon, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.78f, iconColour);
+		ImGui::Dummy(ImVec2(side, side));
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(title);
+		const float closeW = closeId ? side + 6.0f * em : 0.0f;
+		if (subtitle && *subtitle)
+		{
+			ImGui::SameLine(0.0f, 12.0f * em);
+			const ImVec2 at = ImGui::GetCursorScreenPos();
+			const float maxX = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - closeW;
+			LabUi::TextEllipsis(ImGui::GetWindowDrawList(), ImVec2(at.x, at.y + ImGui::GetStyle().FramePadding.y), maxX, subtitle, LabUi::Faint());
+			ImGui::Dummy(ImVec2(1.0f, side));
+		}
+		bool close = false;
+		if (closeId)
+		{
+			LabUi::SameLineRight(side);
+			close = LabUi::IconButton(closeId, LabUi::Icon_Close, side, LabUi::Soft(), closeTip, false);
+		}
+		return close;
+	}
+
+	// A thin rule across the window, for between a dialog's parts.
+	void Rule(float above = 2.0f, float below = 6.0f)
+	{
+		const float em = LabUi::Em();
+		ImGui::Dummy(ImVec2(1.0f, above * em));
+		const ImVec2 a = ImGui::GetCursorScreenPos();
+		ImGui::GetWindowDrawList()->AddLine(a, ImVec2(a.x + ImGui::GetContentRegionAvail().x, a.y), LabUi::Line());
+		ImGui::Dummy(ImVec2(1.0f, below * em));
+	}
+
+	// How wide a LabUi::Button / IconTextButton with this label is, for right-aligning a row.
+	float ButtonWidth(const char* label)
+	{
+		return ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+	}
+	float IconTextButtonWidth(const char* label)
+	{
+		const float em = LabUi::Em();
+		return 10.0f * em + 16.0f * em + 6.0f * em + ImGui::CalcTextSize(label, nullptr, true).x + 10.0f * em;
+	}
+
+	// The next item starts `width` before the window's right edge, on a line of its own (a
+	// dialog's row of buttons).
+	void RightAlign(float width)
+	{
+		ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - width));
+	}
+
+	// A button that deletes something: filled with the warning red.
+	bool DangerButton(const char* label, const ImVec2& size = ImVec2(0.0f, 0.0f))
+	{
+		ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(LabUi::Bad(0.80f)));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(LabUi::Bad(0.95f)));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::ColorConvertU32ToFloat4(LabUi::Bad(0.70f)));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+		const bool pressed = ImGui::Button(label, size);
+		ImGui::PopStyleColor(4);
+		return pressed;
+	}
+
+	// A full-width row button with an icon, for the detail panel's actions.
+	// tone: 0 plain, 1 accent (the main action), 2 danger (red text).
+	bool WideButton(const char* id, LabUi::Icon icon, const char* label, int tone, const char* tooltip)
+	{
+		const float em = LabUi::Em();
+		const float h = ImGui::GetFrameHeight();
+		const ImVec2 size(ImGui::GetContentRegionAvail().x, h);
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		const bool pressed = ImGui::InvisibleButton(id, size);
+		const bool hovered = ImGui::IsItemHovered();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		ImU32 bg = hovered ? LabUi::FieldHover() : LabUi::Field();
+		ImU32 fg = LabUi::Text();
+		ImU32 iconColour = LabUi::Soft();
+		if (tone == 1)
+		{
+			bg = LabUi::Accent(hovered ? 0.85f : 1.0f);
+			fg = IM_COL32(255, 255, 255, 255);
+			iconColour = fg;
+		}
+		else if (tone == 2)
+		{
+			bg = hovered ? LabUi::Bad(0.22f) : LabUi::Field();
+			fg = LabUi::Bad();
+			iconColour = fg;
+		}
+		draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), bg, 5.0f * em);
+		const float iconW = 16.0f * em;
+		LabUi::DrawIcon(draw, icon, ImVec2(pos.x + 10.0f * em + iconW * 0.5f, pos.y + h * 0.5f), iconW * 0.85f, iconColour);
+		LabUi::TextEllipsis(draw, ImVec2(pos.x + 10.0f * em + iconW + 8.0f * em, pos.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
+			pos.x + size.x - 6.0f * em, label, fg);
+		if (tooltip)
+			LabUi::ItemTip(tooltip);
+		return pressed;
+	}
+
+	// A character's heading in the grid: chevron, name, a faint count, a rule. Click to fold it.
+	// Open by default; the state is kept for the session in ImGui's storage.
+	bool SectionHeader(const char* id, const char* title, const char* desc)
+	{
+		const float em = LabUi::Em();
+		ImGuiStorage* storage = ImGui::GetStateStorage();
+		const ImGuiID key = ImGui::GetID(id);
+		bool open = storage->GetBool(key, true);
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		const float w = ImGui::GetContentRegionAvail().x;
+		const float h = ImGui::GetFrameHeight();
+		if (ImGui::InvisibleButton(id, ImVec2(w, h)))
+		{
+			open = !open;
+			storage->SetBool(key, open);
+		}
+		const bool hovered = ImGui::IsItemHovered();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		if (hovered)
+			draw->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), LabUi::RowHover(), 5.0f * em);
+		const float textY = pos.y + (h - ImGui::GetTextLineHeight()) * 0.5f;
+		ImGui::RenderArrow(draw, ImVec2(pos.x + 6.0f * em, textY), hovered ? LabUi::Text() : LabUi::Soft(),
+			open ? ImGuiDir_Down : ImGuiDir_Right, 0.8f);
+		const float titleX = pos.x + 24.0f * em;
+		draw->AddText(ImVec2(titleX, textY), LabUi::Text(), title);
+		if (desc && *desc)
+			draw->AddText(ImVec2(titleX + ImGui::CalcTextSize(title).x + 10.0f * em, textY), LabUi::Faint(), desc);
+		draw->AddLine(ImVec2(pos.x, pos.y + h), ImVec2(pos.x + w, pos.y + h), LabUi::Line());
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		return open;
+	}
+
+	// A small label on a dark pill, top-right corner at `corner` (the colour badge on a cell).
+	void PillTopRight(ImDrawList* draw, const ImVec2& corner, const char* text, ImU32 colour)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 size = ImGui::CalcTextSize(text);
+		const ImVec2 a(corner.x - size.x - 10.0f * em, corner.y);
+		draw->AddRectFilled(a, ImVec2(corner.x, corner.y + size.y + 4.0f * em), LabUi::Panel(0.90f), 4.0f * em);
+		draw->AddText(ImVec2(a.x + 5.0f * em, a.y + 2.0f * em), colour, text);
+	}
+
+	// ---- The Blocked dialog's players ----------------------------------------------------------
+
+	// What Steam calls someone now; empty when it has not said yet (SteamAvatars asks it, so a
+	// row with a picture fills in its name too).
+	std::string SteamName(uint64_t steamId)
+	{
+		if (!steamId || !g_interfaces.pSteamFriendsWrapper)
+			return std::string();
+		const char* name = g_interfaces.pSteamFriendsWrapper->GetFriendPersonaName(CSteamID((uint64)steamId));
+		if (!name || !*name || strcmp(name, "[unknown]") == 0)
+			return std::string();
+		return name;
+	}
+
+	// "a, b, c" (up to `max`, then "+N").
+	std::string JoinNames(const std::vector<std::string>& names, size_t max = 3)
+	{
+		std::string out;
+		for (size_t i = 0; i < names.size() && i < max; ++i)
+			out += (out.empty() ? "" : ", ") + names[i];
+		if (names.size() > max)
+			out += " +" + std::to_string(names.size() - max);
+		return out;
+	}
+
+	// "120 replays"; "200+ replays" when the database had more pages than were read.
+	std::string ReplayCount(const ReplayDb::PlayerMatch& m)
+	{
+		return FormatText(L(m.partial ? "%d+ replays" : "%d replays").c_str(), m.total);
+	}
+
+	// A player search on the replay database (names, past names) or a custom Steam profile
+	// link asked of Steam: both take a second or more, so on a worker thread, polled each frame.
+	struct BlockLookup
+	{
+		std::string query;
+		int state = 0;   // 0 nothing asked, 1 asking, 2 answered, 3 failed
+		bool link = false;
+		std::string error;
+		std::vector<ReplayDb::PlayerMatch> players;
+	};
+	std::mutex g_blockLookupMutex;
+	BlockLookup g_blockLookup;
+
+	void StartBlockLookup(const std::string& query)
+	{
+		const bool link = query.find("steamcommunity.com/") != std::string::npos;
+		{
+			std::lock_guard<std::mutex> lock(g_blockLookupMutex);
+			if (g_blockLookup.query == query && g_blockLookup.state != 0)
+				return;
+			g_blockLookup = BlockLookup();
+			g_blockLookup.query = query;
+			g_blockLookup.link = link;
+			g_blockLookup.state = 1;
+		}
+		std::thread([query, link]() {
+			BlockLookup r;
+			r.query = query;
+			r.link = link;
+			uint64_t id = 0;
+			if (link)
+			{
+				if (ReplayDb::ResolveSteamLink(query, id))
+				{
+					ReplayDb::PlayerMatch m;
+					m.steamId = id;
+					r.players.push_back(m);
+					r.state = 2;
+				}
+				else
+					r.state = 3;
+			}
+			else
+				r.state = ReplayDb::SearchPlayers(query, 2, r.players, r.error) ? 2 : 3;
+			std::lock_guard<std::mutex> lock(g_blockLookupMutex);
+			if (g_blockLookup.query == query)
+				g_blockLookup = r;
+		}).detach();
+	}
+
+	BlockLookup GetBlockLookup()
+	{
+		std::lock_guard<std::mutex> lock(g_blockLookupMutex);
+		return g_blockLookup;
+	}
+
+	// The people Steam says you played with lately, newest first.
+	std::vector<uint64_t> RecentPlayers(size_t max)
+	{
+		std::vector<std::pair<int, uint64_t>> found;
+		if (SteamFriendsWrapper* steam = g_interfaces.pSteamFriendsWrapper)
+		{
+			const int count = steam->GetCoplayFriendCount();
+			for (int i = 0; i < count; ++i)
+			{
+				const CSteamID id = steam->GetCoplayFriend(i);
+				found.push_back({ steam->GetFriendCoplayTime(id), id.ConvertToUint64() });
+			}
+		}
+		std::sort(found.begin(), found.end(), [](const std::pair<int, uint64_t>& a, const std::pair<int, uint64_t>& b) { return a.first > b.first; });
+		std::vector<uint64_t> out;
+		for (size_t i = 0; i < found.size() && i < max; ++i)
+			out.push_back(found[i].second);
+		return out;
+	}
+
+	// A small heading over a list: icon, label, and a faint count.
+	void ListHeading(LabUi::Icon icon, const char* label, int count = -1)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float h = ImGui::GetTextLineHeight();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		LabUi::DrawIcon(draw, icon, ImVec2(p.x + 8.0f * em, p.y + h * 0.5f), 14.0f * em, LabUi::Soft());
+		draw->AddText(ImVec2(p.x + 22.0f * em, p.y), LabUi::Soft(), label);
+		if (count >= 0)
+		{
+			const std::string n = std::to_string(count);
+			draw->AddText(ImVec2(p.x + 22.0f * em + ImGui::CalcTextSize(label).x + 8.0f * em, p.y), LabUi::Faint(), n.c_str());
+		}
+		ImGui::Dummy(ImVec2(1.0f, h + 4.0f * em));
+	}
+
+	// One person: Steam picture, name, a faint line under it, and a button at the right. The
+	// same row for the blocked list and for the search results. True when the button is pressed.
+	bool PersonRow(const char* id, uint64_t steamId, const std::string& name, bool nameKnown, const std::string& sub,
+		const std::string& tip, LabUi::Icon icon, const char* button, const char* buttonTip, bool accent, bool disabled)
+	{
+		const float em = LabUi::Em();
+		ImGui::PushID(id);
+		const float rowH = 46.0f * em;
+		const float rowW = ImGui::GetContentRegionAvail().x;
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		const ImVec2 end(pos.x + rowW, pos.y + rowH);
+		if (!ImGui::IsRectVisible(pos, end))
+		{
+			// Scrolled away: only its space (a long friends list must not ask Steam for every picture).
+			ImGui::Dummy(ImVec2(rowW, rowH + 4.0f * em));
+			ImGui::PopID();
+			return false;
+		}
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const bool hovered = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(pos, end);
+		draw->AddRectFilled(pos, end, hovered ? LabUi::RowHover() : LabUi::Row(), 6.0f * em);
+
+		const float pic = 34.0f * em;
+		const ImVec2 a(pos.x + 6.0f * em, pos.y + (rowH - pic) * 0.5f);
+		SteamAvatars::Draw(draw, steamId, a, ImVec2(a.x + pic, a.y + pic));
+
+		const float buttonW = IconTextButtonWidth(button);
+		const float textX = a.x + pic + 10.0f * em;
+		const float maxX = end.x - buttonW - 16.0f * em;
+		const float line = ImGui::GetTextLineHeight();
+		const float mid = pos.y + rowH * 0.5f;
+		const float nameY = sub.empty() ? mid - line * 0.5f : mid - line - 1.0f * em;
+		LabUi::TextEllipsis(draw, ImVec2(textX, nameY), maxX, name.c_str(), nameKnown ? LabUi::Text() : LabUi::Faint());
+		if (!sub.empty())
+			LabUi::TextEllipsis(draw, ImVec2(textX, mid + 1.0f * em), maxX, sub.c_str(), LabUi::Faint());
+		// The picture and the text, for the tooltip with everything the row cuts short.
+		ImGui::SetCursorScreenPos(pos);
+		ImGui::InvisibleButton("##who", ImVec2((std::max)(1.0f, maxX - pos.x), rowH));
+		LabUi::ItemTip(tip.c_str());
+		SteamUserMenu::Attach(steamId, nameKnown ? name : std::string());
+
+		ImGui::SetCursorScreenPos(ImVec2(end.x - buttonW - 6.0f * em, pos.y + (rowH - ImGui::GetFrameHeight()) * 0.5f));
+		const bool pressed = LabUi::IconTextButton("##act", icon, button, accent, disabled);
+		if (buttonTip)
+			LabUi::ItemTip(buttonTip);
+		ImGui::SetCursorScreenPos(ImVec2(pos.x, end.y + 4.0f * em));
+		ImGui::Dummy(ImVec2(rowW, 0.0f));
+		ImGui::PopID();
+		return pressed;
 	}
 }
 
@@ -484,6 +861,174 @@ void PalettesConfigWindow::DeletePalette(int charIndex, const std::string& palNa
 	g_interfaces.pPaletteManager->ReloadAllPalettes([this]() { RebuildGroupsFromDraft(); });
 }
 
+void PalettesConfigWindow::RequestRename(int charIndex, const std::string& palName)
+{
+	m_pendingRenameCharIndex = charIndex;
+	m_pendingRenamePalName = palName;
+	strncpy_s(m_renameBuf, sizeof(m_renameBuf), palName.c_str(), _TRUNCATE);
+	m_renameError.clear();
+	m_openRename = true;
+}
+
+void PalettesConfigWindow::RequestDelete(int charIndex, const std::string& palName)
+{
+	m_pendingDeleteCharIndex = charIndex;
+	m_pendingDeletePalName = palName;
+	m_openDeleteConfirm = true;
+}
+
+std::string PalettesConfigWindow::RenamePalette(int charIndex, const std::string& oldName, const std::string& requested)
+{
+	// The name as the user typed it, without the spaces around it.
+	std::string newName = requested;
+	while (!newName.empty() && (newName.back() == ' ' || newName.back() == '.'))
+		newName.pop_back();
+	while (!newName.empty() && newName.front() == ' ')
+		newName.erase(newName.begin());
+
+	if (newName.empty())
+		return L("Enter a name.");
+	if (newName == oldName)
+		return "";
+	if (NamesEqual(newName, "Default") || NamesEqual(newName, kRandomIniValue) || NamesEqual(newName, kRandomExcludeDefaultIniValue))
+		return L("That name is not allowed.");
+	if (newName.find_first_of("\\/:*?\"<>|") != std::string::npos)
+		return L("The name has a character a file name cannot use.");
+
+	// Another palette of this character already has the name (a case-only change of this one is fine).
+	const auto& customPalettes = g_interfaces.pPaletteManager->GetCustomPalettesVector();
+	if (charIndex < (int)customPalettes.size())
+		for (const IMPL_data_t& pal : customPalettes[charIndex])
+			if (NamesEqual(pal.palInfo.palName, newName) && !NamesEqual(pal.palInfo.palName, oldName))
+				return L("A palette with that name already exists for this character.");
+
+	const std::string folder = std::string("BBCF_IM\\Palettes\\") + getCharacterNameByIndexA(charIndex) + "\\";
+	std::vector<std::string> files;
+	CollectPaletteFilesRecursive(folder, oldName, files);
+	if (files.empty())
+		return L("Could not rename the palette's files.");
+
+	// Each file keeps its folder, extension and companion suffix; only the name part changes.
+	std::vector<std::pair<std::string, std::string>> moves;
+	for (const std::string& path : files)
+	{
+		const size_t slash = path.rfind('\\');
+		const std::string dir = path.substr(0, slash + 1);
+		const std::string fileName = path.substr(slash + 1);
+		const std::string target = dir + newName + fileName.substr(oldName.size());
+		// A case-only rename is the same file on Windows; anything else must not exist yet.
+		if (!NamesEqual(target, path) && GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+			return L("A palette with that name already exists for this character.");
+		moves.emplace_back(path, target);
+	}
+
+	for (size_t i = 0; i < moves.size(); ++i)
+	{
+		if (!MoveFileExA(moves[i].first.c_str(), moves[i].second.c_str(), 0))
+		{
+			g_imGuiLogger->Log("[error] Could not rename palette file '%s' to '%s' (error %lu)\n",
+				moves[i].first.c_str(), moves[i].second.c_str(), GetLastError());
+			// Put back the ones already moved, so the palette is never left half renamed.
+			for (size_t j = i; j-- > 0;)
+				MoveFileExA(moves[j].second.c_str(), moves[j].first.c_str(), 0);
+			return L("Could not rename the palette's files.");
+		}
+	}
+
+	// The .cfpl stores its own name too (shown in the editor and sent with shared palettes).
+	for (const auto& move : moves)
+	{
+		const std::string fileName = move.second.substr(move.second.rfind('\\') + 1);
+		if (!HasExtension(fileName, IMPL_FILE_EXTENSION) || !NamesEqual(fileName.substr(0, fileName.rfind('.')), newName))
+			continue;
+		FILE* file = nullptr;
+		if (fopen_s(&file, move.second.c_str(), "r+b") != 0 || !file)
+			continue;
+		IMPL_header_t header{};
+		if (fread(&header, sizeof(header), 1, file) == 1 && header.headerLen >= sizeof(IMPL_header_t))
+		{
+			char nameField[IMPL_PALNAME_LENGTH] = {};
+			strncpy_s(nameField, sizeof(nameField), newName.c_str(), _TRUNCATE);
+			// IMPL_data_t starts with IMPL_info_t, whose first field is the name.
+			fseek(file, (long)header.headerLen, SEEK_SET);
+			fwrite(nameField, sizeof(nameField), 1, file);
+		}
+		fclose(file);
+	}
+
+	// Its in-game color moves with it: in the saved palettes.ini now (the rename is already on disk,
+	// so Cancel must not leave the slot pointing at a file that is gone) and in this window's draft.
+	auto renameIn = [&](std::vector<std::vector<std::string>>& slots) {
+		if (charIndex < (int)slots.size())
+			for (std::string& value : slots[charIndex])
+				if (NamesEqual(value, oldName))
+					value = newName;
+	};
+	std::vector<std::vector<std::string>> saved = g_interfaces.pPaletteManager->GetPaletteSlots();
+	renameIn(saved);
+	if (!g_interfaces.pPaletteManager->SavePaletteSettingsFile(saved))
+		g_imGuiLogger->Log("[error] Renamed palette '%s' but could not update palettes.ini\n", oldName.c_str());
+	renameIn(m_draftSlots);
+
+	g_imGuiLogger->Log("[system] Renamed palette '%s' to '%s' (%s, %zu file(s))\n", oldName.c_str(), newName.c_str(),
+		getCharacterNameByIndexA(charIndex).c_str(), moves.size());
+	g_interfaces.pPaletteManager->ReloadAllPalettes([this]() { RebuildGroupsFromDraft(); });
+	return "";
+}
+
+void PalettesConfigWindow::DrawRenameModal()
+{
+	if (m_openRename)
+	{
+		ImGui::OpenPopup("###palettes_rename");
+		m_openRename = false;
+	}
+
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(400.0f * em, 0), ImGuiCond_Always);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal("###palettes_rename", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize))
+		return;
+
+	const std::string about = getCharacterNameByIndexA(m_pendingRenameCharIndex) + " - " + m_pendingRenamePalName;
+	DialogTitle(LabUi::Icon_Edit, LabUi::Accent(), L("Rename palette").c_str(), about.c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", L("New name").c_str());
+	if (ImGui::IsWindowAppearing())
+		ImGui::SetKeyboardFocusHere();
+	ImGui::SetNextItemWidth(-1.0f);
+	const bool enter = ImGui::InputText("##palettes_rename_name", m_renameBuf, sizeof(m_renameBuf),
+		ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, FilterPaletteNameChars);
+	if (!m_renameError.empty())
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Bad()));
+		ImGui::TextWrapped("%s", m_renameError.c_str());
+		ImGui::PopStyleColor();
+	}
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+
+	const std::string renameLabel = L("Rename");
+	const float gap = 6.0f * em;
+	RightAlign(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(renameLabel.c_str()));
+	if (LabUi::Button(Messages.Cancel()) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+	{
+		m_pendingRenamePalName.clear();
+		ImGui::CloseCurrentPopup();
+	}
+	ImGui::SameLine(0.0f, gap);
+	if (LabUi::Button(renameLabel.c_str(), true) || enter)
+	{
+		m_renameError = RenamePalette(m_pendingRenameCharIndex, m_pendingRenamePalName, m_renameBuf);
+		if (m_renameError.empty())
+		{
+			m_pendingRenamePalName.clear();
+			ImGui::CloseCurrentPopup();
+		}
+	}
+	ImGui::EndPopup();
+}
+
 void PalettesConfigWindow::DrawDeleteConfirmModal()
 {
 	if (m_openDeleteConfirm)
@@ -492,40 +1037,34 @@ void PalettesConfigWindow::DrawDeleteConfirmModal()
 		m_openDeleteConfirm = false;
 	}
 
-	const std::string deleteTitle = std::string(Messages.Delete_palette()) + "###palettes_delete_confirm";
-	ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_Always);
-	if (!ImGui::BeginPopupModal(deleteTitle.c_str(), nullptr,
-		ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize))
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(400.0f * em, 0), ImGuiCond_Always);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal("###palettes_delete_confirm", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize))
 		return;
 
+	DialogTitle(LabUi::Icon_Trash, LabUi::Bad(), Messages.Delete_palette());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 	ImGui::TextWrapped(Messages.Palette_delete_confirm(), m_pendingDeletePalName.c_str(),
 		getCharacterNameByIndexA(m_pendingDeleteCharIndex).c_str());
-	ImGui::Spacing();
-	ImGui::TextWrapped("%s", Messages.Palette_delete_details());
-	ImGui::Spacing();
+	LabUi::Hint(Messages.Palette_delete_details());
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
 
-	const float buttonsWidth = 120.0f * 2.0f + ImGui::GetStyle().ItemSpacing.x;
-	ImGui::SetCursorPosX((std::max)(ImGui::GetStyle().WindowPadding.x,
-		(ImGui::GetWindowWidth() - buttonsWidth) * 0.5f));
-
-	if (ImGui::Button(Messages.Cancel(), ImVec2(120, 0)))
+	const float gap = 6.0f * em;
+	RightAlign(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(Messages.Delete()));
+	if (LabUi::Button(Messages.Cancel()) || ImGui::IsKeyPressed(ImGuiKey_Escape))
 	{
 		m_pendingDeletePalName.clear();
 		ImGui::CloseCurrentPopup();
 	}
-
-	ImGui::SameLine();
-
-	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.18f, 0.18f, 1.0f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.25f, 0.25f, 1.0f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.12f, 0.12f, 1.0f));
-	if (ImGui::Button(Messages.Delete(), ImVec2(120, 0)))
+	ImGui::SameLine(0.0f, gap);
+	if (DangerButton(Messages.Delete()))
 	{
 		DeletePalette(m_pendingDeleteCharIndex, m_pendingDeletePalName);
 		m_pendingDeletePalName.clear();
 		ImGui::CloseCurrentPopup();
 	}
-	ImGui::PopStyleColor(3);
 
 	ImGui::EndPopup();
 }
@@ -689,27 +1228,30 @@ void PalettesConfigWindow::DrawImportCharSelectModal()
 	if (m_pendingImportPaths.empty())
 		return;
 
-	const std::string importTitle = std::string(Messages.Import_palette_title()) + "###palettes_import_charselect";
-	ImGui::SetNextWindowSize(ImVec2(360, 0), ImGuiCond_Always);
-	if (!ImGui::BeginPopupModal(importTitle.c_str(), nullptr,
-		ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize))
+	const float em = LabUi::Em();
+	ImGui::SetNextWindowSize(ImVec2(400.0f * em, 0), ImGuiCond_Always);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal("###palettes_import_charselect", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize))
 		return;
 
-	ImGui::TextWrapped(Messages.Palette_import_legacy_prompt(),
-		FileNameFromPath(m_pendingImportPaths.front()).c_str());
 	// Only when there is a queue behind this one: on a single import the line would be
 	// noise, and on a batch it is the difference between "did it take the rest?" and
 	// knowing exactly how many answers are still coming.
-	if (m_pendingImportPaths.size() > 1)
-	{
-		ImGui::TextDisabled("%s", FormatText(L("%d more file(s) to go after this one.").c_str(),
-			(int)m_pendingImportPaths.size() - 1).c_str());
-	}
-	ImGui::Spacing();
-	ImGui::TextUnformatted(Messages.Import_it_for());
+	const std::string more = m_pendingImportPaths.size() > 1
+		? FormatText(L("%d more file(s) to go after this one.").c_str(), (int)m_pendingImportPaths.size() - 1)
+		: std::string();
+	DialogTitle(LabUi::Icon_Import, LabUi::Accent(), Messages.Import_palette_title(), more.c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	ImGui::TextWrapped(Messages.Palette_import_legacy_prompt(),
+		FileNameFromPath(m_pendingImportPaths.front()).c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", Messages.Import_it_for());
+	ImGui::SameLine(0.0f, 8.0f * em);
 
 	ImGui::PushItemWidth(-1);
-	if (ImGui::BeginCombo("##import_char", getCharacterNameByIndexA(m_pendingImportCharIndex).c_str()))
+	if (ImGui::BeginCombo("##import_char", getCharacterNameByIndexA(m_pendingImportCharIndex).c_str(), ImGuiComboFlags_HeightLarge))
 	{
 		for (int i = 0; i < getCharactersCount(); i++)
 		{
@@ -720,23 +1262,21 @@ void PalettesConfigWindow::DrawImportCharSelectModal()
 	}
 	ImGui::PopItemWidth();
 
-	ImGui::Spacing();
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
 
-	const float buttonsWidth = 120.0f * 2.0f + ImGui::GetStyle().ItemSpacing.x;
-	ImGui::SetCursorPosX((std::max)(ImGui::GetStyle().WindowPadding.x,
-		(ImGui::GetWindowWidth() - buttonsWidth) * 0.5f));
-
+	const float gap = 6.0f * em;
+	RightAlign(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(Messages.Import()));
 	// Cancel drops the whole batch rather than only this file: someone who opened the
 	// picker by mistake wants out, not to press Cancel once per file.
-	if (ImGui::Button(Messages.Cancel(), ImVec2(120, 0)))
+	if (LabUi::Button(Messages.Cancel()))
 	{
 		m_pendingImportPaths.clear();
 		ImGui::CloseCurrentPopup();
 	}
 
-	ImGui::SameLine();
+	ImGui::SameLine(0.0f, gap);
 
-	if (ImGui::Button(Messages.Import(), ImVec2(120, 0)))
+	if (LabUi::Button(Messages.Import(), true))
 	{
 		ImportPaletteFile(m_pendingImportPaths.front(), m_pendingImportCharIndex);
 		m_pendingImportPaths.erase(m_pendingImportPaths.begin());
@@ -753,35 +1293,37 @@ void PalettesConfigWindow::DrawImportCharSelectModal()
 
 void PalettesConfigWindow::DrawImportButton()
 {
-	const float buttonWidth = 170.0f;
-	const float rowWidth = buttonWidth * 3.0f + ImGui::GetStyle().ItemSpacing.x * 2.0f;
-	ImGui::SetCursorPosX((std::max)(ImGui::GetStyle().WindowPadding.x,
-		(ImGui::GetWindowWidth() - rowWidth) * 0.5f));
+	// The search on the left, what you can add on the right: New palette (the main thing),
+	// Import, and the block list.
+	const float em = LabUi::Em();
+	const std::string newLabel = L("New palette");
+	const std::string importLabel = L("Import");
+	const size_t blockedCount = PaletteBlockList::Palettes().size() + PaletteBlockList::Users().size();
+	const std::string blockedLabel = blockedCount
+		? FormatText(L("Blocked (%d)").c_str(), (int)blockedCount)
+		: L("Blocked");
+	const float gap = 6.0f * em;
+	const float buttonsW = IconTextButtonWidth(newLabel.c_str()) + IconTextButtonWidth(importLabel.c_str()) +
+		IconTextButtonWidth(blockedLabel.c_str()) + gap * 2.0f;
+
+	ImGui::SetNextItemWidth((std::max)(160.0f * em, ImGui::GetContentRegionAvail().x - buttonsW - 12.0f * em));
+	if (ImGui::InputTextWithHint("##palettes_filter", Messages.Palettes_search_hint(), m_filter.InputBuf, IM_ARRAYSIZE(m_filter.InputBuf)))
+		m_filter.Build();
+	LabUi::SameLineRight(buttonsW);
 
 	// Starts on whichever character's grid is showing, since that is usually the one
 	// you want another palette for.
-	if (ImGui::Button(L("New palette").c_str(), ImVec2(buttonWidth, 0)))
+	if (LabUi::IconTextButton("##palettes_new", LabUi::Icon_Plus, newLabel.c_str(), true))
 	{
 		const int charIndex = (m_selectedGroup >= 0 && m_selectedGroup < (int)m_groups.size())
 			? m_groups[m_selectedGroup].charIndex : 0;
 		m_editor.OpenNew(charIndex);
 	}
-	ImGui::HoverTooltip(L("Make a palette from scratch, starting from one of the game's colors.").c_str());
-	ImGui::SameLine();
-
-	const size_t blockedCount = PaletteBlockList::Palettes().size() + PaletteBlockList::Users().size();
-	const std::string blockedLabel = blockedCount
-		? FormatText(L("Blocked palettes (%d)").c_str(), (int)blockedCount) + "###palettes_blocked_button"
-		: L("Blocked palettes") + "###palettes_blocked_button";
-	if (ImGui::Button(blockedLabel.c_str(), ImVec2(buttonWidth, 0)))
-		m_openBlocked = true;
-	ImGui::HoverTooltip(L("Palettes and players whose custom palettes you never want to see online. Block them from a match's palette section; unblock them here.").c_str());
-	ImGui::SameLine();
+	LabUi::ItemTip(L("Make a palette from scratch, starting from one of the game's colors.").c_str());
+	ImGui::SameLine(0.0f, gap);
 
 	const bool dialogBusy = NativeFileDialog::IsOpen();
-	ImGui::BeginDisabled(dialogBusy);
-
-	if (ImGui::Button(Messages.Import_palette_button(), ImVec2(buttonWidth, 0)))
+	if (LabUi::IconTextButton("##palettes_import", LabUi::Icon_Import, importLabel.c_str(), false, dialogBusy))
 	{
 		NativeFileDialog::Request request;
 		request.title = "Import palette";
@@ -791,10 +1333,12 @@ void PalettesConfigWindow::DrawImportButton()
 		request.allowMultiple = true;
 		NativeFileDialog::Open(kFileDialogOwner, request);
 	}
+	LabUi::ItemTip(Messages.Palette_import_help());
+	ImGui::SameLine(0.0f, gap);
 
-	ImGui::EndDisabled();
-	ImGui::SameLine();
-	ImGui::ShowHelpMarker(Messages.Palette_import_help());
+	if (LabUi::IconTextButton("##palettes_blocked_button", LabUi::Icon_Block, blockedLabel.c_str()))
+		m_openBlocked = true;
+	LabUi::ItemTip(L("Palettes and players whose custom palettes you never want to see online. Block them from a match's palette section; unblock them here.").c_str());
 }
 
 // Export is reachable from the detail panel; kept separate so the panel stays readable.
@@ -836,7 +1380,7 @@ void PalettesConfigWindow::ExportPalette(const CharacterGroup& group, const Pale
 	NativeFileDialog::Open(kFileDialogOwner, request);
 }
 
-void PalettesConfigWindow::DrawSlotCombo(CharacterGroup& group, PaletteRow& row)
+void PalettesConfigWindow::DrawSlotCombo(CharacterGroup& group, PaletteRow& row, float width)
 {
 	std::vector<std::string>& charSlots = m_draftSlots[group.charIndex];
 
@@ -847,9 +1391,9 @@ void PalettesConfigWindow::DrawSlotCombo(CharacterGroup& group, PaletteRow& row)
 		snprintf(preview, sizeof(preview), "%s", Messages.Not_assigned());
 
 	if (row.assignedSlot > 0)
-		ImGui::PushStyleColor(ImGuiCol_Text, kAssignedColor);
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Good()));
 
-	ImGui::PushItemWidth(-1.0f);
+	ImGui::PushItemWidth(width);
 	const bool comboOpen = ImGui::BeginCombo("##slot", preview);
 	if (row.assignedSlot > 0)
 		ImGui::PopStyleColor();
@@ -883,6 +1427,7 @@ void PalettesConfigWindow::DrawSection(int groupIndex)
 {
 	CharacterGroup& group = m_groups[groupIndex];
 	const auto& customPalettes = g_interfaces.pPaletteManager->GetCustomPalettesVector();
+	const float em = LabUi::Em();
 
 	// Collect what passes the filter first, so a character with nothing matching is
 	// skipped entirely rather than leaving an empty heading behind.
@@ -906,37 +1451,37 @@ void PalettesConfigWindow::DrawSection(int groupIndex)
 		if (row.assignedSlot > 0)
 			++assignedCount;
 
-	char header[192];
-	snprintf(header, sizeof(header), "%s  (%d, %d assigned)###palsec_%d",
-		group.charName.c_str(), (int)palettes.size(), assignedCount, group.charIndex);
+	// "Ragna   3 palettes, 1 assigned"
+	const std::string count = (palettes.size() == 1 ? L("1 palette") : FormatText(L("%d palettes").c_str(), (int)palettes.size())) +
+		(assignedCount > 0 ? ", " + FormatText(L("%d assigned").c_str(), assignedCount) : std::string());
+	char headerId[32];
+	snprintf(headerId, sizeof(headerId), "##palsec_%d", group.charIndex);
 
-	if (ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen))
+	if (SectionHeader(headerId, group.charName.c_str(), count.c_str()))
 	{
 		// Random and Random_Exclude_Default are controls, not palettes: there is nothing to
 		// preview and nothing to export or delete, so they are a row with a combo box and
 		// are deliberately not selectable.
+		const float labelW = 190.0f * em;
 		for (int index : specials)
 		{
 			PaletteRow& row = group.rows[index];
 			ImGui::PushID(index);
 
 			ImGui::AlignTextToFramePadding();
-			ImGui::TextUnformatted(DisplayNameForSlotValue(row.name).c_str());
-			ImGui::SameLine();
-			ImGui::ShowHelpMarker(NamesEqual(row.name, kRandomIniValue)
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", DisplayNameForSlotValue(row.name).c_str());
+			LabUi::ItemTip(NamesEqual(row.name, kRandomIniValue)
 				? Messages.Palette_random_tooltip()
 				: Messages.Palette_random_exclude_tooltip());
 
-			ImGui::SameLine(220.0f);
-			ImGui::PushItemWidth(220.0f);
-			DrawSlotCombo(group, row);
-			ImGui::PopItemWidth();
+			ImGui::SameLine(labelW);
+			DrawSlotCombo(group, row, (std::min)(260.0f * em, ImGui::GetContentRegionAvail().x));
 
 			ImGui::PopID();
 		}
 
 		if (!specials.empty() && !palettes.empty())
-			ImGui::Spacing();
+			ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
 		DrawPaletteCells(groupIndex, palettes, customPalettes);
 
@@ -960,31 +1505,36 @@ void PalettesConfigWindow::DrawSection(int groupIndex)
 
 			if (!matchesRow)
 			{
-				ImGui::PushTextWrapPos(0.0f);
-				ImGui::TextDisabled(Messages.Palette_manual_entry(), slot, value.c_str());
-				ImGui::PopTextWrapPos();
+				char line[256];
+				snprintf(line, sizeof(line), Messages.Palette_manual_entry(), slot, value.c_str());
+				LabUi::Hint(line);
 			}
 		}
 	}
 
 	ImGui::PopID();
-	ImGui::Spacing();
+	ImGui::Dummy(ImVec2(1.0f, 6.0f * em));
 }
 
 void PalettesConfigWindow::DrawPaletteCells(int groupIndex, const std::vector<int>& rowIndices,
 	const std::vector<std::vector<IMPL_data_t>>& customPalettes)
 {
 	CharacterGroup& group = m_groups[groupIndex];
+	const float em = LabUi::Em();
 
-	const float cellWidth = 108.0f;
-	const float spriteHeight = 132.0f;
+	// Tiles like the stage picker's: a rounded panel, the sprite, the name under it, the accent
+	// on the selected one. The cells widen to fill the row rather than leaving a ragged strip.
+	const float minCellWidth = 112.0f * em;
+	const float spriteHeight = 132.0f * em;
+	const float pad = 4.0f * em;
 	// Two lines of name under the sprite, so a longer one wraps instead of vanishing.
-	const float labelHeight = ImGui::GetTextLineHeight() * 2.0f + 2.0f;
-	const float spacing = ImGui::GetStyle().ItemSpacing.x;
+	const float labelHeight = ImGui::GetTextLineHeight() * 2.0f + 2.0f * em;
+	const float spacing = 6.0f * em;
 	const float available = ImGui::GetContentRegionAvail().x;
-	int columns = (int)((available + spacing) / (cellWidth + spacing));
+	int columns = (int)((available + spacing) / (minCellWidth + spacing));
 	if (columns < 1)
 		columns = 1;
+	const float cellWidth = (std::max)(minCellWidth, (available - spacing * (columns - 1)) / columns);
 
 	int drawn = 0;
 	for (int index : rowIndices)
@@ -992,7 +1542,7 @@ void PalettesConfigWindow::DrawPaletteCells(int groupIndex, const std::vector<in
 		PaletteRow& row = group.rows[index];
 
 		if (drawn % columns != 0)
-			ImGui::SameLine();
+			ImGui::SameLine(0.0f, spacing);
 		drawn++;
 
 		ImGui::PushID(index);
@@ -1000,7 +1550,7 @@ void PalettesConfigWindow::DrawPaletteCells(int groupIndex, const std::vector<in
 
 		const bool selected = (groupIndex == m_selectedGroup && index == m_selectedRow);
 		const ImVec2 cursor = ImGui::GetCursorScreenPos();
-		const ImVec2 cellSize(cellWidth, spriteHeight + labelHeight);
+		const ImVec2 cellSize(cellWidth, pad + spriteHeight + labelHeight + pad);
 
 		if (ImGui::InvisibleButton("##cell", cellSize))
 		{
@@ -1008,6 +1558,32 @@ void PalettesConfigWindow::DrawPaletteCells(int groupIndex, const std::vector<in
 			m_selectedRow = index;
 		}
 		const bool hovered = ImGui::IsItemHovered();
+		// Double-click: straight into the editor, the most common thing to want from a palette.
+		if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+			m_editor.OpenExisting(group.charIndex, customPalettes[group.charIndex][row.palIndex]);
+		// Right-click: the detail panel's actions, on the palette under the mouse (it becomes the
+		// selected one). Rename and Delete only queue their dialog - the list must not change mid-loop.
+		if (ImGui::BeginPopupContextItem("##cell_menu"))
+		{
+			m_selectedGroup = groupIndex;
+			m_selectedRow = index;
+			ImGui::TextDisabled("%s", row.name.c_str());
+			ImGui::Separator();
+			if (ImGui::MenuItem(L("Edit palette").c_str()))
+				m_editor.OpenExisting(group.charIndex, customPalettes[group.charIndex][row.palIndex]);
+			if (ImGui::MenuItem(L("Rename...").c_str()))
+				RequestRename(group.charIndex, row.name);
+			if (ImGui::MenuItem(Messages.Palette_export_cfpl()))
+				ExportPalette(group, row, false);
+			if (ImGui::MenuItem(Messages.Palette_export_png()))
+				ExportPalette(group, row, true);
+			ImGui::Separator();
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Bad()));
+			if (ImGui::MenuItem(Messages.Delete()))
+				RequestDelete(group.charIndex, row.name);
+			ImGui::PopStyleColor();
+			ImGui::EndPopup();
+		}
 
 		// A character can easily have several hundred palettes and every group starts
 		// expanded, so drawing every cell would ask PaletteThumbnails for a texture per
@@ -1026,25 +1602,28 @@ void PalettesConfigWindow::DrawPaletteCells(int groupIndex, const std::vector<in
 		}
 
 		ImDrawList* draw = ImGui::GetWindowDrawList();
-		if (selected || hovered)
-		{
-			draw->AddRectFilled(cursor, ImVec2(cursor.x + cellSize.x, cursor.y + cellSize.y),
-				ImGui::GetColorU32(selected ? ImGuiCol_Header : ImGuiCol_HeaderHovered), 3.0f);
-		}
+		const ImVec2 cellMax(cursor.x + cellSize.x, cursor.y + cellSize.y);
+		draw->AddRectFilled(cursor, cellMax,
+			selected ? LabUi::Accent(0.30f) : hovered ? LabUi::RowHover() : LabUi::Row(), 6.0f * em);
+		if (selected)
+			draw->AddRect(cursor, cellMax, LabUi::Accent(), 6.0f * em, 0, 1.5f * em);
 
+		const ImVec2 spriteMin(cursor.x + pad, cursor.y + pad);
+		const float spriteWidth = cellWidth - pad * 2.0f;
 		int texWidth = 0, texHeight = 0;
 		const ImTextureID texture = PaletteThumbnails::Get(group.charIndex, row.name,
 			customPalettes[group.charIndex][row.palIndex].file0, &texWidth, &texHeight);
 
 		if (texture && texWidth > 0 && texHeight > 0)
 		{
-			const float scale = (std::min)(cellWidth / texWidth, spriteHeight / texHeight);
+			const float scale = (std::min)(spriteWidth / texWidth, spriteHeight / texHeight);
 			const float drawW = texWidth * scale;
 			const float drawH = texHeight * scale;
-			const ImVec2 topLeft(cursor.x + (cellWidth - drawW) * 0.5f,
-				cursor.y + (spriteHeight - drawH));
+			const ImVec2 topLeft(spriteMin.x + (spriteWidth - drawW) * 0.5f,
+				spriteMin.y + (spriteHeight - drawH));
 			draw->AddImage(ImTextureRef(texture), topLeft,
 				ImVec2(topLeft.x + drawW, topLeft.y + drawH));
+			Seasonal::HatOnSprite(draw, group.charIndex, topLeft, ImVec2(topLeft.x + drawW, topLeft.y + drawH));
 		}
 		else
 		{
@@ -1056,8 +1635,8 @@ void PalettesConfigWindow::DrawPaletteCells(int groupIndex, const std::vector<in
 				const unsigned char* bytes =
 					(const unsigned char*)customPalettes[group.charIndex][row.palIndex].file0
 					+ (1 + i * 12) * 4;
-				draw->AddRectFilled(ImVec2(cursor.x + 20.0f, cursor.y + i * swatchHeight),
-					ImVec2(cursor.x + cellWidth - 20.0f, cursor.y + (i + 1) * swatchHeight),
+				draw->AddRectFilled(ImVec2(spriteMin.x + 16.0f * em, spriteMin.y + i * swatchHeight),
+					ImVec2(spriteMin.x + spriteWidth - 16.0f * em, spriteMin.y + (i + 1) * swatchHeight),
 					IM_COL32(bytes[2], bytes[1], bytes[0], 255));
 			}
 		}
@@ -1068,26 +1647,19 @@ void PalettesConfigWindow::DrawPaletteCells(int groupIndex, const std::vector<in
 		{
 			char badge[32];
 			snprintf(badge, sizeof(badge), Messages.Color_d(), row.assignedSlot);
-			ImVec2 badgeSize = ImGui::CalcTextSize(badge);
-			if (badgeSize.x > cellWidth - 8.0f)
-			{
+			if (ImGui::CalcTextSize(badge).x > cellWidth - 20.0f * em)
 				snprintf(badge, sizeof(badge), "%d", row.assignedSlot);
-				badgeSize = ImGui::CalcTextSize(badge);
-			}
-			const ImVec2 badgeMin(cursor.x + cellWidth - badgeSize.x - 8.0f, cursor.y + 2.0f);
-			draw->AddRectFilled(badgeMin,
-				ImVec2(badgeMin.x + badgeSize.x + 6.0f, badgeMin.y + badgeSize.y + 2.0f),
-				IM_COL32(25, 25, 25, 210), 3.0f);
-			draw->AddText(ImVec2(badgeMin.x + 3.0f, badgeMin.y + 1.0f),
-				ImGui::GetColorU32(kAssignedColor), badge);
+			PillTopRight(draw, ImVec2(cellMax.x - 5.0f * em, cursor.y + 5.0f * em), badge, LabUi::Good());
 		}
 
-		DrawCellLabel(row.name, cursor, cellWidth, spriteHeight, labelHeight);
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(selected || hovered ? LabUi::Text() : LabUi::Soft()));
+		DrawCellLabel(row.name, ImVec2(cursor.x, cursor.y + pad), cellWidth, spriteHeight + 2.0f * em, labelHeight);
+		ImGui::PopStyleColor();
 
 		ImGui::EndGroup();
 
 		if (hovered)
-			ImGui::SetTooltip("%s", row.name.c_str());
+			LabUi::ItemTip((row.name + "\n" + L("Double-click to edit it, right-click for more.")).c_str());
 
 		ImGui::PopID();
 	}
@@ -1159,28 +1731,33 @@ void PalettesConfigWindow::DrawCellLabel(const std::string& name, const ImVec2& 
 
 void PalettesConfigWindow::DrawDetailPanel()
 {
+	const float em = LabUi::Em();
 	if (m_selectedGroup < 0 || m_selectedGroup >= (int)m_groups.size() ||
-		m_selectedRow < 0 || m_selectedRow >= (int)m_groups[m_selectedGroup].rows.size())
+		m_selectedRow < 0 || m_selectedRow >= (int)m_groups[m_selectedGroup].rows.size() ||
+		m_groups[m_selectedGroup].rows[m_selectedRow].isSpecial)
 	{
-		ImGui::TextWrapped("%s", Messages.Palette_select_hint());
+		// Nothing picked yet: say so in the middle of the panel, not in a corner. (Specials are
+		// drawn as controls in the grid and are not selectable, so they never land here.)
+		const ImVec2 avail = ImGui::GetContentRegionAvail();
+		const float iconSide = 40.0f * em;
+		const char* hint = Messages.Palette_select_hint();
+		const float textW = (std::min)(avail.x - 20.0f * em, 260.0f * em);
+		const ImVec2 textSize = ImGui::CalcTextSize(hint, nullptr, false, textW);
+		const ImVec2 origin = ImGui::GetCursorScreenPos();
+		const float top = origin.y + (std::max)(0.0f, (avail.y - iconSide - 10.0f * em - textSize.y) * 0.45f);
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		LabUi::DrawIcon(draw, LabUi::Icon_Grid, ImVec2(origin.x + avail.x * 0.5f, top + iconSide * 0.5f), iconSide * 0.7f, LabUi::Faint());
+		draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+			ImVec2(origin.x + (avail.x - textSize.x) * 0.5f, top + iconSide + 10.0f * em), LabUi::Faint(), hint, nullptr, textW);
 		return;
 	}
 
 	CharacterGroup& group = m_groups[m_selectedGroup];
 	PaletteRow& row = group.rows[m_selectedRow];
 
-	// Specials are drawn as controls in the grid and are not selectable, so nothing
-	// should ever land here; if it somehow does, show the hint rather than a panel with
-	// an export button for something that cannot be exported.
-	if (row.isSpecial)
-	{
-		ImGui::TextWrapped("%s", Messages.Palette_select_hint());
-		return;
-	}
-
 	// Character, then palette, then what it is bound to - most general to most specific.
 	ImGui::TextDisabled("%s", group.charName.c_str());
-	ImGui::PushFont(NULL, ImGui::GetFontSize() * 1.15f);
+	ImGui::PushFont(NULL, ImGui::GetFontSize() * 1.2f);
 	ImGui::TextWrapped("%s", row.name.c_str());
 	ImGui::PopFont();
 
@@ -1188,31 +1765,43 @@ void PalettesConfigWindow::DrawDetailPanel()
 	const auto& customPalettes = g_interfaces.pPaletteManager->GetCustomPalettesVector();
 	const IMPL_info_t& info = customPalettes[group.charIndex][row.palIndex].palInfo;
 	if (info.creator[0])
-		ImGui::TextDisabled("%s %s", L("by").c_str(), info.creator);
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s %s", L("by").c_str(), info.creator);
 	if (info.desc[0])
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Soft()));
 		ImGui::TextWrapped("%s", info.desc);
-	ImGui::TextDisabled("%s", info.hasBloom ? L("Bloom effect: on").c_str() : L("Bloom effect: off").c_str());
+		ImGui::PopStyleColor();
+	}
+	ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(info.hasBloom ? LabUi::Gold() : LabUi::Faint()), "%s",
+		info.hasBloom ? L("Bloom effect: on").c_str() : L("Bloom effect: off").c_str());
 
-	ImGui::Spacing();
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted(Messages.Palette_ingame_color());
+	ImGui::SameLine(0.0f, 8.0f * em);
 	DrawSlotCombo(group, row);
+	LabUi::ItemTip(Messages.Palette_assignments_hint());
 
 	const char* paletteData = customPalettes[group.charIndex][row.palIndex].file0;
 
 	// The same sheet the PNG export produces, so what you see here is what you get.
-	ImGui::Spacing();
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 	int sheetWidth = 0, sheetHeight = 0;
 	const ImTextureID sheet = PaletteThumbnails::GetSheet(group.charIndex, row.name,
 		paletteData, &sheetWidth, &sheetHeight);
 
 	// Everything below the sheet is pinned to the bottom, so the buttons do not move
 	// around as the panel is resized.
-	const float buttonHeight = ImGui::GetFrameHeightWithSpacing();
-	const float reserved = buttonHeight * 4.0f + ImGui::GetStyle().ItemSpacing.y * 3.0f;
-	const float sheetArea = (std::max)(60.0f, ImGui::GetContentRegionAvail().y - reserved);
+	const float buttonHeight = ImGui::GetFrameHeight();
+	const float rowGap = ImGui::GetStyle().ItemSpacing.y;
+	const float reserved = buttonHeight * 5.0f + rowGap * 5.0f + 6.0f * em;
+	const float sheetArea = (std::max)(60.0f * em, ImGui::GetContentRegionAvail().y - reserved);
 
-	ImGui::BeginChild("##sheet", ImVec2(0, sheetArea), false,
+	// On a darker field of its own, like the editor's canvas.
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Field(0.6f)));
+	ImGui::BeginChild("##sheet", ImVec2(0, sheetArea), ImGuiChildFlags_AlwaysUseWindowPadding,
 		ImGuiWindowFlags_HorizontalScrollbar);
+	ImGui::PopStyleColor();
 	if (sheet && sheetWidth > 0 && sheetHeight > 0)
 	{
 		const float width = ImGui::GetContentRegionAvail().x;
@@ -1221,40 +1810,40 @@ void PalettesConfigWindow::DrawDetailPanel()
 	}
 	else
 	{
-		ImGui::TextWrapped("%s", Messages.Palette_no_preview());
+		LabUi::Hint(Messages.Palette_no_preview());
 	}
 	ImGui::EndChild();
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-	if (ImGui::Button(L("Edit palette").c_str(), ImVec2(-1.0f, 0.0f)))
+	if (WideButton("##detail_edit", LabUi::Icon_Edit, L("Edit palette").c_str(), 1,
+			L("Open this palette in the editor. Click on the character to pick the color to change.").c_str()))
 		m_editor.OpenExisting(group.charIndex, customPalettes[group.charIndex][row.palIndex]);
-	ImGui::HoverTooltip(L("Open this palette in the editor. Click on the character to pick the color to change.").c_str());
 
-	if (ImGui::Button(Messages.Palette_export_cfpl(), ImVec2(-1.0f, 0.0f)))
+	if (WideButton("##detail_rename", LabUi::Icon_List, L("Rename...").c_str(), 0,
+			L("Rename this palette. Its files, the name stored inside it and its in-game color move together.").c_str()))
+		RequestRename(group.charIndex, row.name);
+
+	if (WideButton("##detail_export_cfpl", LabUi::Icon_Export, Messages.Palette_export_cfpl(), 0, Messages.Palette_export_tooltip()))
 		ExportPalette(group, row, false);
-	ImGui::HoverTooltip(Messages.Palette_export_tooltip());
 
-	if (ImGui::Button(Messages.Palette_export_png(), ImVec2(-1.0f, 0.0f)))
+	if (WideButton("##detail_export_png", LabUi::Icon_Export, Messages.Palette_export_png(), 0, Messages.Palette_export_png_tooltip()))
 		ExportPalette(group, row, true);
-	ImGui::HoverTooltip(Messages.Palette_export_png_tooltip());
 
-	ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.42f, 0.42f, 1.0f));
-	if (ImGui::Button(Messages.Delete(), ImVec2(-1.0f, 0.0f)))
-	{
-		m_pendingDeleteCharIndex = group.charIndex;
-		m_pendingDeletePalName = row.name;
-		m_openDeleteConfirm = true;
-	}
-	ImGui::PopStyleColor();
-	ImGui::HoverTooltip(Messages.Palette_delete_tooltip());
+	if (WideButton("##detail_delete", LabUi::Icon_Trash, Messages.Delete(), 2, Messages.Palette_delete_tooltip()))
+		RequestDelete(group.charIndex, row.name);
 }
 
 void PalettesConfigWindow::DrawModal()
 {
-	const std::string modalTitle = std::string(Messages.Palettes()) + "###palettes_modal";
-	// Twice the old size, and resizable: the grid wants room, and how much is a matter of
-	// how many palettes someone has. FirstUseEver so a resize sticks for the session.
-	ImGui::SetNextWindowSize(ImVec2(1280, 1000), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowSizeConstraints(ImVec2(700, 480), ImVec2(FLT_MAX, FLT_MAX));
+	// The mod's current look (2026-12-16): a title line, a toolbar, the grid as tiles under
+	// character headings, the selected palette on a card at the right.
+	LabUi::Scope look;
+	const float em = LabUi::Em();
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	// Big, and resizable: the grid wants room, and how much is a matter of how many palettes
+	// someone has. FirstUseEver so a resize sticks for the session.
+	ImGui::SetNextWindowSize(ImVec2((std::min)(1280.0f * em, display.x * 0.92f), (std::min)(1000.0f * em, display.y * 0.9f)), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSizeConstraints(ImVec2(700.0f * em, 480.0f * em), ImVec2(FLT_MAX, FLT_MAX));
 
 	// Not drawn last frame while it was open: the overlay was hidden. Reopen it without
 	// BuildRows, so the unsaved assignments and an open palette editor are still there.
@@ -1263,59 +1852,78 @@ void PalettesConfigWindow::DrawModal()
 		ImGui::OpenPopup("###palettes_modal");
 	m_modalLastDrawFrame = frame;
 
-	m_modalOpenLastDraw = ImGui::BeginPopupModal(modalTitle.c_str(), nullptr, 0);
+	const std::string modalTitle = std::string(Messages.Palettes()) + "###palettes_modal";
+	ImVec4 bg = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+	bg.w = (std::max)(bg.w, 0.97f);
+	ImGui::PushStyleColor(ImGuiCol_PopupBg, bg);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+	m_modalOpenLastDraw = ImGui::BeginPopupModal(modalTitle.c_str(), nullptr, ImGuiWindowFlags_NoTitleBar);
+	ImGui::PopStyleVar();
+	ImGui::PopStyleColor();
 	if (!m_modalOpenLastDraw)
 		return;
 
 	if (!g_interfaces.pPaletteManager)
 	{
-		ImGui::TextUnformatted(Messages.Palettes_not_loaded());
-		if (ImGui::Button(Messages.Close(), ImVec2(120, 0)))
+		DialogTitle(LabUi::Icon_Grid, LabUi::Accent(), Messages.Palettes());
+		LabUi::Hint(Messages.Palettes_not_loaded());
+		if (LabUi::Button(Messages.Close()))
 			ImGui::CloseCurrentPopup();
 		ImGui::EndPopup();
 		return;
 	}
+	Seasonal::WindowBack();   // no-ops unless a seasonal look is on
 
 	ConsumeFinishedFileDialog();
 
-	ImGui::PushTextWrapPos(0.0f);
-	ImGui::TextUnformatted(Messages.Palette_assignments());
-	ImGui::TextDisabled("%s", Messages.Palette_assignments_hint());
-	ImGui::PopTextWrapPos();
-	const std::string filterLabel = std::string(Messages.Palettes_search_hint()) + "###palettes_filter";
-	m_filter.Draw(filterLabel.c_str(), -1.0f);
+	// Title: what this is, and what assigning does. The x is Cancel.
+	if (DialogTitle(LabUi::Icon_Grid, LabUi::Accent(), Messages.Palettes(), Messages.Palette_assignments_hint(),
+			"##palettes_close", L("Close without saving").c_str()))
+		ImGui::CloseCurrentPopup();
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
 	DrawImportButton();
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+
+	const float footerHeight = ImGui::GetFrameHeight() + 30.0f * em;
 
 	if (m_groups.empty())
 	{
-		ImGui::BeginChild("##palettes_scroll", ImVec2(0, -64.0f), true);
-		ImGui::TextWrapped("%s", Messages.Palettes_none_found());
-		ImGui::Spacing();
-		ImGui::TextWrapped("%s", Messages.Palettes_none_found_help());
-		ImGui::EndChild();
+		LabUi::BeginCard("##palettes_empty", 0.0f, (std::max)(80.0f * em, ImGui::GetContentRegionAvail().y - footerHeight), 16.0f * em, false);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		LabUi::DrawIcon(ImGui::GetWindowDrawList(), LabUi::Icon_Grid, ImVec2(p.x + 14.0f * em, p.y + 14.0f * em), 24.0f * em, LabUi::Faint());
+		ImGui::Dummy(ImVec2(28.0f * em, 28.0f * em));
+		ImGui::SameLine(0.0f, 10.0f * em);
+		ImGui::BeginGroup();
+		ImGui::TextUnformatted(Messages.Palettes_none_found());
+		LabUi::Hint(Messages.Palettes_none_found_help());
+		ImGui::EndGroup();
+		LabUi::EndCard();
 	}
 	else
 	{
 		// Grid on the left, details for whatever is selected on the right, with a
 		// draggable divider: how much room each wants depends on how long the palette
 		// names are and how big the preview should be, which is the user's call.
-		const float splitterWidth = 6.0f;
+		const float splitterWidth = 10.0f * em;
 		const float totalWidth = ImGui::GetContentRegionAvail().x;
-		const float minPanel = 220.0f;
-		const float maxPanel = (std::max)(minPanel, totalWidth - 260.0f);
+		const float bodyHeight = ImGui::GetContentRegionAvail().y - footerHeight;
+		const float minPanel = 240.0f * em;
+		const float maxPanel = (std::max)(minPanel, totalWidth - 260.0f * em);
 		g_detailPanelWidth = ImClamp(g_detailPanelWidth, minPanel, maxPanel);
 
 		const float gridWidth = totalWidth - g_detailPanelWidth - splitterWidth;
 
-		ImGui::BeginChild("##palettes_grid", ImVec2(gridWidth, -64.0f), true);
+		ImGui::BeginChild("##palettes_grid", ImVec2(gridWidth, bodyHeight), ImGuiChildFlags_None);
 		for (int i = 0; i < (int)m_groups.size(); i++)
 			DrawSection(i);
 		ImGui::EndChild();
 
 		ImGui::SameLine(0.0f, 0.0f);
 
-		ImGui::InvisibleButton("##palettes_splitter", ImVec2(splitterWidth, ImGui::GetContentRegionAvail().y - 64.0f));
+		const ImVec2 splitterPos = ImGui::GetCursorScreenPos();
+		ImGui::InvisibleButton("##palettes_splitter", ImVec2(splitterWidth, bodyHeight));
+		const bool splitterHot = ImGui::IsItemHovered() || ImGui::IsItemActive();
 		if (ImGui::IsItemActive() && ImGui::GetIO().MouseDelta.x != 0.0f)
 		{
 			g_detailPanelWidth -= ImGui::GetIO().MouseDelta.x;
@@ -1323,32 +1931,49 @@ void PalettesConfigWindow::DrawModal()
 			// else happens to dirty it.
 			ImGui::MarkIniSettingsDirty();
 		}
-		if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+		if (splitterHot)
 			ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+		// A short grip in the middle, brighter while it is being pointed at or dragged.
+		{
+			const float x = splitterPos.x + splitterWidth * 0.5f;
+			const float midY = splitterPos.y + bodyHeight * 0.5f;
+			ImGui::GetWindowDrawList()->AddLine(ImVec2(x, midY - 18.0f * em), ImVec2(x, midY + 18.0f * em),
+				splitterHot ? LabUi::Accent() : LabUi::Line(), 3.0f * em);
+		}
 
 		ImGui::SameLine(0.0f, 0.0f);
 
-		ImGui::BeginChild("##palettes_detail", ImVec2(0, -64.0f), true);
+		// The selected palette, on a card.
+		ImVec4 cardBg = ImGui::ColorConvertU32ToFloat4(LabUi::Panel());
+		cardBg.w *= LabUi::kCardAlpha;
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * em, 12.0f * em));
+		ImGui::BeginChild("##palettes_detail", ImVec2(0, bodyHeight), ImGuiChildFlags_AlwaysUseWindowPadding);
+		ImGui::PopStyleVar();
+		ImGui::PopStyleColor();
 		DrawDetailPanel();
 		ImGui::EndChild();
 	}
 
-	bool allowDownloadsChecked = (m_draftAllowDownloads == 1);
-	if (ImGui::Checkbox(Messages.Palette_allow_downloads(), &allowDownloadsChecked))
-		m_draftAllowDownloads = allowDownloadsChecked ? 1 : 0;
-	ImGui::SameLine();
-	ImGui::ShowHelpMarker(Messages.Palette_allow_downloads_help());
+	// Footer: the download permission on the left, Cancel and Save on the right.
+	Rule(4.0f, 6.0f);
+	bool allowDownloads = (m_draftAllowDownloads == 1);
+	if (LabUi::Switch("##palettes_allow_downloads", &allowDownloads))
+		m_draftAllowDownloads = allowDownloads ? 1 : 0;
+	LabUi::ItemTip(Messages.Palette_allow_downloads_help());
+	ImGui::SameLine(0.0f, 8.0f * em);
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(Messages.Palette_allow_downloads());
+	LabUi::ItemTip(Messages.Palette_allow_downloads_help());
 
-	const float footerWidth = 120.0f * 2.0f + ImGui::GetStyle().ItemSpacing.x;
-	ImGui::SetCursorPosX((std::max)(ImGui::GetStyle().WindowPadding.x,
-		(ImGui::GetWindowWidth() - footerWidth) * 0.5f));
-
-	if (ImGui::Button(Messages.Cancel(), ImVec2(120, 0)))
+	const float gap = 6.0f * em;
+	LabUi::SameLineRight(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(Messages.Save()));
+	if (LabUi::Button(Messages.Cancel()))
 		ImGui::CloseCurrentPopup();
+	LabUi::ItemTip(L("Close without saving").c_str());
+	ImGui::SameLine(0.0f, gap);
 
-	ImGui::SameLine();
-
-	if (ImGui::Button(Messages.Save(), ImVec2(120, 0)))
+	if (LabUi::Button(Messages.Save(), true))
 	{
 		if (g_interfaces.pPaletteManager->SavePaletteSettingsFile(m_draftSlots))
 			g_imGuiLogger->Log("[system] Palette assignments saved to 'palettes.ini'\n");
@@ -1363,9 +1988,12 @@ void PalettesConfigWindow::DrawModal()
 
 		ImGui::CloseCurrentPopup();
 	}
+	LabUi::ItemTip(L("Keep the in-game colors you assigned and the download setting.").c_str());
 
 	DrawImportCharSelectModal();
+	Seasonal::WindowFront();
 	DrawDeleteConfirmModal();
+	DrawRenameModal();
 	DrawBlockedModal();
 	m_editor.Draw([this]() {
 		// Register the file just written, the same way an import does.
@@ -1377,150 +2005,155 @@ void PalettesConfigWindow::DrawModal()
 
 void PalettesConfigWindow::DrawBlockedModal()
 {
+	// "pal.blocked <0 palettes | 1 players>" (TestLink copies): opens this dialog on that tab.
+	static bool s_command = false;
+	if (!s_command && TestLink::Active())
+	{
+		s_command = true;
+		TestLink::RegisterCommand("pal.blocked", [this](const std::string& a) { m_blockedTab = atoi(a.c_str()) ? 1 : 0; m_openBlocked = true; });
+	}
 	if (m_openBlocked)
 	{
 		m_openBlocked = false;
 		ImGui::OpenPopup("###palettes_blocked");
 	}
 
-	const std::string title = L("Blocked palettes") + "###palettes_blocked";
-	ImGui::SetNextWindowSize(ImVec2(900, 640), ImGuiCond_FirstUseEver);
-	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, 0))
+	const float em = LabUi::Em();
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowSize(ImVec2((std::min)(900.0f * em, display.x * 0.9f), (std::min)(640.0f * em, display.y * 0.85f)), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	SolidPopup solid;
+	if (!ImGui::BeginPopupModal("###palettes_blocked", nullptr, ImGuiWindowFlags_NoTitleBar))
 		return;
 
-	ImGui::TextWrapped("%s", L("Blocked palettes are never shown online, whoever uses them; blocked players' palettes are never shown, whatever they use. You see their character's original colors instead.").c_str());
-	ImGui::Spacing();
+	if (DialogTitle(LabUi::Icon_Block, LabUi::Bad(), L("Blocked palettes").c_str(), nullptr, "##blocked_close", Messages.Close()))
+		ImGui::CloseCurrentPopup();
+	LabUi::Hint(L("Blocked palettes are never shown online, whoever uses them; blocked players' palettes are never shown, whatever they use. You see their character's original colors instead.").c_str());
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
 	PaletteBlockList::ResolveMissingNames();
 	const auto& palettes = PaletteBlockList::Palettes();
 	const auto& users = PaletteBlockList::Users();
-	const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
 
 	uint64_t unblockPalette = 0;
 	uint64_t unblockUser = 0;
 
-	if (ImGui::BeginTabBar("##blocked_tabs"))
+	const std::string palettesTab = FormatText(L("Palettes (%d)").c_str(), (int)palettes.size());
+	const std::string playersTab = FormatText(L("Players (%d)").c_str(), (int)users.size());
+	const char* tabs[2] = { palettesTab.c_str(), playersTab.c_str() };
+	LabUi::Segment("##blocked_tabs", tabs, 2, &m_blockedTab);
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+
+	const float footer = ImGui::GetFrameHeight() + 30.0f * em;
+	if (m_blockedTab == 0)
 	{
-		const std::string palettesTab = FormatText(L("Palettes (%d)").c_str(), (int)palettes.size()) + "###blocked_palettes_tab";
-		if (ImGui::BeginTabItem(palettesTab.c_str()))
+		ImGui::BeginChild("##blocked_palettes", ImVec2(0, -footer), ImGuiChildFlags_None);
+		if (palettes.empty())
+			LabUi::Hint(L("No blocked palettes. Block one from the palette section of an online match (F1 or F2 menu).").c_str());
+
+		// Tiles: the picture kept when it was blocked, then what it is and where it came from.
+		const float gap = 6.0f * em;
+		const float minWidth = 170.0f * em;
+		const float avail = ImGui::GetContentRegionAvail().x;
+		const int columns = (std::max)(1, (int)((avail + gap) / (minWidth + gap)));
+		const float cardWidth = (avail - gap * (columns - 1)) / columns;
+		const float spriteHeight = 180.0f * em;
+		const float pad = 8.0f * em;
+		for (size_t i = 0; i < palettes.size(); i++)
 		{
-			ImGui::BeginChild("##blocked_palettes", ImVec2(0, -footer), ImGuiChildFlags_Borders);
-			if (palettes.empty())
-				ImGui::TextDisabledWrapped("%s", L("No blocked palettes. Block one from the palette section of an online match (F1 or F2 menu).").c_str());
+			const PaletteBlockList::BlockedPalette& p = palettes[i];
+			if (i % columns != 0)
+				ImGui::SameLine(0.0f, gap);
+			ImGui::PushID((int)i);
 
-			// Cards: the picture kept when it was blocked, then what it is and where it came from.
-			const float cardWidth = 170.0f;
-			const float spriteHeight = 190.0f;
-			const float spacing = ImGui::GetStyle().ItemSpacing.x;
-			const int columns = (std::max)(1, (int)((ImGui::GetContentRegionAvail().x + spacing) / (cardWidth + spacing)));
-			for (size_t i = 0; i < palettes.size(); i++)
+			// A card per palette, so its button and text stay inside its own edges.
+			ImVec4 tileBg = ImGui::ColorConvertU32ToFloat4(LabUi::Row());
+			ImGui::PushStyleColor(ImGuiCol_ChildBg, tileBg);
+			ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f * em);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+			ImGui::BeginChild("##blocked_tile", ImVec2(cardWidth, 0.0f),
+				ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+				ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+			ImGui::PopStyleVar(2);
+			ImGui::PopStyleColor();
+
+			const float innerW = ImGui::GetContentRegionAvail().x;
+			const ImVec2 cursor = ImGui::GetCursorScreenPos();
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+			draw->AddRectFilled(cursor, ImVec2(cursor.x + innerW, cursor.y + spriteHeight), LabUi::Field(0.6f), 4.0f * em);
+			if (!p.thumb.empty() && ImGui::IsRectVisible(cursor, ImVec2(cursor.x + innerW, cursor.y + spriteHeight)))
 			{
-				const PaletteBlockList::BlockedPalette& p = palettes[i];
-				if (i % columns != 0)
-					ImGui::SameLine();
-				ImGui::PushID((int)i);
-				ImGui::BeginGroup();
-
-				const ImVec2 cursor = ImGui::GetCursorScreenPos();
-				ImDrawList* draw = ImGui::GetWindowDrawList();
-				draw->AddRectFilled(cursor, ImVec2(cursor.x + cardWidth, cursor.y + spriteHeight),
-					ImGui::GetColorU32(ImGuiCol_FrameBg), 4.0f);
-				if (!p.thumb.empty() && ImGui::IsRectVisible(cursor, ImVec2(cursor.x + cardWidth, cursor.y + spriteHeight)))
+				char key[40];
+				sprintf_s(key, "blocked_%016llx", (unsigned long long)p.hash);
+				const ImTextureID texture = PaletteThumbnails::GetFromPixels(key, p.thumb.data(), p.thumbWidth, p.thumbHeight);
+				if (texture)
 				{
-					char key[40];
-					sprintf_s(key, "blocked_%016llx", (unsigned long long)p.hash);
-					const ImTextureID texture = PaletteThumbnails::GetFromPixels(key, p.thumb.data(), p.thumbWidth, p.thumbHeight);
-					if (texture)
-					{
-						const float scale = (std::min)((cardWidth - 8.0f) / p.thumbWidth, (spriteHeight - 8.0f) / p.thumbHeight);
-						const ImVec2 size(p.thumbWidth * scale, p.thumbHeight * scale);
-						const ImVec2 p0(cursor.x + (cardWidth - size.x) * 0.5f, cursor.y + spriteHeight - 4.0f - size.y);
-						draw->AddImage(ImTextureRef(texture), p0, ImVec2(p0.x + size.x, p0.y + size.y));
-					}
+					const float scale = (std::min)((innerW - 8.0f * em) / p.thumbWidth, (spriteHeight - 8.0f * em) / p.thumbHeight);
+					const ImVec2 size(p.thumbWidth * scale, p.thumbHeight * scale);
+					const ImVec2 p0(cursor.x + (innerW - size.x) * 0.5f, cursor.y + spriteHeight - 4.0f * em - size.y);
+					draw->AddImage(ImTextureRef(texture), p0, ImVec2(p0.x + size.x, p0.y + size.y));
+					Seasonal::HatOnSprite(draw, p.charIndex, p0, ImVec2(p0.x + size.x, p0.y + size.y));
 				}
-				ImGui::Dummy(ImVec2(cardWidth, spriteHeight));
-
-				ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + cardWidth);
-				ImGui::TextUnformatted(p.name.empty() ? L("(unnamed)").c_str() : p.name.c_str());
-				ImGui::TextDisabled("%s", getCharacterNameByIndexA(p.charIndex).c_str());
-				if (!p.creator.empty())
-					ImGui::TextDisabled("%s %s", L("by").c_str(), p.creator.c_str());
-				ImGui::TextDisabled("%s", FormatText(L("from %s, %s").c_str(),
-					p.fromName.empty() ? "?" : p.fromName.c_str(), PaletteBlockList::FormatDate(p.blockedAt).c_str()).c_str());
-				ImGui::PopTextWrapPos();
-				if (ImGui::Button(L("Unblock").c_str(), ImVec2(cardWidth, 0)))
-					unblockPalette = p.hash;
-				ImGui::EndGroup();
-				if (!p.desc.empty() && ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s", p.desc.c_str());
-				ImGui::PopID();
 			}
-			ImGui::EndChild();
-			ImGui::EndTabItem();
-		}
+			ImGui::Dummy(ImVec2(innerW, spriteHeight));
 
-		const std::string playersTab = FormatText(L("Players (%d)").c_str(), (int)users.size()) + "###blocked_players_tab";
-		if (ImGui::BeginTabItem(playersTab.c_str()))
+			ImGui::TextUnformatted(p.name.empty() ? L("(unnamed)").c_str() : p.name.c_str());
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Soft()));
+			ImGui::TextUnformatted(getCharacterNameByIndexA(p.charIndex).c_str());
+			ImGui::PopStyleColor();
+			if (!p.creator.empty())
+				ImGui::TextDisabled("%s %s", L("by").c_str(), p.creator.c_str());
+			ImGui::PushTextWrapPos(0.0f);
+			ImGui::TextDisabled("%s", FormatText(L("from %s, %s").c_str(),
+				p.fromName.empty() ? "?" : p.fromName.c_str(), PaletteBlockList::FormatDate(p.blockedAt).c_str()).c_str());
+			ImGui::PopTextWrapPos();
+			if (WideButton("##unblock", LabUi::Icon_Eye, L("Unblock").c_str(), 0, L("Show this palette again.").c_str()))
+				unblockPalette = p.hash;
+			ImGui::EndChild();
+			if (!p.desc.empty() && ImGui::IsItemHovered())
+				LabUi::ItemTip(p.desc.c_str());
+			ImGui::PopID();
+		}
+		ImGui::EndChild();
+	}
+	else
+	{
+		// Two columns: who is blocked, and finding someone to block.
+		const float gap = 10.0f * em;
+		const float avail = ImGui::GetContentRegionAvail().x;
+		const float listH = (std::max)(160.0f * em, ImGui::GetContentRegionAvail().y - footer);
+		const float leftW = (float)(int)((avail - gap) * 0.5f);
+		const std::string unblockLabel = L("Unblock");
+
+		LabUi::BeginCard("##blocked_players_card", leftW, listH, -1.0f, false);
+		ListHeading(LabUi::Icon_Block, L("Blocked players").c_str(), (int)users.size());
+		ImGui::BeginChild("##blocked_players", ImVec2(0, 0), ImGuiChildFlags_None);
+		if (users.empty())
+			LabUi::Hint(L("No blocked players. Block one from the palette section of an online match (F1 or F2 menu), or find them on the right.").c_str());
+		for (size_t i = 0; i < users.size(); i++)
 		{
-			ImGui::BeginChild("##blocked_players", ImVec2(0, -footer - ImGui::GetFrameHeightWithSpacing() * 2.0f), ImGuiChildFlags_Borders);
-			if (users.empty())
-			{
-				ImGui::TextDisabledWrapped("%s", L("No blocked players. Block one from the palette section of an online match (F1 or F2 menu), or by SteamID below.").c_str());
-			}
-			else if (ImGui::BeginTable("##blocked_users_table", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp))
-			{
-				ImGui::TableSetupColumn(L("Player").c_str(), ImGuiTableColumnFlags_WidthStretch, 2.0f);
-				ImGui::TableSetupColumn("SteamID", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-				ImGui::TableSetupColumn(L("Blocked on").c_str(), ImGuiTableColumnFlags_WidthStretch, 1.2f);
-				ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-				ImGui::TableHeadersRow();
-				for (size_t i = 0; i < users.size(); i++)
-				{
-					const PaletteBlockList::BlockedUser& u = users[i];
-					ImGui::PushID((int)i);
-					ImGui::TableNextRow();
-					ImGui::TableNextColumn();
-					ImGui::AlignTextToFramePadding();
-					if (u.name.empty())
-						ImGui::TextDisabled("%s", L("(looking up name...)").c_str());
-					else
-						ImGui::TextUnformatted(u.name.c_str());
-					ImGui::TableNextColumn();
-					ImGui::TextDisabled("%llu", (unsigned long long)u.steamId);
-					ImGui::TableNextColumn();
-					ImGui::TextUnformatted(PaletteBlockList::FormatDate(u.blockedAt).c_str());
-					ImGui::TableNextColumn();
-					if (ImGui::Button(L("Unblock").c_str(), ImVec2(-FLT_MIN, 0)))
-						unblockUser = u.steamId;
-					ImGui::PopID();
-				}
-				ImGui::EndTable();
-			}
-			ImGui::EndChild();
-
-			// For someone who is not in a match with you right now.
-			ImGui::TextUnformatted(L("Block a player by SteamID64:").c_str());
-			ImGui::SetNextItemWidth(260.0f);
-			ImGui::InputTextWithHint("##block_steamid", "76561198000000000", m_blockSteamIdInput, sizeof(m_blockSteamIdInput),
-				ImGuiInputTextFlags_CharsDecimal);
-			ImGui::SameLine();
-			const uint64_t typedId = strtoull(m_blockSteamIdInput, nullptr, 10);
-			// SteamID64s of individual accounts all start at 76561197960265728.
-			const bool validId = typedId >= 76561197960265728ull;
-			ImGui::BeginDisabled(!validId);
-			if (ImGui::Button(L("Block").c_str()))
-			{
-				// The name comes from Steam (ResolveMissingNames, above), usually by the next frame.
-				const char* name = g_interfaces.pSteamFriendsWrapper
-					? g_interfaces.pSteamFriendsWrapper->GetFriendPersonaName(CSteamID((uint64)typedId)) : nullptr;
-				PaletteBlockList::BlockUser(typedId, name && strcmp(name, "[unknown]") != 0 ? name : "");
-				m_blockSteamIdInput[0] = 0;
-			}
-			ImGui::EndDisabled();
-			ImGui::HoverTooltipEvenDisabled(L("The 17-digit number in a Steam profile's URL (steamcommunity.com/profiles/...).").c_str());
-			ImGui::EndTabItem();
+			const PaletteBlockList::BlockedUser& u = users[i];
+			// The name they had when blocked, and the one Steam has for them now if it changed.
+			const std::string now = SteamName(u.steamId);
+			const bool known = !u.name.empty() || !now.empty();
+			const std::string name = !u.name.empty() ? u.name : !now.empty() ? now : L("(looking up name...)");
+			std::string sub = FormatText(L("blocked %s").c_str(), PaletteBlockList::FormatDate(u.blockedAt).c_str());
+			if (!u.name.empty() && !now.empty() && now != u.name)
+				sub = FormatText(L("now %s").c_str(), now.c_str()) + "  -  " + sub;
+			const std::string tip = name + "\nSteamID64: " + std::to_string(u.steamId);
+			char id[32];
+			sprintf_s(id, "u%llu", (unsigned long long)u.steamId);
+			if (PersonRow(id, u.steamId, name, known, sub, tip, LabUi::Icon_Eye, unblockLabel.c_str(),
+				L("Show this player's palettes again.").c_str(), false, false))
+				unblockUser = u.steamId;
 		}
-		ImGui::EndTabBar();
+		ImGui::EndChild();
+		LabUi::EndCard();
+
+		ImGui::SameLine(0.0f, gap);
+		LabUi::BeginCard("##block_lookup_card", avail - leftW - gap, listH, -1.0f, false);
+		DrawBlockLookup();
+		LabUi::EndCard();
 	}
 
 	// After the loops, so the lists they walk are not changed under them.
@@ -1529,8 +2162,142 @@ void PalettesConfigWindow::DrawBlockedModal()
 	if (unblockUser)
 		PaletteBlockList::UnblockUser(unblockUser);
 
-	ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 120.0f - ImGui::GetStyle().WindowPadding.x);
-	if (ImGui::Button(Messages.Close(), ImVec2(120, 0)))
+	Rule(2.0f, 6.0f);
+	RightAlign(ButtonWidth(Messages.Close()));
+	if (LabUi::Button(Messages.Close()) || (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive()))
 		ImGui::CloseCurrentPopup();
 	ImGui::EndPopup();
+}
+
+// The Blocked dialog's "Block a player": find someone by a name they use or used (the replay
+// database), a SteamID64 or a Steam profile link, or pick them from your Steam friends.
+void PalettesConfigWindow::DrawBlockLookup()
+{
+	const float em = LabUi::Em();
+	ListHeading(LabUi::Icon_Person, L("Block a player").c_str());
+	ImGui::SetNextItemWidth(-1.0f);
+	ImGui::InputTextWithHint("##block_lookup", L("Name, past name, SteamID64 or Steam profile link").c_str(),
+		m_blockLookup, sizeof(m_blockLookup));
+	LabUi::ItemTip(L("A name finds everyone on the replay database who uses or used it. A SteamID64 or a steamcommunity.com/profiles/... or /id/... link finds that one account.").c_str());
+
+	std::string typed = m_blockLookup;
+	const size_t first = typed.find_first_not_of(" \t");
+	typed = first == std::string::npos ? std::string() : typed.substr(first, typed.find_last_not_of(" \t") - first + 1);
+	// Asked once the text has stopped changing for a moment, not once per letter.
+	if (typed != m_blockLookupTyped)
+	{
+		m_blockLookupTyped = typed;
+		m_blockLookupTypedAt = ImGui::GetTime();
+	}
+	const bool settled = ImGui::GetTime() - m_blockLookupTypedAt >= 0.6;
+	uint64_t directId = 0;
+	const bool direct = ReplayDb::ParseSteamId(typed, directId);
+	const bool link = typed.find("steamcommunity.com/") != std::string::npos;
+	if (!direct && typed.size() >= 2 && settled)
+		StartBlockLookup(typed);
+	BlockLookup look = GetBlockLookup();
+	if (look.query != typed)
+		look = BlockLookup();
+
+	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+	ImGui::BeginChild("##block_lookup_results", ImVec2(0, 0), ImGuiChildFlags_None);
+	const std::string blockLabel = L("Block");
+	const std::string blockedLabel = L("Blocked");
+	const std::string blockTip = L("Never show this player's palettes.");
+	auto row = [&](const char* prefix, uint64_t steamId, std::string name, const std::vector<std::string>& aka, const std::string& extra) {
+		if (name.empty())
+			name = SteamName(steamId);
+		const bool known = !name.empty();
+		// The replay count first: a long list of names is what gets cut short.
+		std::string sub = extra;
+		if (!aka.empty())
+			sub += (sub.empty() ? "" : "  -  ") + L("aka") + " " + JoinNames(aka);
+		if (sub.empty())
+			sub = "SteamID64 " + std::to_string(steamId);
+		std::string tip = (known ? name + "\n" : std::string()) + "SteamID64: " + std::to_string(steamId);
+		if (!aka.empty())
+		{
+			tip += "\n\n" + L("Also played as:");
+			for (const std::string& a : aka)
+				tip += "\n  " + a;
+		}
+		const bool blocked = PaletteBlockList::IsUserBlocked(steamId);
+		char id[48];
+		sprintf_s(id, "%s%llu", prefix, (unsigned long long)steamId);
+		if (PersonRow(id, steamId, known ? name : L("(looking up name...)"), known, sub, tip, LabUi::Icon_Block,
+			blocked ? blockedLabel.c_str() : blockLabel.c_str(), blocked ? nullptr : blockTip.c_str(), false, blocked))
+			PaletteBlockList::BlockUser(steamId, name);
+	};
+
+	if (typed.empty())
+	{
+		// Nothing typed: the people you are most likely to mean.
+		const std::vector<uint64_t> recent = RecentPlayers(8);
+		if (!recent.empty())
+		{
+			ListHeading(LabUi::Icon_Calendar, L("Recently played with").c_str());
+			for (uint64_t id : recent)
+				row("r", id, std::string(), {}, std::string());
+			ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+		}
+		const std::vector<ReplayBrowser::Friend> friends = ReplayBrowser::GetFriends();
+		if (!friends.empty())
+		{
+			ListHeading(LabUi::Icon_People, L("Steam friends").c_str(), (int)friends.size());
+			for (const ReplayBrowser::Friend& f : friends)
+				row("f", f.steamId, f.name, f.aliases, std::string());
+		}
+		if (recent.empty() && friends.empty())
+			LabUi::Hint(L("Type a name above to find someone on the replay database.").c_str());
+	}
+	else if (direct)
+	{
+		ListHeading(LabUi::Icon_Person, L("Steam account").c_str());
+		row("s", directId, std::string(), {}, std::string());
+	}
+	else
+	{
+		// Friends first (instant, and their earlier Steam names count), then the database. A
+		// friend the database found too is shown once, as a friend, with its replay count.
+		std::vector<uint64_t> shown;
+		if (!link)
+			for (const ReplayBrowser::Friend& f : ReplayBrowser::GetFriends())
+			{
+				if (!ReplayBrowser::FriendMatches(f, typed))
+					continue;
+				if (shown.empty())
+					ListHeading(LabUi::Icon_People, L("Steam friends").c_str());
+				shown.push_back(f.steamId);
+				std::string extra;
+				for (const ReplayDb::PlayerMatch& m : look.players)
+					if (m.steamId == f.steamId && m.total > 0)
+						extra = ReplayCount(m);
+				row("f", f.steamId, f.name, f.aliases, extra);
+			}
+		if (!shown.empty())
+			ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
+		std::vector<const ReplayDb::PlayerMatch*> others;
+		for (const ReplayDb::PlayerMatch& m : look.players)
+			if (std::find(shown.begin(), shown.end(), m.steamId) == shown.end())
+				others.push_back(&m);
+
+		// Every database match already listed as a friend: nothing more to show.
+		if (look.state != 2 || look.players.empty() || !others.empty())
+		{
+			ListHeading(link ? LabUi::Icon_Person : LabUi::Icon_Film, link ? L("Steam account").c_str() : L("Replay database").c_str());
+			if (typed.size() < 2)
+				LabUi::Hint(L("Type at least two letters.").c_str());
+			else if (look.state <= 1)
+				LabUi::Hint(link ? L("Asking Steam whose profile that is...").c_str() : L("Searching the replay database...").c_str());
+			else if (look.state == 3)
+				LabUi::Hint(link ? L("Steam does not know that profile link.").c_str()
+					: FormatText(L("Could not search the replay database: %s").c_str(), look.error.c_str()).c_str());
+			else if (look.players.empty())
+				LabUi::Hint(L("No player with that name on the replay database.").c_str());
+			else
+				for (const ReplayDb::PlayerMatch* m : others)
+					row("d", m->steamId, m->name, m->otherNames, m->total > 0 ? ReplayCount(*m) : std::string());
+		}
+	}
+	ImGui::EndChild();
 }

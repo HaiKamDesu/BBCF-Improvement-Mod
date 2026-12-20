@@ -165,6 +165,10 @@ public:
     // crashes it, so the loop's snapshot is prepared and the loop actually started here -
     // the same frame phase the training save states were moved to for the same reason.
     void RunDeferredSetup();
+    // UnlimitedPlaybackLoopSetupFreeze: the frozen setup time's real-time countdown. Per
+    // rendered frame (ScrWindow's tick), because a frozen game runs no frame update.
+    void TickLoopSetupFreeze();
+    bool IsLoopSetupFreezeActive() const { return m_loopSetupFreezeActive; }
 
     // For the dummy-action rows: how long ago this trigger fired, and whether the loop is
     // currently running, so a row can show that it just went off.
@@ -565,6 +569,10 @@ private:
     int m_replayRecordingRound = 0;
     int m_replayRecordingStartFrame = 0;
     float m_loopSetupSeconds = 0.0f;
+    bool m_loopSetupFreezeActive = false;    // the game is frozen for this cycle's setup time
+    bool m_loopSetupFreezeDone = false;      // its countdown ran out: start the playback
+    unsigned long long m_loopSetupFreezeStartMs = 0;
+    void EndLoopSetupFreeze();
     float m_loopEndingSeconds = 0.0f;
     bool m_loopRestartLabState = false;
     int m_loopRestartMode = LoopReset_Middle;

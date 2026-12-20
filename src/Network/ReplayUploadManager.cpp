@@ -41,9 +41,13 @@ void ReplayUploadManager::SendReplayUploadEnabledBroadcastPacket()
 void ReplayUploadManager::RecvReplayUploadEnabledBroadcastPacket(Packet* packet)
 {
 	/*if either p1 or p2 don't want uploaded, disable it */
-	int allowUpload;
-	memcpy(&allowUpload, packet->data, packet->dataSize);
-	if (!allowUpload) {
+	// Only an explicit yes (1) allows it: -1 (not chosen yet) and anything malformed veto. The
+	// size is checked before copying: it comes from the other player, and copying more than an
+	// int's worth would write past allowUpload.
+	int allowUpload = 0;
+	if (packet->dataSize == sizeof(allowUpload))
+		memcpy(&allowUpload, packet->data, sizeof(allowUpload));
+	if (allowUpload <= 0) {
 		g_modVals.uploadReplayDataVeto = true;
 	}
 }

@@ -1,5 +1,6 @@
 #include "RankedProgressWindow.h"
 #include "Game/NetworkStallDiagnostics.h"
+#include "Network/TestLink.h"
 #include "Overlay/Window/NetworkSquareColorWindow.h"
 
 #include "RankedMainMenuSection.h"
@@ -16,6 +17,8 @@
 #include "Game/gamestates.h"
 #include "Game/characters.h"
 #include "Overlay/imgui_utils.h"
+#include "Overlay/Seasonal.h"
+#include "Overlay/Widget/LabUi.h"
 #include "Overlay/WindowManager.h"
 
 #include <Windows.h>
@@ -27,6 +30,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cfloat>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -325,6 +330,22 @@ namespace
 	bool g_rankedProgressCharacterSelectorOpenRequested = false;
 	bool g_manualRankedProgressOpen = false;
 	uint32_t g_manualRankedProgressCharacterId = kInvalidRankedCharacterId;
+
+	// Developer previews (TestLink commands, dev builds only): put the ranked overlays on screen
+	// without a ranked match, to check how they look. 0 = off.
+	//   dev.rankprog <character id>   the Ranked Progress overlay for that character (-1 closes)
+	//   dev.rankpredict <rank 1-35>   the Ranked Prediction window against an opponent of that rank
+	//   dev.steamuploads <1-3>        the "Last saved to the server" dialog: 1 nothing yet,
+	//                                 2 Steam has it all, 3 progress not saved yet
+	//   dev.rankprog <id> <rank 1-35> <percent> also pretends that character is at that rank and
+	//                                 that far into it (test profiles are often all unranked)
+	//   dev.rankprog <id> <rank> <percent> <promotion> <demotion>  also sets the two counters
+	uint32_t g_devPredictionRank = 0;
+	int g_devUploadsMode = 0;
+	uint32_t g_devFakeRank = 0;
+	int g_devFakePercent = 0;
+	int g_devFakePromotion = -1;
+	int g_devFakeDemotion = -1;
 
 	struct RankedProgressTopRowOptions
 	{
@@ -1108,7 +1129,9 @@ namespace
 					continue;
 				}
 				const float tokenWidth = ImGui::CalcTextSize(token.c_str()).x;
-				if (!currentLine.parts.empty() && currentLine.width + tokenWidth > maxWidth)
+				// Punctuation stays with the word before it ("LV27." never leaves a lone "." below).
+				const bool punctuation = token[0] == '.' || token[0] == ',' || token[0] == ')' || token[0] == ':';
+				if (!currentLine.parts.empty() && currentLine.width + tokenWidth > maxWidth && !punctuation)
 				{
 					lines.push_back(currentLine);
 					currentLine = {};
@@ -1158,35 +1181,6 @@ namespace
 	void DrawRankedRulesWrappedSpans(const std::vector<RankedRulesTextSpan>& spans, float wrapWidth)
 	{
 		DrawRankedRulesWrappedSpansEx(spans, wrapWidth, false);
-	}
-
-	void DrawRankedRulesCenteredCellSpans(const std::vector<RankedRulesTextSpan>& spans, float wrapWidth, float rowHeight)
-	{
-		const float textHeight = CalcRankedRulesWrappedSpansHeight(spans, wrapWidth);
-		const float cursorY = ImGui::GetCursorPosY();
-		if (rowHeight > textHeight)
-		{
-			ImGui::SetCursorPosY(cursorY + (rowHeight - textHeight) * 0.5f);
-		}
-		DrawRankedRulesWrappedSpansEx(spans, wrapWidth, true);
-	}
-
-	void DrawRankedRulesCenteredCellText(const char* text, const ImVec4& color, float cellWidth, float rowHeight)
-	{
-		const float textHeight = ImGui::GetTextLineHeight();
-		const float textWidth = ImGui::CalcTextSize(text ? text : "").x;
-		const float startY = ImGui::GetCursorPosY();
-		if (rowHeight > textHeight)
-		{
-			ImGui::SetCursorPosY(startY + (rowHeight - textHeight) * 0.5f);
-		}
-		if (cellWidth > textWidth)
-		{
-			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (cellWidth - textWidth) * 0.5f);
-		}
-		ImGui::PushStyleColor(ImGuiCol_Text, color);
-		ImGui::TextUnformatted(text ? text : "");
-		ImGui::PopStyleColor();
 	}
 
 	bool TryGetQualifiedRankRange(
@@ -1608,24 +1602,231 @@ namespace
 		return bullets;
 	}
 
-	void DrawRankRulesBulletSpans(const std::vector<RankedRulesTextSpan>& spans);
+	// ---- The rules windows and the ladder in the mod's look (LabUi, the F1 menu's widgets) ----
 
-	void DrawRankRulesBullet(const std::string& text, const ImVec4& color)
+	// 87087 -> "87,087".
+	std::string FormatRankedCount(uint32_t value)
 	{
-		ImGui::Bullet();
-		ImGui::SameLine();
-		ImGui::PushStyleColor(ImGuiCol_Text, color);
-		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
-		ImGui::TextUnformatted(text.c_str());
-		ImGui::PopTextWrapPos();
-		ImGui::PopStyleColor();
+		std::string digits = std::to_string(value);
+		for (int at = static_cast<int>(digits.size()) - 3; at > 0; at -= 3)
+		{
+			digits.insert(static_cast<size_t>(at), ",");
+		}
+		return digits;
 	}
 
-	void DrawRankRulesBulletSpans(const std::vector<RankedRulesTextSpan>& spans)
+	ImU32 RankedColorU32(const ImVec4& color, float alpha)
 	{
-		ImGui::Bullet();
-		ImGui::SameLine();
+		return ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, color.w * alpha));
+	}
+
+	ImVec4 RankedInternalRankColor(uint32_t internalRank)
+	{
+		return GetVisibleRankColor(InternalRankToVisibleRank(ClampKnownInternalRank(internalRank), false), false);
+	}
+
+	// A rank's name in a rounded tag of its colour (the rank history's chip, sized with the font).
+	// fill: how strongly it is filled (picked / hovered tags fill more).
+	ImVec2 CalcRankTagSize(const char* label, float minWidth = 0.0f)
+	{
+		const float em = LabUi::Em();
+		return ImVec2((std::max)(minWidth, ImGui::CalcTextSize(label).x + 14.0f * em), ImGui::GetTextLineHeight() + 6.0f * em);
+	}
+
+	void DrawRankTagAt(ImDrawList* draw, const ImVec2& pos, const ImVec2& size, const char* label, const ImVec4& color, float fill)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 tagMax(pos.x + size.x, pos.y + size.y);
+		draw->AddRectFilled(pos, tagMax, RankedColorU32(color, fill), 5.0f * em);
+		draw->AddRect(pos, tagMax, RankedColorU32(color, 0.70f), 5.0f * em, 0, 1.0f * em);
+		const ImVec2 textSize = ImGui::CalcTextSize(label);
+		draw->AddText(ImVec2(pos.x + (size.x - textSize.x) * 0.5f, pos.y + (size.y - textSize.y) * 0.5f),
+			RankedColorU32(color, 1.0f), label);
+	}
+
+	// Coloured spans drawn straight onto the draw list, wrapped at `width` and centred in a cell
+	// (no ImGui items, so a table row stays one item).
+	void DrawRankedSpansInCell(ImDrawList* draw, const std::vector<RankedRulesTextSpan>& spans,
+		const ImVec2& cellMin, float width, float height)
+	{
+		const std::vector<RankedRulesWrappedLine> lines = BuildRankedRulesWrappedLines(spans, width);
+		const float lineHeight = ImGui::GetTextLineHeight();
+		float y = cellMin.y + (height - lineHeight * static_cast<float>(lines.size())) * 0.5f;
+		for (const RankedRulesWrappedLine& line : lines)
+		{
+			float x = cellMin.x + (line.width < width ? (width - line.width) * 0.5f : 0.0f);
+			for (const RankedRulesWrappedLinePart& part : line.parts)
+			{
+				draw->AddText(ImVec2(x, y), ImGui::GetColorU32(part.color), part.text.c_str());
+				x += ImGui::CalcTextSize(part.text.c_str()).x;
+			}
+			y += lineHeight;
+		}
+	}
+
+	enum RankedRuleMark { RankedRuleMark_Up, RankedRuleMark_Down, RankedRuleMark_Info, RankedRuleMark_Top };
+
+	// One rule: a small mark (up = green, down = red, a dot for a note), then its sentence.
+	void DrawRankRuleItem(const std::vector<RankedRulesTextSpan>& spans, RankedRuleMark mark)
+	{
+		const float em = LabUi::Em();
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		const float markW = 16.0f * em;
+		const ImVec2 c(pos.x + 6.0f * em, pos.y + ImGui::GetTextLineHeight() * 0.5f);
+		const float s = 4.0f * em;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		switch (mark)
+		{
+		case RankedRuleMark_Up:
+			draw->AddTriangleFilled(ImVec2(c.x, c.y - s), ImVec2(c.x + s, c.y + s * 0.7f), ImVec2(c.x - s, c.y + s * 0.7f), LabUi::Good());
+			break;
+		case RankedRuleMark_Down:
+			draw->AddTriangleFilled(ImVec2(c.x - s, c.y - s * 0.7f), ImVec2(c.x + s, c.y - s * 0.7f), ImVec2(c.x, c.y + s), LabUi::Bad());
+			break;
+		case RankedRuleMark_Top:
+			LabUi::DrawIcon(draw, LabUi::Icon_StarFilled, c, 11.0f * em, LabUi::Gold());
+			break;
+		default:
+			draw->AddCircleFilled(c, 2.5f * em, LabUi::Faint());
+			break;
+		}
+		ImGui::SetCursorScreenPos(ImVec2(pos.x + markW, pos.y));
 		DrawRankedRulesWrappedSpans(spans, ImGui::GetContentRegionAvail().x);
+	}
+
+	void DrawRankRuleItemText(const std::string& text, const ImVec4& color, RankedRuleMark mark)
+	{
+		std::vector<RankedRulesTextSpan> spans;
+		AppendTextSpan(spans, text, color);
+		DrawRankRuleItem(spans, mark);
+	}
+
+	// A small stat: a faint label over a value, the explanation on hover (the combo window's look).
+	void DrawRankRulesStat(const char* id, const char* label, const std::string& value, ImU32 colour, float width, const char* tip)
+	{
+		const float em = LabUi::Em();
+		ImGui::PushID(id);
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float h = ImGui::GetTextLineHeight() * 2.0f + 14.0f * em;
+		ImGui::InvisibleButton("##stat", ImVec2(width, h));
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddRectFilled(p, ImVec2(p.x + width, p.y + h), ImGui::IsItemHovered() ? LabUi::RowHover() : LabUi::Row(), 6.0f * em);
+		LabUi::TextEllipsis(draw, ImVec2(p.x + 8.0f * em, p.y + 5.0f * em), p.x + width - 6.0f * em, label, LabUi::Faint());
+		LabUi::TextEllipsis(draw, ImVec2(p.x + 8.0f * em, p.y + 7.0f * em + ImGui::GetTextLineHeight()), p.x + width - 6.0f * em, value.c_str(), colour);
+		LabUi::ItemTip(tip);
+		ImGui::PopID();
+	}
+
+	// Picks a rank: one line per set of ranks that share the same rules, one tag per rank.
+	// highlighted = the tag drawn as picked (UINT32_MAX for none). Returns true on a click.
+	bool DrawRankPicker(const char* id, uint32_t highlighted, uint32_t* outPicked)
+	{
+		struct PickerRow { std::string label; uint32_t first; uint32_t last; };
+		std::vector<PickerRow> rows;
+		const uint32_t knownRankCount = GetKnownRankCount();
+		for (uint32_t rank = 0u; rank < knownRankCount;)
+		{
+			uint32_t minRank = rank;
+			uint32_t maxRank = rank;
+			if (TryGetRankRulesBucketRange(rank, &minRank, &maxRank))
+			{
+				rows.push_back({ GetRankRulesBucketLabel(rank), minRank, maxRank });
+				rank = maxRank + 1u;
+				continue;
+			}
+			// From here on every rank has rules of its own: one line for all of them.
+			rows.push_back({ L("Rules of their own"), rank, knownRankCount - 1u });
+			break;
+		}
+
+		const float em = LabUi::Em();
+		float labelWidth = 0.0f;
+		for (const PickerRow& row : rows)
+		{
+			labelWidth = (std::max)(labelWidth, ImGui::CalcTextSize(row.label.c_str()).x);
+		}
+		labelWidth += 14.0f * em;
+		const float tagMinWidth = ImGui::CalcTextSize("LV35").x + 16.0f * em;
+		const float gap = 4.0f * em;
+
+		bool picked = false;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		ImGui::PushID(id);
+		for (const PickerRow& row : rows)
+		{
+			const ImVec2 rowPos = ImGui::GetCursorScreenPos();
+			const float tagHeight = CalcRankTagSize("LV1").y;
+			draw->AddText(ImVec2(rowPos.x, rowPos.y + (tagHeight - ImGui::GetTextLineHeight()) * 0.5f), LabUi::Faint(), row.label.c_str());
+			float x = rowPos.x + labelWidth;
+			for (uint32_t rank = row.first; rank <= row.last; ++rank)
+			{
+				const std::string name = FormatRankRulesRankName(rank);
+				const ImVec2 size = CalcRankTagSize(name.c_str(), tagMinWidth);
+				ImGui::SetCursorScreenPos(ImVec2(x, rowPos.y));
+				ImGui::PushID(static_cast<int>(rank));
+				if (ImGui::InvisibleButton("##rank", size))
+				{
+					*outPicked = rank;
+					picked = true;
+				}
+				const bool hovered = ImGui::IsItemHovered();
+				ImGui::PopID();
+				const bool on = rank == highlighted;
+				DrawRankTagAt(draw, ImVec2(x, rowPos.y), size, name.c_str(), RankedInternalRankColor(rank),
+					on ? 0.50f : hovered ? 0.30f : 0.10f);
+				if (on)
+				{
+					draw->AddRect(ImVec2(x - 2.0f * em, rowPos.y - 2.0f * em), ImVec2(x + size.x + 2.0f * em, rowPos.y + size.y + 2.0f * em),
+						LabUi::Text(0.85f), 7.0f * em, 0, 1.5f * em);
+				}
+				if (hovered)
+				{
+					ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+					uint32_t lowerLp = 0u;
+					uint32_t upperLp = 0u;
+					if (TryGetRankedRuleFacts(rank, &lowerLp, &upperLp, nullptr, nullptr, nullptr))
+					{
+						ImGui::SetTooltip("%s: %u - %u LP", name.c_str(), lowerLp, upperLp);
+					}
+				}
+				x += size.x + gap;
+			}
+			ImGui::SetCursorScreenPos(rowPos);
+			ImGui::Dummy(ImVec2(x - gap - rowPos.x, tagHeight));
+			ImGui::Dummy(ImVec2(1.0f, 1.0f * em));
+		}
+		ImGui::PopID();
+		return picked;
+	}
+
+	// A modal for picking a rank, sized to the picker. False when it is not open.
+	bool BeginRankPickerModal(const char* title, bool* openRequested)
+	{
+		if (*openRequested)
+		{
+			ImGui::OpenPopup(title);
+			*openRequested = false;
+		}
+		CenterNextRankedRulesPopup();
+		ImGui::SetNextWindowBgAlpha(0.97f);
+		bool open = true;
+		if (!ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
+		{
+			return false;
+		}
+		if (!open)
+		{
+			ImGui::EndPopup();
+			return false;
+		}
+		return true;
+	}
+
+	void EndRankPickerModal()
+	{
+		ImGui::Spacing();
+		ImGui::TextDisabled("%s", L("Ranks on the same line follow the same rules.").c_str());
+		ImGui::EndPopup();
 	}
 
 	void OpenRankedRulesDialogForRank(uint32_t internalRank)
@@ -1636,14 +1837,17 @@ namespace
 
 	void DrawRankedRuleComparisonDialog()
 	{
+		LabUi::Scope look;
 		if (g_rankedRulesDialog.compareDialogOpenRequested)
 		{
 			ImGui::OpenPopup(L("Rank comparison###RankedRulesComparison").c_str());
 			g_rankedRulesDialog.compareDialogOpenRequested = false;
 		}
 
+		const float em = LabUi::Em();
 		CenterNextRankedRulesPopup();
-		RankedUi::SetNextModalDefaultSize(720.0f, 560.0f);
+		RankedUi::SetNextModalDefaultSize(560.0f * em, 460.0f * em);
+		ImGui::SetNextWindowBgAlpha(0.97f);
 		bool comparisonOpen = true;
 		if (!ImGui::BeginPopupModal(L("Rank comparison###RankedRulesComparison").c_str(), &comparisonOpen, ImGuiWindowFlags_NoCollapse))
 		{
@@ -1659,161 +1863,88 @@ namespace
 		const uint32_t rightRank = ClampKnownInternalRank(g_rankedRulesDialog.compareInternalRank);
 		const std::string leftName = FormatRankRulesRankName(leftRank);
 		const std::string rightName = FormatRankRulesRankName(rightRank);
-		const ImVec4 leftColor = GetVisibleRankColor(InternalRankToVisibleRank(leftRank, false), false);
-		const ImVec4 rightColor = GetVisibleRankColor(InternalRankToVisibleRank(rightRank, false), false);
 		ImDrawList* const drawList = ImGui::GetWindowDrawList();
 
-		std::vector<RankedRulesTextSpan> titleSpans;
-		AppendTextSpan(titleSpans, leftName, leftColor);
-		AppendTextSpan(titleSpans, std::string(" ") + L("vs") + " ", ImGui::GetStyleColorVec4(ImGuiCol_Text));
-		AppendTextSpan(titleSpans, rightName, rightColor);
-		DrawRankedRulesWrappedSpansEx(titleSpans, ImGui::GetContentRegionAvail().x, true);
-		ImGui::Separator();
+		// The two ranks as tags: "LV12  vs  LV20".
+		{
+			const ImVec2 pos = ImGui::GetCursorScreenPos();
+			const ImVec2 leftSize = CalcRankTagSize(leftName.c_str());
+			const ImVec2 rightSize = CalcRankTagSize(rightName.c_str());
+			const char* vs = L("vs").c_str();
+			const float vsWidth = ImGui::CalcTextSize(vs).x;
+			DrawRankTagAt(drawList, pos, leftSize, leftName.c_str(), RankedInternalRankColor(leftRank), 0.30f);
+			const float vsX = pos.x + leftSize.x + 8.0f * em;
+			drawList->AddText(ImVec2(vsX, pos.y + (leftSize.y - ImGui::GetTextLineHeight()) * 0.5f), LabUi::Faint(), vs);
+			DrawRankTagAt(drawList, ImVec2(vsX + vsWidth + 8.0f * em, pos.y), rightSize, rightName.c_str(), RankedInternalRankColor(rightRank), 0.30f);
+			ImGui::Dummy(ImVec2(leftSize.x + rightSize.x + vsWidth + 16.0f * em, leftSize.y));
+		}
+		ImGui::Spacing();
 
 		ImGui::BeginChild("ranked_rules_comparison_scroll", ImVec2(0.0f, 0.0f), false);
-		const ImVec4 normalText = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-		const ImVec4 mutedText = g_rankedOverlayTuning.predictionReasonColor;
+		const ImVec4 normalText = ImGui::ColorConvertU32ToFloat4(LabUi::Text());
+		const ImVec4 mutedText = ImGui::ColorConvertU32ToFloat4(LabUi::Soft());
 		const ImVec4 thresholdText = GetRankedThresholdColor();
 		const std::vector<std::vector<RankedRulesTextSpan>> bullets =
 			BuildRankedRuleComparisonBullets(leftRank, rightRank, normalText, mutedText, thresholdText);
-		DrawBoldText(drawList, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(leftColor), L("Detected differences").c_str());
-		ImGui::Dummy(ImVec2(ImGui::CalcTextSize(L("Detected differences").c_str()).x, ImGui::GetTextLineHeight()));
+		LabUi::BeginCard("##rank_differences", 0.0f, 0.0f, -1.0f, false);
+		LabUi::CardTitle(L("Detected differences").c_str());
 		for (const std::vector<RankedRulesTextSpan>& bullet : bullets)
 		{
-			DrawRankRulesBulletSpans(bullet);
+			DrawRankRuleItem(bullet, RankedRuleMark_Info);
 		}
+		LabUi::EndCard();
 		ImGui::EndChild();
 		ImGui::EndPopup();
 	}
 
 	void DrawRankedRulesCompareSelectorDialog()
 	{
-		if (g_rankedRulesDialog.compareSelectorOpenRequested)
-		{
-			ImGui::OpenPopup(L("Compare this with another rank###RankedRulesCompareSelector").c_str());
-			g_rankedRulesDialog.compareSelectorOpenRequested = false;
-		}
-
-		CenterNextRankedRulesPopup();
-		RankedUi::SetNextModalDefaultSize(420.0f, 180.0f);
-		bool selectorOpen = true;
-		if (!ImGui::BeginPopupModal(L("Compare this with another rank###RankedRulesCompareSelector").c_str(), &selectorOpen, ImGuiWindowFlags_NoCollapse))
+		LabUi::Scope look;
+		if (!BeginRankPickerModal(L("Compare this with another rank###RankedRulesCompareSelector").c_str(),
+			&g_rankedRulesDialog.compareSelectorOpenRequested))
 		{
 			return;
 		}
-		if (!selectorOpen)
-		{
-			ImGui::EndPopup();
-			return;
-		}
 
-		const std::string selectedLabel = FormatRankRulesRankName(g_rankedRulesDialog.compareInternalRank);
-		const ImVec4 selectedRankColor = GetVisibleRankColor(InternalRankToVisibleRank(g_rankedRulesDialog.compareInternalRank, false), false);
-		ImGui::PushStyleColor(ImGuiCol_Text, selectedRankColor);
-		if (ImGui::BeginCombo(L("Rank").c_str(), selectedLabel.c_str()))
+		uint32_t picked = 0u;
+		if (DrawRankPicker("##compare_picker", g_rankedRulesDialog.compareInternalRank, &picked))
 		{
-			ImGui::PopStyleColor();
-			const uint32_t knownRankCount = GetKnownRankCount();
-			for (uint32_t rank = 0; rank < knownRankCount; ++rank)
-			{
-				const std::string rankLabel = FormatRankRulesRankName(rank);
-				const bool selected = rank == g_rankedRulesDialog.compareInternalRank;
-				const ImVec4 rankColor = GetVisibleRankColor(InternalRankToVisibleRank(rank, false), false);
-				ImGui::PushStyleColor(ImGuiCol_Text, rankColor);
-				if (ImGui::Selectable(rankLabel.c_str(), selected))
-				{
-					g_rankedRulesDialog.compareInternalRank = rank;
-					g_rankedRulesDialog.compareDialogOpenRequested = true;
-					ImGui::CloseCurrentPopup();
-				}
-				ImGui::PopStyleColor();
-				if (selected)
-				{
-					ImGui::SetItemDefaultFocus();
-				}
-			}
-			ImGui::EndCombo();
+			g_rankedRulesDialog.compareInternalRank = picked;
+			g_rankedRulesDialog.compareDialogOpenRequested = true;
+			ImGui::CloseCurrentPopup();
 		}
-		else
-		{
-			ImGui::PopStyleColor();
-		}
-
-		ImGui::EndPopup();
+		EndRankPickerModal();
 	}
 
 	void DrawRankedRulesSelectorDialog()
 	{
-		if (g_rankedRulesDialog.selectorOpenRequested)
-		{
-			const char* selectorTitle = g_rankedRulesDialog.selectorOpenedFromMainMenu
-				? L("Check a rank's rules###RankedRulesSelector").c_str()
-				: L("Check another rank's rules###RankedRulesSelector").c_str();
-			ImGui::OpenPopup(selectorTitle);
-			g_rankedRulesDialog.selectorOpenRequested = false;
-		}
-
+		LabUi::Scope look;
 		const char* selectorTitle = g_rankedRulesDialog.selectorOpenedFromMainMenu
 			? L("Check a rank's rules###RankedRulesSelector").c_str()
 			: L("Check another rank's rules###RankedRulesSelector").c_str();
-		CenterNextRankedRulesPopup();
-		RankedUi::SetNextModalDefaultSize(420.0f, 180.0f);
-		bool selectorOpen = true;
-		if (!ImGui::BeginPopupModal(selectorTitle, &selectorOpen, ImGuiWindowFlags_NoCollapse))
+		if (!BeginRankPickerModal(selectorTitle, &g_rankedRulesDialog.selectorOpenRequested))
 		{
-			return;
-		}
-		if (!selectorOpen)
-		{
-			ImGui::EndPopup();
 			return;
 		}
 
-		const std::string selectedLabel = FormatRankRulesRankName(g_rankedRulesDialog.selectedInternalRank);
-		const ImVec4 selectedRankColor = GetVisibleRankColor(InternalRankToVisibleRank(g_rankedRulesDialog.selectedInternalRank, false), false);
-		bool closeSelectorAfterSelection = false;
-		ImGui::PushStyleColor(ImGuiCol_Text, selectedRankColor);
-		if (ImGui::BeginCombo(L("Rank").c_str(), selectedLabel.c_str()))
+		// From the main menu nothing is picked yet; from a rank's rules, that rank is.
+		const uint32_t highlighted = g_rankedRulesDialog.selectorOpenedFromMainMenu ? UINT32_MAX : g_rankedRulesDialog.selectedInternalRank;
+		uint32_t picked = 0u;
+		if (DrawRankPicker("##rules_picker", highlighted, &picked))
 		{
-			ImGui::PopStyleColor();
-			const uint32_t knownRankCount = GetKnownRankCount();
-			for (uint32_t rank = 0; rank < knownRankCount; ++rank)
+			g_rankedRulesDialog.selectedInternalRank = picked;
+			if (g_rankedRulesDialog.selectorOpenedFromMainMenu)
 			{
-				const std::string rankLabel = FormatRankRulesRankName(rank);
-				const bool selected = rank == g_rankedRulesDialog.selectedInternalRank;
-				const ImVec4 rankColor = GetVisibleRankColor(InternalRankToVisibleRank(rank, false), false);
-				ImGui::PushStyleColor(ImGuiCol_Text, rankColor);
-				if (ImGui::Selectable(rankLabel.c_str(), selected))
-				{
-					g_rankedRulesDialog.selectedInternalRank = rank;
-					if (g_rankedRulesDialog.selectorOpenedFromMainMenu)
-					{
-						g_rankedRulesDialog.openRequested = true;
-					}
-					closeSelectorAfterSelection = true;
-				}
-				ImGui::PopStyleColor();
-				if (selected)
-				{
-					ImGui::SetItemDefaultFocus();
-				}
+				g_rankedRulesDialog.openRequested = true;
 			}
-			ImGui::EndCombo();
-		}
-		else
-		{
-			ImGui::PopStyleColor();
-		}
-		if (closeSelectorAfterSelection)
-		{
 			ImGui::CloseCurrentPopup();
 		}
-
-		ImGui::EndPopup();
+		EndRankPickerModal();
 	}
 
 	void DrawRankedRulesDialog()
 	{
+		LabUi::Scope look;
 		if (g_rankedRulesDialog.openRequested)
 		{
 			ImGui::OpenPopup(L("How does my rank work?###RankedRulesDialog").c_str());
@@ -1821,8 +1952,11 @@ namespace
 			g_rankedRulesDialog.selectorOpenedFromMainMenu = false;
 		}
 
+		const float em = LabUi::Em();
 		CenterNextRankedRulesPopup();
-		RankedUi::SetNextModalDefaultSize(780.0f, 690.0f);
+		RankedUi::SetNextModalDefaultSize(620.0f * em, 640.0f * em);
+		ImGui::SetNextWindowSizeConstraints(ImVec2(480.0f * em, 300.0f * em), ImVec2(100000.0f, 100000.0f));
+		ImGui::SetNextWindowBgAlpha(0.97f);
 		bool dialogOpen = true;
 		if (!ImGui::BeginPopupModal(L("How does my rank work?###RankedRulesDialog").c_str(), &dialogOpen, ImGuiWindowFlags_NoCollapse))
 		{
@@ -1852,19 +1986,8 @@ namespace
 
 		ImDrawList* const drawList = ImGui::GetWindowDrawList();
 		const ImVec4 rankColor = GetVisibleRankColor(visibleRank, false);
-		DrawCenteredBoldText(drawList, rankName.c_str(), ImGui::GetColorU32(rankColor), ImGui::GetContentRegionAvail().x);
-		if (!bucketSubtitle.empty())
-		{
-			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + CenteredTextOffsetX(ImGui::GetContentRegionAvail().x, bucketSubtitle.c_str()));
-			ImGui::PushStyleColor(ImGuiCol_Text, g_rankedOverlayTuning.predictionReasonColor);
-			ImGui::TextUnformatted(bucketSubtitle.c_str());
-			ImGui::PopStyleColor();
-		}
-		ImGui::Separator();
-
-		ImGui::BeginChild("ranked_rules_scroll", ImVec2(0.0f, 0.0f), false);
-		const ImVec4 normalText = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-		const ImVec4 mutedText = g_rankedOverlayTuning.predictionReasonColor;
+		const ImVec4 normalText = ImGui::ColorConvertU32ToFloat4(LabUi::Text());
+		const ImVec4 mutedText = ImGui::ColorConvertU32ToFloat4(LabUi::Soft());
 		const ImVec4 thresholdText = GetRankedThresholdColor();
 		const std::string nextRankName = selfInternalRank + 1u < GetKnownRankCount()
 			? FormatRankRulesRankName(selfInternalRank + 1u)
@@ -1872,91 +1995,125 @@ namespace
 		const std::string previousRankName = selfInternalRank > 0u
 			? FormatRankRulesRankName(selfInternalRank - 1u)
 			: std::string();
+		const uint32_t rankUpLp = GetCumulativeRankedLpForRaw(selfInternalRank, rawUpper);
+		const uint32_t rankDownLp = GetCumulativeRankedLpForRaw(selfInternalRank, rawLower);
+		const bool lpRanksDown = selfInternalRank > 19u && !previousRankName.empty();
+		uint32_t demotionMin = 0u;
+		uint32_t demotionMax = 0u;
+		const bool usesDemotion = demotionLimit > 0 &&
+			TryGetQualifiedRankRange(selfInternalRank, RankedLossAddsDemotionCounter, &demotionMin, &demotionMax) &&
+			!previousRankName.empty();
+		uint32_t promotionMin = 0u;
+		uint32_t promotionMax = 0u;
+		const bool usesPromotion = promotionLimit > 0 &&
+			TryGetQualifiedRankRange(selfInternalRank, RankedWinCanTriggerPromotionCounter, &promotionMin, &promotionMax) &&
+			!nextRankName.empty();
 
-		ImGui::PushStyleColor(ImGuiCol_Text, rankColor);
-		DrawBoldText(drawList, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(rankColor), L("Your rank rules").c_str());
-		ImGui::Dummy(ImVec2(ImGui::CalcTextSize(L("Your rank rules").c_str()).x, ImGui::GetTextLineHeight()));
-		ImGui::PopStyleColor();
+		// Header: the rank, big and in its colour, which ranks share its rules, and the two ways
+		// on to another rank.
+		{
+			const ImVec2 start = ImGui::GetCursorScreenPos();
+			const char* otherLabel = L("Other rank").c_str();
+			const char* compareLabel = L("Compare").c_str();
+			const float buttonPad = 42.0f * em;
+			const float otherWidth = ImGui::CalcTextSize(otherLabel).x + buttonPad;
+			const float compareWidth = ImGui::CalcTextSize(compareLabel).x + buttonPad;
+			const float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
 
+			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.6f);
+			const ImVec2 nameSize = ImGui::CalcTextSize(rankName.c_str());
+			DrawBoldText(drawList, start, ImGui::GetColorU32(rankColor), rankName.c_str());
+			ImGui::Dummy(nameSize);
+			ImGui::PopFont();
+			// The subtitle wraps before the buttons.
+			ImGui::PushTextWrapPos(right - otherWidth - compareWidth - 18.0f * em - ImGui::GetWindowPos().x);
+			ImGui::PushStyleColor(ImGuiCol_Text, LabUi::Faint());
+			ImGui::TextWrapped("%s", bucketSubtitle.empty() ? L("This rank has rules of its own.").c_str() : bucketSubtitle.c_str());
+			ImGui::PopStyleColor();
+			ImGui::PopTextWrapPos();
+			const ImVec2 after = ImGui::GetCursorScreenPos();
+			ImGui::SetCursorScreenPos(ImVec2(right - otherWidth - compareWidth - 6.0f * em, start.y + 4.0f * em));
+			if (LabUi::IconTextButton("##rules_other", LabUi::Icon_Grid, otherLabel))
+			{
+				g_rankedRulesDialog.selectorOpenRequested = true;
+				g_rankedRulesDialog.selectorOpenedFromMainMenu = false;
+			}
+			LabUi::ItemTip(L("Check another rank's rules").c_str());
+			ImGui::SameLine(0.0f, 6.0f * em);
+			if (LabUi::IconTextButton("##rules_compare", LabUi::Icon_Swap, compareLabel))
+			{
+				g_rankedRulesDialog.compareInternalRank = selfInternalRank + 1u < GetKnownRankCount()
+					? selfInternalRank + 1u
+					: (selfInternalRank > 0u ? selfInternalRank - 1u : selfInternalRank);
+				g_rankedRulesDialog.compareSelectorOpenRequested = true;
+			}
+			LabUi::ItemTip(L("Compare this with another rank").c_str());
+			ImGui::SetCursorScreenPos(after);
+			ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		}
+
+		ImGui::BeginChild("ranked_rules_scroll", ImVec2(0.0f, 0.0f), false);
+
+		// The numbers at a glance; the sentences below say exactly when each one applies.
+		{
+			const float gap = 6.0f * em;
+			const float width = (ImGui::GetContentRegionAvail().x - gap * 3.0f) / 4.0f;
+			DrawRankRulesStat("up", L("Rank up").c_str(),
+				nextRankName.empty() ? L("top rank") : FormatText(L("above %u LP").c_str(), rankUpLp),
+				nextRankName.empty() ? LabUi::Gold() : LabUi::Good(), width,
+				nextRankName.empty()
+					? L("This is the highest rank covered by the current known rules.").c_str()
+					: FormatText(L("Get above this much LP and you rank up to %s.").c_str(), nextRankName.c_str()).c_str());
+			ImGui::SameLine(0.0f, gap);
+			DrawRankRulesStat("down", L("Rank down").c_str(),
+				lpRanksDown ? FormatText(L("below %u LP").c_str(), rankDownLp) : L("never by LP"),
+				lpRanksDown ? LabUi::Bad() : LabUi::Soft(), width,
+				lpRanksDown
+					? FormatText(L("Fall below this much LP and you rank down to %s.").c_str(), previousRankName.c_str()).c_str()
+					: L("LP losses do not directly rank you down in this rank.").c_str());
+			ImGui::SameLine(0.0f, gap);
+			DrawRankRulesStat("promo", L("Promotion Counter").c_str(),
+				usesPromotion ? FormatText(L("%d points").c_str(), static_cast<int>(promotionLimit)) : L("not used"),
+				usesPromotion ? LabUi::Good() : LabUi::Faint(), width,
+				usesPromotion
+					? L("Wins against some ranks add points; when it fills you rank up, whatever your LP. \"Moving up\" lists which ranks.").c_str()
+					: L("This rank does not use a promotion counter.").c_str());
+			ImGui::SameLine(0.0f, gap);
+			DrawRankRulesStat("demo", L("Demotion Counter").c_str(),
+				usesDemotion ? FormatText(L("%d losses").c_str(), static_cast<int>(demotionLimit)) : L("not used"),
+				usesDemotion ? LabUi::Bad() : LabUi::Faint(), width,
+				usesDemotion
+					? L("Losses against some ranks add 1; when it fills you rank down, whatever your LP. \"Moving down\" lists which ranks.").c_str()
+					: L("This rank does not use a demotion counter.").c_str());
+		}
+		ImGui::Spacing();
+
+		// Moving up: LP, the high-rank gate, the promotion counter.
+		LabUi::BeginCard("##rules_up", 0.0f, 0.0f, -1.0f, false);
+		LabUi::CardTitle(L("Moving up").c_str());
 		if (!nextRankName.empty())
 		{
 			std::vector<RankedRulesTextSpan> spans;
 			AppendTextSpan(spans, std::string(L("If you get above")) + " ", normalText);
-			AppendTextSpan(spans, FormatText("%u LP", GetCumulativeRankedLpForRaw(selfInternalRank, rawUpper)), thresholdText);
+			AppendTextSpan(spans, FormatText("%u LP", rankUpLp), thresholdText);
 			AppendTextSpan(spans, std::string(L(", you'll rank up to")) + " ", normalText);
 			AppendRankNameSpan(spans, selfInternalRank + 1u);
 			AppendTextSpan(spans, ".", normalText);
-			DrawRankRulesBulletSpans(spans);
+			DrawRankRuleItem(spans, RankedRuleMark_Up);
 			if (selfInternalRank >= 35u)
 			{
 				std::vector<RankedRulesTextSpan> gateSpans;
 				AppendTextSpan(gateSpans, std::string(L("At this rank, a win against a lower rank can fill the LP bar, but the rank-up only happens when you beat")) + " ", mutedText);
 				AppendRankNameSpan(gateSpans, selfInternalRank);
 				AppendTextSpan(gateSpans, std::string(" ") + L("or higher."), mutedText);
-				DrawRankRulesBulletSpans(gateSpans);
+				DrawRankRuleItem(gateSpans, RankedRuleMark_Info);
 			}
 		}
 		else
 		{
-			DrawRankRulesBullet(L("This is the highest rank covered by the current known rules.").c_str(), normalText);
+			DrawRankRuleItemText(L("This is the highest rank covered by the current known rules."), normalText, RankedRuleMark_Top);
 		}
-
-		if (selfInternalRank > 19u && !previousRankName.empty())
-		{
-			std::vector<RankedRulesTextSpan> spans;
-			AppendTextSpan(spans, std::string(L("If you get below")) + " ", normalText);
-			AppendTextSpan(spans, FormatText("%u LP", GetCumulativeRankedLpForRaw(selfInternalRank, rawLower)), thresholdText);
-			AppendTextSpan(spans, std::string(L(", you'll rank down to")) + " ", normalText);
-			AppendRankNameSpan(spans, selfInternalRank - 1u);
-			AppendTextSpan(spans, ".", normalText);
-			DrawRankRulesBulletSpans(spans);
-		}
-		else
-		{
-			DrawRankRulesBullet(L("LP losses do not directly rank you down in this rank.").c_str(), mutedText);
-		}
-
-		uint32_t demotionMin = 0u;
-		uint32_t demotionMax = 0u;
-		if (demotionLimit > 0 &&
-			TryGetQualifiedRankRange(selfInternalRank, RankedLossAddsDemotionCounter, &demotionMin, &demotionMax) &&
-			!previousRankName.empty())
-		{
-			std::vector<RankedRulesTextSpan> spans;
-			AppendTextSpan(spans, std::string(L("If you lose against anyone that is from")) + " ", normalText);
-			AppendRankRangeSpans(spans, demotionMin, demotionMax, normalText);
-			AppendTextSpan(spans, std::string(L(", you'll get")) + " ", normalText);
-			AppendTextSpan(spans, L("+1 Demotion Counter").c_str(), mutedText);
-			AppendTextSpan(spans, std::string(L(". At")) + " ", normalText);
-			AppendTextSpan(spans, FormatText("%d", static_cast<int>(demotionLimit)), mutedText);
-			AppendTextSpan(spans, std::string(L(", you'll rank down to")) + " ", normalText);
-			AppendRankNameSpan(spans, selfInternalRank - 1u);
-			AppendTextSpan(spans, ".", normalText);
-			DrawRankRulesBulletSpans(spans);
-
-			uint32_t demotionResetMin = 0u;
-			uint32_t demotionResetMax = 0u;
-			if (TryGetQualifiedRankRange(selfInternalRank, RankedWinResetsDemotionCounter, &demotionResetMin, &demotionResetMax))
-			{
-				std::vector<RankedRulesTextSpan> resetSpans;
-				AppendTextSpan(resetSpans, std::string(L("Your")) + " ", normalText);
-				AppendTextSpan(resetSpans, L("Demotion Counter").c_str(), mutedText);
-				AppendTextSpan(resetSpans, std::string(" ") + L("resets by winning a ranked match against anyone that is from") + " ", normalText);
-				AppendRankRangeSpans(resetSpans, demotionResetMin, demotionResetMax, normalText);
-				AppendTextSpan(resetSpans, ".", normalText);
-				DrawRankRulesBulletSpans(resetSpans);
-			}
-		}
-		else
-		{
-			DrawRankRulesBullet(L("This rank does not use a demotion counter.").c_str(), mutedText);
-		}
-
-		uint32_t promotionMin = 0u;
-		uint32_t promotionMax = 0u;
-		if (promotionLimit > 0 &&
-			TryGetQualifiedRankRange(selfInternalRank, RankedWinCanTriggerPromotionCounter, &promotionMin, &promotionMax) &&
-			!nextRankName.empty())
+		if (usesPromotion)
 		{
 			std::vector<RankedRulesTextSpan> spans;
 			AppendTextSpan(spans, std::string(L("If you win against anyone that is from")) + " ", normalText);
@@ -1968,7 +2125,7 @@ namespace
 			AppendTextSpan(spans, std::string(L(", you'll rank up to")) + " ", normalText);
 			AppendRankNameSpan(spans, selfInternalRank + 1u);
 			AppendTextSpan(spans, ".", normalText);
-			DrawRankRulesBulletSpans(spans);
+			DrawRankRuleItem(spans, RankedRuleMark_Up);
 
 			uint32_t promotionResetMin = 0u;
 			uint32_t promotionResetMax = 0u;
@@ -1980,122 +2137,155 @@ namespace
 				AppendTextSpan(resetSpans, std::string(" ") + L("resets by losing against anyone that is from") + " ", normalText);
 				AppendRankRangeSpans(resetSpans, promotionResetMin, promotionResetMax, normalText);
 				AppendTextSpan(resetSpans, ".", normalText);
-				DrawRankRulesBulletSpans(resetSpans);
+				DrawRankRuleItem(resetSpans, RankedRuleMark_Info);
 			}
 		}
 		else
 		{
-			DrawRankRulesBullet(L("This rank does not use a promotion counter.").c_str(), mutedText);
+			DrawRankRuleItemText(L("This rank does not use a promotion counter."), mutedText, RankedRuleMark_Info);
 		}
-
+		LabUi::EndCard();
 		ImGui::Spacing();
-		ImGui::Separator();
-		ImGui::Spacing();
-		DrawBoldText(drawList, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(rankColor), L("LP table").c_str());
-		ImGui::Dummy(ImVec2(ImGui::CalcTextSize(L("LP table").c_str()).x, ImGui::GetTextLineHeight()));
-		ImGui::TextWrapped("%s", L("This table shows what the game predicts from one match at this rank. Counter notes only appear when that counter can move.").c_str());
 
-		const std::vector<RankedRulesLpTableRow> lpTableRows = BuildRankedRulesLpTableRows(selfInternalRank);
-		const float tableWidth = ImGui::GetContentRegionAvail().x;
-		const float opponentColumnWidth = (std::min)((std::max)(tableWidth * 0.28f, 120.0f), tableWidth * 0.40f);
-		const float outcomeColumnWidth = (std::max)((tableWidth - opponentColumnWidth) * 0.5f, 1.0f);
-		ImGui::Columns(3, "ranked_rules_lp_columns", false);
-		ImGui::SetColumnWidth(0, opponentColumnWidth);
-		ImGui::SetColumnWidth(1, outcomeColumnWidth);
-		ImGui::SetColumnWidth(2, outcomeColumnWidth);
+		// Moving down: LP and the demotion counter.
+		LabUi::BeginCard("##rules_down", 0.0f, 0.0f, -1.0f, false);
+		LabUi::CardTitle(L("Moving down").c_str());
+		if (lpRanksDown)
 		{
-			const float itemSpacingX = ImGui::GetStyle().ItemSpacing.x;
-			const float headerOpponentCellWidth = opponentColumnWidth - itemSpacingX;
-			const float headerOutcomeCellWidth = outcomeColumnWidth - itemSpacingX;
-			const float headerRowHeight = ImGui::GetTextLineHeight() + 8.0f;
-			const float headerStartY = ImGui::GetCursorPosY();
-			DrawRankedRulesCenteredCellText(L("Opponent Rank").c_str(), normalText, headerOpponentCellWidth, headerRowHeight);
-			ImGui::SetCursorPosY(headerStartY);
-			ImGui::NextColumn();
-			DrawRankedRulesCenteredCellText(L("Win").c_str(), g_rankedOverlayTuning.predictionWinColor, headerOutcomeCellWidth, headerRowHeight);
-			ImGui::SetCursorPosY(headerStartY);
-			ImGui::NextColumn();
-			DrawRankedRulesCenteredCellText(L("Loss").c_str(), g_rankedOverlayTuning.predictionLossColor, headerOutcomeCellWidth, headerRowHeight);
-			ImGui::SetCursorPosY(headerStartY + headerRowHeight);
-			ImGui::NextColumn();
+			std::vector<RankedRulesTextSpan> spans;
+			AppendTextSpan(spans, std::string(L("If you get below")) + " ", normalText);
+			AppendTextSpan(spans, FormatText("%u LP", rankDownLp), thresholdText);
+			AppendTextSpan(spans, std::string(L(", you'll rank down to")) + " ", normalText);
+			AppendRankNameSpan(spans, selfInternalRank - 1u);
+			AppendTextSpan(spans, ".", normalText);
+			DrawRankRuleItem(spans, RankedRuleMark_Down);
 		}
-		ImGui::Separator();
-		for (const RankedRulesLpTableRow& row : lpTableRows)
+		else
 		{
-			const uint32_t opponentRank = row.opponentInternalRank;
-			const bool currentRankRow = !row.anyRank && opponentRank == selfInternalRank;
-			const float rowTop = ImGui::GetCursorScreenPos().y - 2.0f;
-			const float rowStartCursorY = ImGui::GetCursorPosY();
-			const float opponentCellWidth = ImGui::GetColumnWidth() - ImGui::GetStyle().ItemSpacing.x;
-			const float winCellWidth = outcomeColumnWidth - ImGui::GetStyle().ItemSpacing.x;
-			const float lossCellWidth = outcomeColumnWidth - ImGui::GetStyle().ItemSpacing.x;
-			const std::vector<RankedRulesTextSpan> winSpans = FormatRankRulesWinCellSpans(selfInternalRank, opponentRank);
-			const std::vector<RankedRulesTextSpan> lossSpans = FormatRankRulesLossCellSpans(selfInternalRank, opponentRank);
-			const float rowHeight = (std::max)(
-				ImGui::GetTextLineHeight(),
-				(std::max)(
-					CalcRankedRulesWrappedSpansHeight(winSpans, winCellWidth),
-					CalcRankedRulesWrappedSpansHeight(lossSpans, lossCellWidth))) + 8.0f;
-			if (row.anyRank)
+			DrawRankRuleItemText(L("LP losses do not directly rank you down in this rank."), mutedText, RankedRuleMark_Info);
+		}
+		if (usesDemotion)
+		{
+			std::vector<RankedRulesTextSpan> spans;
+			AppendTextSpan(spans, std::string(L("If you lose against anyone that is from")) + " ", normalText);
+			AppendRankRangeSpans(spans, demotionMin, demotionMax, normalText);
+			AppendTextSpan(spans, std::string(L(", you'll get")) + " ", normalText);
+			AppendTextSpan(spans, L("+1 Demotion Counter").c_str(), mutedText);
+			AppendTextSpan(spans, std::string(L(". At")) + " ", normalText);
+			AppendTextSpan(spans, FormatText("%d", static_cast<int>(demotionLimit)), mutedText);
+			AppendTextSpan(spans, std::string(L(", you'll rank down to")) + " ", normalText);
+			AppendRankNameSpan(spans, selfInternalRank - 1u);
+			AppendTextSpan(spans, ".", normalText);
+			DrawRankRuleItem(spans, RankedRuleMark_Down);
+
+			uint32_t demotionResetMin = 0u;
+			uint32_t demotionResetMax = 0u;
+			if (TryGetQualifiedRankRange(selfInternalRank, RankedWinResetsDemotionCounter, &demotionResetMin, &demotionResetMax))
 			{
-				DrawRankedRulesCenteredCellText(
-					L("ANY RANK").c_str(),
-					g_rankedOverlayTuning.predictionReasonColor,
-					opponentCellWidth,
-					rowHeight);
-			}
-			else
-			{
-				const ImVec4 opponentRankColor = GetVisibleRankColor(InternalRankToVisibleRank(opponentRank, false), false);
-				DrawRankedRulesCenteredCellText(
-					FormatRankRulesRankName(opponentRank).c_str(),
-					opponentRankColor,
-					opponentCellWidth,
-					rowHeight);
-			}
-			ImGui::SetCursorPosY(rowStartCursorY);
-			ImGui::NextColumn();
-			DrawRankedRulesCenteredCellSpans(winSpans, winCellWidth, rowHeight);
-			ImGui::SetCursorPosY(rowStartCursorY);
-			ImGui::NextColumn();
-			DrawRankedRulesCenteredCellSpans(lossSpans, lossCellWidth, rowHeight);
-			ImGui::SetCursorPosY(rowStartCursorY + rowHeight);
-			ImGui::NextColumn();
-			if (currentRankRow)
-			{
-				const float rowBottom = rowTop + rowHeight + 1.0f;
-				const float rowLeft = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMin().x;
-				const float rowRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
-				drawList->AddRect(
-					ImVec2(rowLeft, rowTop),
-					ImVec2(rowRight, rowBottom),
-					ImGui::GetColorU32(rankColor),
-					2.0f,
-					0,
-					1.5f);
+				std::vector<RankedRulesTextSpan> resetSpans;
+				AppendTextSpan(resetSpans, std::string(L("Your")) + " ", normalText);
+				AppendTextSpan(resetSpans, L("Demotion Counter").c_str(), mutedText);
+				AppendTextSpan(resetSpans, std::string(" ") + L("resets by winning a ranked match against anyone that is from") + " ", normalText);
+				AppendRankRangeSpans(resetSpans, demotionResetMin, demotionResetMax, normalText);
+				AppendTextSpan(resetSpans, ".", normalText);
+				DrawRankRuleItem(resetSpans, RankedRuleMark_Info);
 			}
 		}
-		ImGui::Columns(1);
-
-		ImGui::Spacing();
-		ImGui::Separator();
-		std::vector<RankedRulesTextSpan> reminderSpans;
-		AppendTextSpan(reminderSpans, std::string(L("Remember that not every rank works exactly like this. These are only the rules for")) + " ", normalText);
-		AppendRankNameSpan(reminderSpans, selfInternalRank);
-		AppendTextSpan(reminderSpans, ".", normalText);
-		DrawRankedRulesWrappedSpans(reminderSpans, ImGui::GetContentRegionAvail().x);
-		if (ImGui::Button(L("Check another rank's rules").c_str()))
+		else
 		{
-			g_rankedRulesDialog.selectorOpenRequested = true;
-			g_rankedRulesDialog.selectorOpenedFromMainMenu = false;
+			DrawRankRuleItemText(L("This rank does not use a demotion counter."), mutedText, RankedRuleMark_Info);
 		}
-		ImGui::SameLine();
-		if (ImGui::Button(L("Compare this with another rank").c_str()))
+		LabUi::EndCard();
+		ImGui::Spacing();
+
+		// The LP table: what one match against each rank does, the row of your own rank outlined.
+		LabUi::BeginCard("##rules_lp", 0.0f, 0.0f, -1.0f, false);
+		LabUi::CardTitle(L("LP table").c_str());
+		LabUi::Hint(L("This table shows what the game predicts from one match at this rank. Counter notes only appear when that counter can move.").c_str());
+		ImGui::Spacing();
 		{
-			g_rankedRulesDialog.compareInternalRank = selfInternalRank + 1u < GetKnownRankCount()
-				? selfInternalRank + 1u
-				: (selfInternalRank > 0u ? selfInternalRank - 1u : selfInternalRank);
-			g_rankedRulesDialog.compareSelectorOpenRequested = true;
+			const std::vector<RankedRulesLpTableRow> lpTableRows = BuildRankedRulesLpTableRows(selfInternalRank);
+			const float tableWidth = ImGui::GetContentRegionAvail().x;
+			const float cellPad = 8.0f * em;
+			const float opponentWidth = (std::min)((std::max)(tableWidth * 0.26f, 100.0f * em), tableWidth * 0.40f);
+			const float outcomeWidth = (std::max)((tableWidth - opponentWidth) * 0.5f, 1.0f);
+			const float textWidth = (std::max)(outcomeWidth - cellPad * 2.0f, 1.0f);
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+
+			// Header: faint, the outcomes in their colours.
+			{
+				const ImVec2 p = ImGui::GetCursorScreenPos();
+				const char* opponentLabel = L("Opponent Rank").c_str();
+				const char* winLabel = L("Win").c_str();
+				const char* lossLabel = L("Loss").c_str();
+				draw->AddText(ImVec2(p.x + (opponentWidth - ImGui::CalcTextSize(opponentLabel).x) * 0.5f, p.y), LabUi::Faint(), opponentLabel);
+				draw->AddText(ImVec2(p.x + opponentWidth + (outcomeWidth - ImGui::CalcTextSize(winLabel).x) * 0.5f, p.y),
+					ImGui::GetColorU32(g_rankedOverlayTuning.predictionWinColor), winLabel);
+				draw->AddText(ImVec2(p.x + opponentWidth + outcomeWidth + (outcomeWidth - ImGui::CalcTextSize(lossLabel).x) * 0.5f, p.y),
+					ImGui::GetColorU32(g_rankedOverlayTuning.predictionLossColor), lossLabel);
+				ImGui::Dummy(ImVec2(tableWidth, ImGui::GetTextLineHeight()));
+			}
+
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 2.0f * em));
+			int rowIndex = 0;
+			for (const RankedRulesLpTableRow& row : lpTableRows)
+			{
+				const uint32_t opponentRank = row.opponentInternalRank;
+				const bool currentRankRow = !row.anyRank && opponentRank == selfInternalRank;
+				const std::vector<RankedRulesTextSpan> winSpans = FormatRankRulesWinCellSpans(selfInternalRank, opponentRank);
+				const std::vector<RankedRulesTextSpan> lossSpans = FormatRankRulesLossCellSpans(selfInternalRank, opponentRank);
+				const float tagHeight = CalcRankTagSize("LV1").y;
+				const float rowHeight = (std::max)(tagHeight,
+					(std::max)(CalcRankedRulesWrappedSpansHeight(winSpans, textWidth), CalcRankedRulesWrappedSpansHeight(lossSpans, textWidth)))
+					+ 8.0f * em;
+
+				const ImVec2 p = ImGui::GetCursorScreenPos();
+				ImGui::PushID(rowIndex);
+				ImGui::Dummy(ImVec2(tableWidth, rowHeight));
+				ImGui::PopID();
+				const ImVec2 rowMax(p.x + tableWidth, p.y + rowHeight);
+				if (currentRankRow)
+				{
+					draw->AddRectFilled(p, rowMax, RankedColorU32(rankColor, 0.10f), 5.0f * em);
+					draw->AddRect(p, rowMax, RankedColorU32(rankColor, 0.85f), 5.0f * em, 0, 1.5f * em);
+				}
+				else
+				{
+					draw->AddRectFilled(p, rowMax, (rowIndex % 2) == 0 ? LabUi::Field(0.55f) : LabUi::Field(0.30f), 5.0f * em);
+				}
+
+				if (row.anyRank)
+				{
+					const char* anyRank = L("ANY RANK").c_str();
+					const ImVec2 textSize = ImGui::CalcTextSize(anyRank);
+					draw->AddText(ImVec2(p.x + (opponentWidth - textSize.x) * 0.5f, p.y + (rowHeight - textSize.y) * 0.5f), LabUi::Soft(), anyRank);
+				}
+				else
+				{
+					const std::string opponentName = FormatRankRulesRankName(opponentRank);
+					const ImVec2 tagSize = CalcRankTagSize(opponentName.c_str(), ImGui::CalcTextSize("LV35").x + 16.0f * em);
+					DrawRankTagAt(draw, ImVec2(p.x + (opponentWidth - tagSize.x) * 0.5f, p.y + (rowHeight - tagSize.y) * 0.5f),
+						tagSize, opponentName.c_str(), RankedInternalRankColor(opponentRank), currentRankRow ? 0.35f : 0.12f);
+				}
+				DrawRankedSpansInCell(draw, winSpans, ImVec2(p.x + opponentWidth + cellPad, p.y), textWidth, rowHeight);
+				DrawRankedSpansInCell(draw, lossSpans, ImVec2(p.x + opponentWidth + outcomeWidth + cellPad, p.y), textWidth, rowHeight);
+				if (currentRankRow && ImGui::IsMouseHoveringRect(p, rowMax))
+				{
+					ImGui::SetTooltip("%s", L("A match against your own rank.").c_str());
+				}
+				++rowIndex;
+			}
+			ImGui::PopStyleVar();
+		}
+		LabUi::EndCard();
+		ImGui::Spacing();
+
+		{
+			std::vector<RankedRulesTextSpan> reminderSpans;
+			AppendTextSpan(reminderSpans, std::string(L("Remember that not every rank works exactly like this. These are only the rules for")) + " ", mutedText);
+			AppendRankNameSpan(reminderSpans, selfInternalRank);
+			AppendTextSpan(reminderSpans, ".", mutedText);
+			DrawRankedRulesWrappedSpans(reminderSpans, ImGui::GetContentRegionAvail().x);
 		}
 
 		ImGui::EndChild();
@@ -2184,6 +2374,16 @@ namespace
 		int GetProbesCompleted() const { return m_probesCompleted; }
 		int GetMaxTier() const { return kMaxLegitTier; }
 		uint32_t GetTotalPopulation() const { return m_totalPopulation; }
+		// How far the search is: the share of rank boundaries found so far (0..1).
+		float GetProgress() const
+		{
+			if (m_status == Status::Complete) return 1.0f;
+			if (m_status != Status::Searching) return 0.0f;
+			int known = 0;
+			for (int T = 1; T <= kMaxLegitTier; ++T)
+				if (m_boundaryKnown[T]) ++known;
+			return kMaxLegitTier > 0 ? static_cast<float>(known) / static_cast<float>(kMaxLegitTier) : 0.0f;
+		}
 		const std::vector<PlayerLeaderboardEntry>& GetProbeEntries() const { return m_probeEntries; }
 
 		bool GetRankPopulationStats(uint32_t visibleRank, uint32_t* outCount, float* outPercent, bool* outLoading) const
@@ -2964,116 +3164,273 @@ namespace
 			g_rankedDistributionSearch.Tick(globalHandle, entryCount);
 		}
 
-		ImGui::SetNextWindowSize(ImVec2(460.0f, 560.0f), ImGuiCond_FirstUseEver);
+		LabUi::Scope look;
+		const float em = LabUi::Em();
+		ImGui::SetNextWindowSize(ImVec2(500.0f * em, 640.0f * em), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f * em, 260.0f * em), ImVec2(100000.0f, 100000.0f));
+		ImGui::SetNextWindowBgAlpha(0.97f);
 		if (!ImGui::Begin(L("Ranked ladder###RankedLadder").c_str(), &g_showRankedLadderWindow, ImGuiWindowFlags_NoCollapse))
 		{
 			ImGui::End();
 			return;
 		}
 
-		// Distribution search status header
+		const auto distStatus = g_rankedDistributionSearch.GetStatus();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const double time = ImGui::GetTime();
+
+		// Who is on the ladder: the player count once it is known, the scan while it runs.
+		LabUi::BeginCard("##ladder_status");
 		{
-			const auto distStatus = g_rankedDistributionSearch.GetStatus();
-			if (distStatus == RankedDistributionSearch::Status::Searching)
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float iconSide = 30.0f * em;
+			draw->AddRectFilled(p, ImVec2(p.x + iconSide, p.y + iconSide), LabUi::Field(), 6.0f * em);
+			LabUi::DrawIcon(draw, LabUi::Icon_People, ImVec2(p.x + iconSide * 0.5f, p.y + iconSide * 0.5f), 18.0f * em,
+				distStatus == RankedDistributionSearch::Status::Complete ? LabUi::Accent() : LabUi::Soft());
+			ImGui::SetCursorScreenPos(ImVec2(p.x + iconSide + 10.0f * em, p.y - 1.0f * em));
+			ImGui::BeginGroup();
+			if (distStatus == RankedDistributionSearch::Status::Complete)
 			{
-				char probeInfo[64] = {};
-				std::snprintf(probeInfo, sizeof(probeInfo), L("Scanning... %d probes fired").c_str(),
-					g_rankedDistributionSearch.GetProbesFired());
-				ImGui::TextUnformatted(probeInfo);
+				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.35f);
+				ImGui::TextUnformatted(FormatRankedCount(g_rankedDistributionSearch.GetTotalPopulation()).c_str());
+				ImGui::PopFont();
+				ImGui::SameLine(0.0f, 6.0f * em);
+				ImGui::AlignTextToFramePadding();
+				ImGui::TextDisabled("%s", L("ranked players").c_str());
 			}
-			else if (distStatus == RankedDistributionSearch::Status::Complete)
+			else if (distStatus == RankedDistributionSearch::Status::Searching)
 			{
-				char totalInfo[64] = {};
-				std::snprintf(totalInfo, sizeof(totalInfo), L("Total ranked players: %u  |  Samples: %u").c_str(),
-					g_rankedDistributionSearch.GetTotalPopulation(),
-					static_cast<unsigned int>(g_rankedDistributionSearch.GetProbeEntries().size()));
-				ImGui::TextUnformatted(totalInfo);
+				ImGui::TextUnformatted(L("Counting the players on each rank...").c_str());
+				ImGui::TextDisabled(L("Scanning... %d probes fired").c_str(), g_rankedDistributionSearch.GetProbesFired());
 			}
 			else if (distStatus == RankedDistributionSearch::Status::Failed)
 			{
+				ImGui::PushStyleColor(ImGuiCol_Text, LabUi::Bad());
 				ImGui::TextUnformatted(L("Distribution search failed.").c_str());
+				ImGui::PopStyleColor();
+				ImGui::TextDisabled("%s", L("The LP of each rank below is still right; only the player counts are missing.").c_str());
 			}
 			else
 			{
 				ImGui::TextUnformatted(!globalHandle ? L("Waiting for leaderboard handle...").c_str() : L("Opening ladder begins scan.").c_str());
+				ImGui::TextDisabled("%s", L("Player counts come from Steam's ranked leaderboard.").c_str());
+			}
+			ImGui::EndGroup();
+			LabUi::ItemTip(L("Players are counted from the global ranked leaderboard (RANK_ALL), one rank at a time. It takes a few seconds the first time the ladder is opened.").c_str());
+
+			if (distStatus == RankedDistributionSearch::Status::Complete)
+			{
+				const std::string samples = FormatText(L("%u samples").c_str(),
+					static_cast<unsigned int>(g_rankedDistributionSearch.GetProbeEntries().size()));
+				LabUi::SameLineRight(ImGui::CalcTextSize(samples.c_str()).x);
+				ImGui::AlignTextToFramePadding();
+				ImGui::TextDisabled("%s", samples.c_str());
+				LabUi::ItemTip(L("Leaderboard entries read to find where each rank starts and ends.").c_str());
+			}
+
+			// While scanning: a bar that fills as the ranks get counted.
+			if (distStatus == RankedDistributionSearch::Status::Searching)
+			{
+				ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+				const ImVec2 b = ImGui::GetCursorScreenPos();
+				const float w = ImGui::GetContentRegionAvail().x;
+				const float h = 5.0f * em;
+				draw->AddRectFilled(b, ImVec2(b.x + w, b.y + h), LabUi::Field(), h * 0.5f);
+				const float done = g_rankedDistributionSearch.GetProgress();
+				if (done > 0.0f)
+				{
+					draw->AddRectFilled(b, ImVec2(b.x + w * done, b.y + h), LabUi::Accent(), h * 0.5f);
+				}
+				// A soft glint running along the bar so it reads as working even between steps.
+				const float glint = static_cast<float>(std::fmod(time * 0.6, 1.0));
+				const float gx = b.x + w * glint;
+				draw->AddRectFilled(ImVec2((std::max)(b.x, gx - 30.0f * em), b.y), ImVec2((std::min)(b.x + w, gx), b.y + h), LabUi::Text(0.18f), h * 0.5f);
+				ImGui::Dummy(ImVec2(w, h));
 			}
 		}
+		LabUi::EndCard();
+		ImGui::Spacing();
 
-		const ImGuiTableFlags ladderTableFlags =
-			ImGuiTableFlags_Resizable |
-			ImGuiTableFlags_BordersInnerV |
-			ImGuiTableFlags_BordersInnerH |
-			ImGuiTableFlags_RowBg;
-		if (!ImGui::BeginTable("ranked_ladder_columns", 4, ladderTableFlags))
+		// Column layout, shared by the header and the rows.
+		const float stripe = 4.0f * em;
+		const float rankX = stripe + 8.0f * em;
+		const float tagWidth = ImGui::CalcTextSize("Kisshin").x + 16.0f * em;
+		const float lpX = rankX + tagWidth + 14.0f * em;
+		const float lpWidth = (std::max)(ImGui::CalcTextSize("000000 LP").x,
+			(std::max)(ImGui::CalcTextSize(L("Starts at").c_str()).x, ImGui::CalcTextSize(L("Next rank at").c_str()).x)) + 14.0f * em;
+		const float nextX = lpX + lpWidth;
+		const float popX = nextX + lpWidth;
+
 		{
-			ImGui::End();
-			return;
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float lineHeight = ImGui::GetTextLineHeight();
+			struct Header { float x; const char* label; const char* tip; };
+			const Header headers[] = {
+				{ rankX, L("Rank").c_str(), L("Click a rank to see its rules.").c_str() },
+				{ lpX, L("Starts at").c_str(), L("Total LP at which this rank starts.").c_str() },
+				{ nextX, L("Next rank at").c_str(), L("Total LP at which the next rank starts.").c_str() },
+				{ popX, L("Players").c_str(), L("Players at this rank on the ranked leaderboard, and their share of everyone ranked.").c_str() },
+			};
+			for (const Header& header : headers)
+			{
+				ImGui::SetCursorScreenPos(ImVec2(p.x + header.x, p.y));
+				ImGui::TextDisabled("%s", header.label);
+				LabUi::ItemTip(header.tip);
+			}
+			ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + lineHeight + 4.0f * em));
 		}
-		ImGui::TableSetupColumn(L("Rank").c_str());
-		ImGui::TableSetupColumn(L("LP").c_str());
-		ImGui::TableSetupColumn(L("Next").c_str());
-		ImGui::TableSetupColumn(L("Players").c_str());
-		ImGui::TableHeadersRow();
 
-		ImGui::TableNextRow();
-		ImGui::TableSetColumnIndex(0);
-		ImGui::TextUnformatted("AUTH");
-		ImGui::PushStyleColor(ImGuiCol_Text, GetRankedThresholdColor());
-		ImGui::TableSetColumnIndex(1);
-		ImGui::TextUnformatted("0 LP");
-		ImGui::TableSetColumnIndex(2);
-		ImGui::TextUnformatted("LV1");
-		ImGui::TableSetColumnIndex(3);
-		ImGui::TextUnformatted(L("Ignored").c_str());
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+		ImGui::BeginChild("ranked_ladder_rows", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
 		ImGui::PopStyleColor();
+		ImDrawList* rowDraw = ImGui::GetWindowDrawList();
 
 		constexpr uint32_t rankCount = static_cast<uint32_t>(sizeof(kRankedLpBoundsTable) / sizeof(kRankedLpBoundsTable[0]));
+		// Bars are scaled to the second biggest rank: LV1 holds about half of everyone (every new
+		// player), and scaled to it every other bar would be a sliver. The one above is drawn full,
+		// with a break in it.
+		float maxPercent = 0.0f;
+		float secondPercent = 0.0f;
 		for (uint32_t internalRank = 0; internalRank < rankCount; ++internalRank)
 		{
-			const uint32_t visibleRank = internalRank + 1u;
-			const std::string rankLabel = FormatVisibleRankLabel(visibleRank, false);
-			const ImVec4 rankColor = GetVisibleRankColor(visibleRank, false);
-			const uint32_t requiredLp = GetCumulativeRankedLpBase(internalRank);
-			const uint32_t nextLp = requiredLp + GetRankedLpSpan(internalRank);
-
-			ImGui::TableNextRow();
-			ImGui::TableSetColumnIndex(0);
-			ImGui::PushStyleColor(ImGuiCol_Text, rankColor);
-			ImGui::TextUnformatted(rankLabel.c_str());
-			ImGui::PopStyleColor();
-
-			char lpBuffer[32] = {};
-			std::snprintf(lpBuffer, sizeof(lpBuffer), "%u LP", static_cast<unsigned int>(requiredLp));
-			ImGui::TableSetColumnIndex(1);
-			ImGui::PushStyleColor(ImGuiCol_Text, GetRankedThresholdColor());
-			ImGui::TextUnformatted(lpBuffer);
-
-			char nextBuffer[32] = {};
-			std::snprintf(nextBuffer, sizeof(nextBuffer), "%u LP", static_cast<unsigned int>(nextLp));
-			ImGui::TableSetColumnIndex(2);
-			ImGui::TextUnformatted(nextBuffer);
-			ImGui::PopStyleColor();
-
-			ImGui::TableSetColumnIndex(3);
-
-			uint32_t populationCount = 0u;
-			float populationPercent = 0.0f;
-			bool populationLoading = false;
-			if (g_rankedDistributionSearch.GetRankPopulationStats(visibleRank, &populationCount, &populationPercent, &populationLoading))
+			uint32_t count = 0u;
+			float percent = 0.0f;
+			bool loading = false;
+			if (g_rankedDistributionSearch.GetRankPopulationStats(internalRank + 1u, &count, &percent, &loading))
 			{
-				char percentBuffer[32] = {};
-				std::snprintf(percentBuffer, sizeof(percentBuffer), "%u (%.2f%%)",
-					static_cast<unsigned int>(populationCount),
-					populationPercent);
-				ImGui::TextUnformatted(percentBuffer);
+				if (percent > maxPercent)
+				{
+					secondPercent = maxPercent;
+					maxPercent = percent;
+				}
+				else
+				{
+					secondPercent = (std::max)(secondPercent, percent);
+				}
+			}
+		}
+		const float barScale = secondPercent > 0.0f ? secondPercent : maxPercent;
+
+		const float rowHeight = ImGui::GetTextLineHeight() + 12.0f * em;
+		const float tagHeight = CalcRankTagSize("LV1").y;
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 2.0f * em));
+		// Row -1 is AUTH (no rank yet), then every rank from LV1 up.
+		for (int row = -1; row < static_cast<int>(rankCount); ++row)
+		{
+			const bool auth = row < 0;
+			const uint32_t internalRank = auth ? 0u : static_cast<uint32_t>(row);
+			const uint32_t visibleRank = auth ? 0u : internalRank + 1u;
+			const std::string rankLabel = FormatVisibleRankLabel(visibleRank, auth);
+			const ImVec4 rankColor = GetVisibleRankColor(visibleRank, auth);
+			const uint32_t requiredLp = auth ? 0u : GetCumulativeRankedLpBase(internalRank);
+			const uint32_t nextLp = auth ? 0u : requiredLp + GetRankedLpSpan(internalRank);
+
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float width = ImGui::GetContentRegionAvail().x;
+			ImGui::PushID(row);
+			const bool clicked = ImGui::InvisibleButton("##ladder_row", ImVec2(width, rowHeight)) && !auth;
+			const bool hovered = ImGui::IsItemHovered();
+			ImGui::PopID();
+			const ImVec2 rowEnd(p.x + width, p.y + rowHeight);
+			rowDraw->AddRectFilled(p, rowEnd, hovered && !auth ? LabUi::RowHover() : LabUi::Row(row % 2 == 0 ? 0.80f : 0.55f), 5.0f * em);
+			rowDraw->AddRectFilled(p, ImVec2(p.x + stripe, rowEnd.y), RankedColorU32(rankColor, 0.85f), 5.0f * em, ImDrawFlags_RoundCornersLeft);
+
+			const ImVec2 tagSize = CalcRankTagSize(rankLabel.c_str(), tagWidth);
+			DrawRankTagAt(rowDraw, ImVec2(p.x + rankX, p.y + (rowHeight - tagHeight) * 0.5f), tagSize, rankLabel.c_str(), rankColor,
+				hovered && !auth ? 0.30f : 0.12f);
+
+			const float textY = p.y + (rowHeight - ImGui::GetTextLineHeight()) * 0.5f;
+			const ImU32 lpColour = ImGui::GetColorU32(GetRankedThresholdColor());
+			rowDraw->AddText(ImVec2(p.x + lpX, textY), lpColour, FormatText("%u LP", requiredLp).c_str());
+			if (auth)
+			{
+				rowDraw->AddText(ImVec2(p.x + nextX, textY), lpColour, "LV1");
 			}
 			else
 			{
-				ImGui::TextUnformatted(populationLoading ? L("Loading").c_str() : "--");
+				rowDraw->AddText(ImVec2(p.x + nextX, textY), lpColour, FormatText("%u LP", nextLp).c_str());
+			}
+
+			// Players: a bar of the rank's share (against the biggest rank), the count and the share.
+			const float barX = p.x + popX;
+			const float barWidth = (std::max)(30.0f * em, (std::min)(90.0f * em, rowEnd.x - barX - 120.0f * em));
+			const float barHeight = 6.0f * em;
+			const float barY = p.y + (rowHeight - barHeight) * 0.5f;
+			uint32_t populationCount = 0u;
+			float populationPercent = 0.0f;
+			bool populationLoading = false;
+			const bool haveCount = !auth && g_rankedDistributionSearch.GetRankPopulationStats(visibleRank, &populationCount, &populationPercent, &populationLoading);
+			if (auth)
+			{
+				rowDraw->AddText(ImVec2(barX, textY), LabUi::Faint(), L("Ignored").c_str());
+			}
+			else
+			{
+				rowDraw->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + barWidth, barY + barHeight), LabUi::Field(), barHeight * 0.5f);
+				if (haveCount)
+				{
+					const bool capped = barScale > 0.0f && populationPercent > barScale;
+					const float fill = barScale > 0.0f ? (std::min)(1.0f, populationPercent / barScale) : 0.0f;
+					if (populationCount > 0u)
+					{
+						rowDraw->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + (std::max)(barHeight, barWidth * fill), barY + barHeight),
+							RankedColorU32(rankColor, 0.80f), barHeight * 0.5f);
+					}
+					if (capped)
+					{
+						// The break: a gap of the row's colour across the bar.
+						const float bx = barX + barWidth * 0.72f;
+						const ImU32 gapColour = LabUi::Panel();
+						rowDraw->AddQuadFilled(ImVec2(bx, barY + barHeight + 1.0f * em), ImVec2(bx + 2.0f * em, barY - 1.0f * em),
+							ImVec2(bx + 5.0f * em, barY - 1.0f * em), ImVec2(bx + 3.0f * em, barY + barHeight + 1.0f * em), gapColour);
+					}
+					const std::string countText = FormatRankedCount(populationCount);
+					const float countX = barX + barWidth + 10.0f * em;
+					rowDraw->AddText(ImVec2(countX, textY), populationCount > 0u ? LabUi::Text() : LabUi::Faint(), countText.c_str());
+					rowDraw->AddText(ImVec2(countX + ImGui::CalcTextSize(countText.c_str()).x + 6.0f * em, textY), LabUi::Faint(),
+						FormatText("%.2f%%", populationPercent).c_str());
+				}
+				else if (populationLoading)
+				{
+					// A pulse through the empty bar, row after row, while the counts come in.
+					const float phase = static_cast<float>(std::fmod(time * 1.2 - row * 0.05, 1.0));
+					const float pulse = 0.5f + 0.5f * std::sin(phase * 6.2831853f);
+					rowDraw->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + barWidth, barY + barHeight), LabUi::Soft(0.10f + 0.15f * pulse), barHeight * 0.5f);
+					rowDraw->AddText(ImVec2(barX + barWidth + 10.0f * em, textY), LabUi::Faint(), L("Loading").c_str());
+				}
+				else
+				{
+					rowDraw->AddText(ImVec2(barX + barWidth + 10.0f * em, textY), LabUi::Faint(), "--");
+				}
+			}
+
+			if (hovered)
+			{
+				if (auth)
+				{
+					ImGui::SetTooltip("%s", L("Not ranked yet. AUTH players are not counted in the ladder.").c_str());
+				}
+				else
+				{
+					ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+					ImGui::BeginTooltip();
+					ImGui::TextColored(rankColor, "%s", rankLabel.c_str());
+					ImGui::TextUnformatted(FormatText(L("From %u LP to %u LP").c_str(), requiredLp, nextLp).c_str());
+					if (haveCount)
+					{
+						ImGui::TextUnformatted(FormatText(L("%s players (%.2f%%)").c_str(), FormatRankedCount(populationCount).c_str(), populationPercent).c_str());
+					}
+					ImGui::TextDisabled("%s", L("Click to see this rank's rules.").c_str());
+					ImGui::EndTooltip();
+				}
+			}
+			if (clicked)
+			{
+				OpenRankedRulesDialogForRank(internalRank);
 			}
 		}
-
-		ImGui::EndTable();
+		ImGui::PopStyleVar();
+		ImGui::EndChild();
 		ImGui::End();
 	}
 
@@ -5175,97 +5532,7 @@ namespace
 			static_cast<unsigned int>(opponentCharacterId));
 	}
 
-	void DrawRankedPredictionOutcomeColumn(
-		const char* title,
-		const ImVec4& titleColor,
-		const RankedPredictionOutcome& outcome,
-		float width,
-		float height)
-	{
-		ImGui::BeginChild(title, ImVec2(width, height), false);
-		ImDrawList* const drawList = ImGui::GetWindowDrawList();
-		ImGui::PushStyleColor(ImGuiCol_Text, titleColor);
-		DrawCenteredBoldText(drawList, title, ImGui::GetColorU32(titleColor), ImGui::GetContentRegionAvail().x);
-		ImGui::PopStyleColor();
 
-		char mainText[64] = {};
-		ImVec4 mainColor = titleColor;
-		switch (outcome.kind)
-		{
-		case RankedPredictionResultKind::LpDelta:
-			std::snprintf(mainText, sizeof(mainText), L("%+d LP").c_str(), outcome.lpDelta);
-			mainColor = outcome.lpDelta >= 0 ? g_rankedOverlayTuning.lpGainColor : g_rankedOverlayTuning.lpLossColor;
-			break;
-		case RankedPredictionResultKind::RankUp:
-			std::snprintf(mainText, sizeof(mainText), "%s", L("RANK UP").c_str());
-			mainColor = g_rankedOverlayTuning.predictionRankUpColor;
-			break;
-		case RankedPredictionResultKind::RankDown:
-			std::snprintf(mainText, sizeof(mainText), "%s", L("RANK DOWN").c_str());
-			mainColor = g_rankedOverlayTuning.predictionRankDownColor;
-			break;
-		case RankedPredictionResultKind::Nothing:
-			std::snprintf(mainText, sizeof(mainText), "%s", L("Nothing.").c_str());
-			mainColor = g_rankedOverlayTuning.predictionNothingColor;
-			break;
-		default:
-			std::snprintf(mainText, sizeof(mainText), "%s", L("Unknown").c_str());
-			mainColor = g_rankedOverlayTuning.predictionNothingColor;
-			break;
-		}
-
-		ImGui::PushStyleColor(ImGuiCol_Text, mainColor);
-		ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 2.7f);
-		DrawCenteredBoldText(drawList, mainText, ImGui::GetColorU32(mainColor), ImGui::GetContentRegionAvail().x);
-		ImGui::PopFont();
-		ImGui::PopStyleColor();
-
-		if (outcome.promotionCounterDelta != 0 || outcome.demotionCounterDelta != 0)
-		{
-			ImGui::PushStyleColor(ImGuiCol_Text, g_rankedOverlayTuning.predictionReasonColor);
-			ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 0.82f);
-			if (outcome.promotionCounterDelta != 0)
-			{
-				char counterText[64] = {};
-				std::snprintf(
-					counterText,
-					sizeof(counterText),
-					L("%+d Promotion Counter").c_str(),
-					outcome.promotionCounterDelta);
-				ImGui::SetCursorPosX(ImGui::GetCursorPosX() + CenteredTextOffsetX(ImGui::GetContentRegionAvail().x, counterText));
-				ImGui::TextUnformatted(counterText);
-			}
-			if (outcome.demotionCounterDelta != 0)
-			{
-				char counterText[64] = {};
-				std::snprintf(
-					counterText,
-					sizeof(counterText),
-					L("%+d Demotion Counter").c_str(),
-					outcome.demotionCounterDelta);
-				ImGui::SetCursorPosX(ImGui::GetCursorPosX() + CenteredTextOffsetX(ImGui::GetContentRegionAvail().x, counterText));
-				ImGui::TextUnformatted(counterText);
-			}
-			ImGui::PopFont();
-			ImGui::PopStyleColor();
-		}
-
-		if (outcome.reason && outcome.reason[0] != '\0')
-		{
-			const float wrapWidth = ImGui::GetContentRegionAvail().x;
-			const std::string reasonText = L(outcome.reason);
-			const float reasonHeight = CalcCenteredWrappedTextHeight(reasonText.c_str(), wrapWidth);
-			const float bottomY = height - reasonHeight;
-			if (bottomY > ImGui::GetCursorPosY())
-			{
-				ImGui::SetCursorPosY(bottomY);
-			}
-			ImGui::PushStyleColor(ImGuiCol_Text, g_rankedOverlayTuning.predictionReasonColor);
-			DrawCenteredWrappedText(reasonText.c_str(), wrapWidth);
-			ImGui::PopStyleColor();
-		}
-		ImGui::EndChild();
-	}
 
 	void AppendByteMatches(
 		char* out,
@@ -5371,6 +5638,8 @@ namespace
 			memberBuf);
 	}
 
+	bool DrawRankedPredictionWindowFor(const RankedProgressDisplayState& self, const RankedOpponentInfo& opponent);
+
 	void DrawRankedPredictionWindow(
 		const RankedProgressDisplayState& self,
 		int gameState,
@@ -5382,6 +5651,20 @@ namespace
 		bool sawState58ThisVictoryCycle,
 		bool forceOpponentRankRefresh)
 	{
+		if (g_devPredictionRank != 0u)
+		{
+			// Developer preview: a made-up opponent of the rank asked for.
+			RankedOpponentInfo fake{};
+			fake.valid = true;
+			fake.displayName = "Opponent";
+			fake.visibleRank = g_devPredictionRank;
+			fake.internalRank = VisibleRankToInternalRank(g_devPredictionRank);
+			if (IsRankedDisplayReadyForOverlay(self))
+			{
+				DrawRankedPredictionWindowFor(self, fake);
+			}
+			return;
+		}
 		static uint64_t s_lastPredictionOpponentSteamId = 0;
 		static uint32_t s_lastPredictionOpponentCharacterId = kInvalidRankedCharacterId;
 		static double s_lastPredictionOpponentSeenAt = -30.0;
@@ -5487,86 +5770,162 @@ namespace
 			LogRankedPredictionVisibility("data_unavailable", gameState, networkState, victoryStep, rankedEntryActive, inMatch, rankedRematchScreen, sawState58ThisVictoryCycle, opponentSteamId, opponentCharacterId);
 			return;
 		}
+		if (!DrawRankedPredictionWindowFor(self, opponent))
+		{
+			LogRankedPredictionVisibility("prediction_unknown", gameState, networkState, victoryStep, rankedEntryActive, inMatch, rankedRematchScreen, sawState58ThisVictoryCycle, opponentSteamId, opponentCharacterId);
+		}
+	}
+
+	// The window itself: what a win and a loss against this opponent would do. False (and
+	// nothing drawn) when either outcome cannot be worked out.
+	// One outcome's card: "If you win" / "If you lose" in its colour, the result big, the
+	// counters it moves, and why (faint). Measure first, draw with the taller card's height.
+	struct PredictionCardText
+	{
+		std::string main;
+		ImVec4 mainColor;
+		std::vector<std::string> counters;
+		std::string reason;
+	};
+
+	PredictionCardText DescribeRankedPrediction(const RankedPredictionOutcome& outcome)
+	{
+		PredictionCardText text;
+		switch (outcome.kind)
+		{
+		case RankedPredictionResultKind::LpDelta:
+			text.main = FormatText(L("%+d LP").c_str(), outcome.lpDelta);
+			text.mainColor = outcome.lpDelta >= 0 ? g_rankedOverlayTuning.lpGainColor : g_rankedOverlayTuning.lpLossColor;
+			break;
+		case RankedPredictionResultKind::RankUp:
+			text.main = L("RANK UP");
+			text.mainColor = g_rankedOverlayTuning.predictionRankUpColor;
+			break;
+		case RankedPredictionResultKind::RankDown:
+			text.main = L("RANK DOWN");
+			text.mainColor = g_rankedOverlayTuning.predictionRankDownColor;
+			break;
+		case RankedPredictionResultKind::Nothing:
+			text.main = L("Nothing.");
+			text.mainColor = g_rankedOverlayTuning.predictionNothingColor;
+			break;
+		default:
+			text.main = L("Unknown");
+			text.mainColor = g_rankedOverlayTuning.predictionNothingColor;
+			break;
+		}
+		if (outcome.promotionCounterDelta != 0)
+			text.counters.push_back(FormatText(L("%+d Promotion Counter").c_str(), outcome.promotionCounterDelta));
+		if (outcome.demotionCounterDelta != 0)
+			text.counters.push_back(FormatText(L("%+d Demotion Counter").c_str(), outcome.demotionCounterDelta));
+		if (outcome.reason && outcome.reason[0] != '\0')
+			text.reason = L(outcome.reason);
+		return text;
+	}
+
+	constexpr float kPredictionBigFont = 2.1f;
+
+	float MeasureRankedPredictionCard(const PredictionCardText& text, float innerWidth)
+	{
+		const float em = LabUi::Em();
+		float h = ImGui::GetTextLineHeight() + 2.0f * em;
+		ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * kPredictionBigFont);
+		h += ImGui::GetTextLineHeight();
+		ImGui::PopFont();
+		h += static_cast<float>(text.counters.size()) * (ImGui::GetTextLineHeight() + 2.0f * em);
+		if (!text.reason.empty())
+			h += 4.0f * em + ImGui::CalcTextSize(text.reason.c_str(), nullptr, false, innerWidth).y;
+		return h + 2.0f * em;   // a little air under the last line
+	}
+
+	void DrawRankedPredictionCard(const char* id, const char* title, ImU32 titleColor, const PredictionCardText& text, float width, float height)
+	{
+		const float em = LabUi::Em();
+		LabUi::BeginCard(id, width, height);
+		ImDrawList* const draw = ImGui::GetWindowDrawList();
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(titleColor));
+		ImGui::TextUnformatted(title);
+		ImGui::PopStyleColor();
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em - ImGui::GetStyle().ItemSpacing.y));
+		ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * kPredictionBigFont);
+		DrawBoldText(draw, ImGui::GetCursorScreenPos(), ImGui::ColorConvertFloat4ToU32(text.mainColor), text.main.c_str());
+		ImGui::Dummy(ImVec2(1.0f, ImGui::GetTextLineHeight() - ImGui::GetStyle().ItemSpacing.y));
+		ImGui::PopFont();
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * em, 2.0f * em));
+		for (const std::string& counter : text.counters)
+		{
+			ImGui::TextColored(g_rankedOverlayTuning.predictionReasonColor, "%s", counter.c_str());
+		}
+		ImGui::PopStyleVar();
+		if (!text.reason.empty())
+		{
+			ImGui::Dummy(ImVec2(1.0f, 4.0f * em - ImGui::GetStyle().ItemSpacing.y));
+			LabUi::Hint(text.reason.c_str());
+		}
+		LabUi::EndCard();
+	}
+
+	bool DrawRankedPredictionWindowFor(const RankedProgressDisplayState& self, const RankedOpponentInfo& opponent)
+	{
+		const RankedPredictionOutcome win = PredictRankedWin(self, opponent.internalRank);
+		const RankedPredictionOutcome loss = PredictRankedLoss(self, opponent.internalRank);
+		if (win.kind == RankedPredictionResultKind::Unknown || loss.kind == RankedPredictionResultKind::Unknown)
+		{
+			return false;
+		}
 
 		static bool s_rankedPredictionWindowOpen = true;
 		s_rankedPredictionWindowOpen = true;
+		const float em = LabUi::Em();
+		// Compact, over the ranked screens: a fixed width, the height of its two cards.
 		ImGui::SetNextWindowPos(ImVec2(360.0f, 150.0f), ImGuiCond_FirstUseEver);
-		ImGui::SetNextWindowSize(ImVec2(520.0f, 196.0f), ImGuiCond_FirstUseEver);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(0.0f, 0.0f));
-		if (!ImGui::Begin(L("Ranked Prediction###RankedPredictionOverlay").c_str(), &s_rankedPredictionWindowOpen, ImGuiWindowFlags_NoCollapse))
+		ImGui::SetNextWindowSize(ImVec2(380.0f * em, 0.0f), ImGuiCond_Always);
+		ImGui::SetNextWindowBgAlpha(0.95f);
+		if (ImGui::Begin(L("Ranked Prediction###RankedPredictionOverlay").c_str(), &s_rankedPredictionWindowOpen, ImGuiWindowFlags_NoCollapse))
 		{
-			ImGui::End();
-			ImGui::PopStyleVar();
-			if (!s_rankedPredictionWindowOpen)
-			{
-				Settings::settingsIni.showRankedPrediction = false;
-				Settings::changeSetting("ShowRankedPrediction", "0");
-			}
-			return;
+			LabUi::Scope look;
+			ImDrawList* const drawList = ImGui::GetWindowDrawList();
+
+			// Against whom: their name, then their rank in its colour.
+			const std::string opponentName = opponent.displayName.empty() ? L("Opponent") : opponent.displayName;
+			const std::string opponentRank = FormatVisibleRankLabel(opponent.visibleRank, false);
+			const std::string against = L("Against");
+			ImGui::TextDisabled("%s", against.c_str());
+			ImGui::SameLine(0.0f, 6.0f * em);
+			const ImVec2 namePos = ImGui::GetCursorScreenPos();
+			const float rankW = ImGui::CalcTextSize(opponentRank.c_str()).x;
+			const float nameRight = namePos.x + ImGui::GetContentRegionAvail().x - rankW - 10.0f * em;
+			LabUi::TextEllipsis(drawList, namePos, nameRight, opponentName.c_str(), LabUi::Text());
+			const float nameW = (std::min)(ImGui::CalcTextSize(opponentName.c_str()).x, nameRight - namePos.x);
+			DrawBoldText(drawList, ImVec2(namePos.x + nameW + 8.0f * em, namePos.y),
+				ImGui::ColorConvertFloat4ToU32(GetVisibleRankColor(opponent.visibleRank, false)), opponentRank.c_str());
+			ImGui::Dummy(ImVec2(nameW + 8.0f * em + rankW + 2.0f, ImGui::GetTextLineHeight()));
+			ImGui::Dummy(ImVec2(1.0f, 1.0f * em));
+
+			// If you win | If you lose, side by side, the same height.
+			const float gap = 8.0f * em;
+			const float cardW = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+			const float pad = 10.0f * em;
+			const PredictionCardText winText = DescribeRankedPrediction(win);
+			const PredictionCardText lossText = DescribeRankedPrediction(loss);
+			const float cardH = (std::max)(MeasureRankedPredictionCard(winText, cardW - pad * 2.0f),
+				MeasureRankedPredictionCard(lossText, cardW - pad * 2.0f)) + pad * 2.0f;
+			DrawRankedPredictionCard("##pred_win", L("If you win").c_str(), LabUi::Good(), winText, cardW, cardH);
+			ImGui::SameLine(0.0f, gap);
+			DrawRankedPredictionCard("##pred_loss", L("If you lose").c_str(), LabUi::Bad(), lossText, cardW, cardH);
 		}
-
-		const std::string opponentName = opponent.displayName.empty() ? L("Opponent") : opponent.displayName;
-		const std::string opponentRank = FormatVisibleRankLabel(opponent.visibleRank, false);
-		const ImVec4 opponentRankColor = GetVisibleRankColor(opponent.visibleRank, false);
-		ImDrawList* const drawList = ImGui::GetWindowDrawList();
-		const float headerWidth = ImGui::GetContentRegionAvail().x;
-		const std::string headerPrefix = opponentName + " ";
-		const float headerTextWidth = ImGui::CalcTextSize(headerPrefix.c_str()).x + ImGui::CalcTextSize(opponentRank.c_str()).x;
-		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (headerTextWidth < headerWidth ? (headerWidth - headerTextWidth) * 0.5f : 0.0f));
-		ImGui::TextUnformatted(headerPrefix.c_str());
-		ImGui::SameLine(0.0f, 0.0f);
-		DrawBoldText(drawList, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(opponentRankColor), opponentRank.c_str());
-		ImGui::Dummy(ImVec2((std::min)(ImGui::CalcTextSize(opponentRank.c_str()).x + 2.0f, ImGui::GetContentRegionAvail().x), ImGui::GetTextLineHeight()));
-		ImGui::Separator();
-
-		RankedPredictionOutcome win{};
-		RankedPredictionOutcome loss{};
-		win = PredictRankedWin(self, opponent.internalRank);
-		loss = PredictRankedLoss(self, opponent.internalRank);
-		if (win.kind == RankedPredictionResultKind::Unknown || loss.kind == RankedPredictionResultKind::Unknown)
-		{
-			ImGui::End();
-			ImGui::PopStyleVar();
-			if (!s_rankedPredictionWindowOpen)
-			{
-				Settings::settingsIni.showRankedPrediction = false;
-				Settings::changeSetting("ShowRankedPrediction", "0");
-			}
-			LogRankedPredictionVisibility("prediction_unknown", gameState, networkState, victoryStep, rankedEntryActive, inMatch, rankedRematchScreen, sawState58ThisVictoryCycle, opponentSteamId, opponentCharacterId);
-			return;
-		}
-
-		const ImGuiStyle& style = ImGui::GetStyle();
-		const float separatorWidth = 1.0f;
-		const float contentWidth = ImGui::GetContentRegionAvail().x;
-		const float columnHeight = ImGui::GetContentRegionAvail().y;
-		const float columnWidth = (std::max)((contentWidth - separatorWidth - style.ItemSpacing.x * 2.0f) * 0.5f, 1.0f);
-		const ImVec2 separatorStart = ImVec2(
-			ImGui::GetCursorScreenPos().x + columnWidth + style.ItemSpacing.x,
-			ImGui::GetCursorScreenPos().y);
-		DrawRankedPredictionOutcomeColumn(L("Win").c_str(), g_rankedOverlayTuning.predictionWinColor, win, columnWidth, columnHeight);
-		ImGui::SameLine();
-		drawList->AddLine(
-			separatorStart,
-			ImVec2(separatorStart.x, separatorStart.y + columnHeight),
-			ImGui::GetColorU32(ImGuiCol_Separator));
-		ImGui::Dummy(ImVec2(separatorWidth, columnHeight));
-		ImGui::SameLine();
-		DrawRankedPredictionOutcomeColumn(L("Loss").c_str(), g_rankedOverlayTuning.predictionLossColor, loss, columnWidth, columnHeight);
 		ImGui::End();
-		ImGui::PopStyleVar();
 		if (!s_rankedPredictionWindowOpen)
 		{
 			Settings::settingsIni.showRankedPrediction = false;
 			Settings::changeSetting("ShowRankedPrediction", "0");
 		}
+		return true;
 	}
 }
 
-
-void DrawRankedMatchesMainMenuSection()
+void OpenRankedFromMainMenu(uint32_t actions)
 {
-	const uint32_t actions = RankedUi::DrawMainMenuSection();
 	if ((actions & RankedUi::RankedMainMenuAction_OpenLadder) != 0u)
 	{
 		g_showRankedLadderWindow = true;
@@ -5589,6 +5948,21 @@ void DrawRankedMatchesMainMenuSection()
 	{
 		WindowManager::GetInstance().GetWindowContainer()->GetWindow(WindowType_RankHistory)->Open();
 	}
+}
+
+bool IsRankedLadderWindowOpen()
+{
+	return g_showRankedLadderWindow;
+}
+
+void CloseRankedLadderWindow()
+{
+	g_showRankedLadderWindow = false;
+}
+
+bool IsRankedRulesPickerOpen()
+{
+	return g_rankedRulesDialog.selectorOpenRequested;
 }
 
 bool IsRankedOverlayRuntimeReady()
@@ -5679,11 +6053,11 @@ namespace
 	void DrawRankedProgressBar(ImDrawList* drawList, const ImVec2& barPos, const ImVec2& barSize,
 		const RankedProgressDisplayState& display, const ImVec4& rankColor, float windowAlpha)
 	{
-		const float rounding = 5.0f;
+		const float rounding = 6.0f * LabUi::Em();
 		const ImVec2 barEnd(barPos.x + barSize.x, barPos.y + barSize.y);
 
 		// Track: a slightly darker inset so the fill reads as sitting inside it.
-		drawList->AddRectFilled(barPos, barEnd, ImGui::ColorConvertFloat4ToU32(ImVec4(0.12f, 0.13f, 0.15f, 0.96f * windowAlpha)), rounding);
+		drawList->AddRectFilled(barPos, barEnd, LabUi::Field(windowAlpha), rounding);
 		{
 			const int vtxStart = drawList->VtxBuffer.Size;
 			drawList->AddRectFilled(barPos, ImVec2(barEnd.x, barPos.y + barSize.y * 0.45f), IM_COL32_BLACK, rounding, ImDrawFlags_RoundCornersTop);
@@ -5721,7 +6095,7 @@ namespace
 			}
 		}
 
-		drawList->AddRect(barPos, barEnd, ImGui::ColorConvertFloat4ToU32(ImVec4(0.36f, 0.37f, 0.41f, windowAlpha)), rounding, ImDrawFlags_RoundCornersAll, 1.0f);
+		drawList->AddRect(barPos, barEnd, LabUi::Line(windowAlpha), rounding, ImDrawFlags_RoundCornersAll, 1.0f);
 
 		// LP into the rank on the filled side, LP still to go on the empty side.
 		if (display.isUnranked || display.nextThreshold <= display.lowerThreshold)
@@ -5842,6 +6216,28 @@ namespace
 
 void DrawRankedProgressOverlayStandalone()
 {
+	static bool s_devCommands = false;
+	if (!s_devCommands && TestLink::Active())
+	{
+		s_devCommands = true;
+		TestLink::RegisterCommand("dev.rankprog", [](const std::string& a) {
+			int id = -1, rank = 0, percent = 50, promotion = -1, demotion = -1;
+			sscanf_s(a.c_str(), "%d %d %d %d %d", &id, &rank, &percent, &promotion, &demotion);
+			g_devFakeRank = rank > 0 ? static_cast<uint32_t>(rank) : 0u;
+			g_devFakePercent = percent;
+			g_devFakePromotion = promotion;
+			g_devFakeDemotion = demotion;
+			g_manualRankedProgressOpen = id >= 0;
+			g_manualRankedProgressCharacterId = id >= 0 ? static_cast<uint32_t>(id) : kInvalidRankedCharacterId;
+			if (id >= 0) g_lastRankedOverlayCharacterId = static_cast<uint32_t>(id);
+		});
+		TestLink::RegisterCommand("dev.rankpredict", [](const std::string& a) { g_devPredictionRank = static_cast<uint32_t>(atoi(a.c_str())); });
+		TestLink::RegisterCommand("dev.steamuploads", [](const std::string& a) {
+			g_devUploadsMode = atoi(a.c_str());
+			if (g_devUploadsMode > 0) RequestSteamUploadsDialog();
+		});
+	}
+
 	LoadRankedProgressTopRowOptions();
 
 	if (!Settings::settingsIni.showRankedProgress && !g_manualRankedProgressOpen)
@@ -6038,17 +6434,51 @@ void DrawRankedProgressOverlayStandalone()
 		}
 	}
 
+	if (g_devFakeRank != 0u && baseDisplay.valid)
+	{
+		// Developer preview (dev.rankprog <id> <rank> <percent>): pretend to be at that rank.
+		uint32_t lower = 0, upper = 0;
+		int16_t promotionLimit = 0, demotionLimit = 0;
+		if (TryGetRankedLpBounds(VisibleRankToInternalRank(g_devFakeRank), &lower, &upper, &promotionLimit, &demotionLimit))
+		{
+			baseDisplay.isUnranked = false;
+			baseDisplay.thresholdKnown = true;
+			baseDisplay.visibleRank = g_devFakeRank;
+			baseDisplay.lowerThreshold = lower;
+			baseDisplay.nextThreshold = upper;
+			baseDisplay.currentLp = lower + static_cast<uint32_t>((upper - lower) * (g_devFakePercent / 100.0));
+			baseDisplay.progress = ComputeRankedLpProgress(baseDisplay.currentLp, lower, upper);
+			// The rank's real counter limits; the counters as given, or a fifth of the way.
+			baseDisplay.promotionCounterLimit = promotionLimit > 0 ? static_cast<uint32_t>(promotionLimit) : 0u;
+			baseDisplay.promotionCounter = (std::min)(baseDisplay.promotionCounterLimit,
+				g_devFakePromotion >= 0 ? static_cast<uint32_t>(g_devFakePromotion) : baseDisplay.promotionCounterLimit / 5u);
+			baseDisplay.demotionCounterLimit = demotionLimit > 0 ? static_cast<uint32_t>(demotionLimit) : 0u;
+			baseDisplay.demotionCounter = (std::min)(baseDisplay.demotionCounterLimit,
+				g_devFakeDemotion >= 0 ? static_cast<uint32_t>(g_devFakeDemotion) : 2u);
+		}
+	}
 	if (!IsRankedDisplayValidForOverlay(baseDisplay))
 	{
 		DrawRankedGlobalDialogs();
 		return;
 	}
 
+	// Over the match: the theme's own window colour (not a hard-coded near-black), a width the
+	// player can drag, and exactly the height of its rows (measured on the last frame).
+	static float s_rankedProgressContentHeight = 0.0f;
+	const float em = LabUi::Em();
 	ImGui::SetNextWindowPos(ImVec2(360.0f, 20.0f), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowSizeConstraints(ImVec2(640.0f, 108.0f), ImVec2(10000.0f, 180.0f));
+	ImGui::SetNextWindowSize(ImVec2(520.0f * em, 0.0f), ImGuiCond_FirstUseEver);
+	if (s_rankedProgressContentHeight > 0.0f)
+	{
+		ImGui::SetNextWindowSizeConstraints(ImVec2(380.0f * em, s_rankedProgressContentHeight), ImVec2(10000.0f, s_rankedProgressContentHeight));
+	}
+	else
+	{
+		ImGui::SetNextWindowSizeConstraints(ImVec2(380.0f * em, 0.0f), ImVec2(10000.0f, FLT_MAX));
+	}
 	const float windowAlpha = showUploadCard ? uploadOverlayAlpha : 1.0f;
-	const ImVec4 windowBgColor = ImVec4(0.06f, 0.06f, 0.08f, 0.92f * windowAlpha);
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, windowBgColor);
+	ImGui::SetNextWindowBgAlpha(0.95f);
 	ImGui::PushStyleVar(ImGuiStyleVar_Alpha, windowAlpha);
 	static bool s_rankedProgressWindowOpen = true;
 	s_rankedProgressWindowOpen = true;
@@ -6057,7 +6487,6 @@ void DrawRankedProgressOverlayStandalone()
 	{
 		ImGui::End();
 		ImGui::PopStyleVar();
-		ImGui::PopStyleColor();
 		if (!s_rankedProgressWindowOpen)
 		{
 			Settings::settingsIni.showRankedProgress = false;
@@ -6067,10 +6496,16 @@ void DrawRankedProgressOverlayStandalone()
 		DrawRankedGlobalDialogs();
 		return;
 	}
+	Seasonal::WindowBack();   // no-ops unless a seasonal look is on
+	// The look's style stack has to be back where it was before ImGui::End.
+	std::unique_ptr<LabUi::Scope> look;
+	look.reset(new LabUi::Scope());
 
-	ImGui::SetWindowSize(ImVec2(g_rankedOverlayTuning.overlayWidth, 118.0f), ImGuiCond_FirstUseEver);
-	if (ImGui::BeginPopupContextWindow("ranked_progress_context", ImGuiPopupFlags_MouseButtonRight))
+	// Right-click anywhere on the overlay (or its "..." button): open the other ranked windows,
+	// and pick what the top line shows.
+	auto drawProgressMenu = [&]()
 	{
+		ImGui::TextDisabled("%s", L("Open").c_str());
 		if (ImGui::MenuItem(L("Ranked leaderboard").c_str()))
 		{
 			WindowManager::GetInstance().GetWindowContainer()->GetWindow(WindowType_RankedLeaderboard)->Open();
@@ -6092,6 +6527,7 @@ void DrawRankedProgressOverlayStandalone()
 			RequestSteamUploadsDialog();
 		}
 		ImGui::Separator();
+		ImGui::TextDisabled("%s", L("Show on the top line").c_str());
 		if (ImGui::MenuItem(L("Show matches").c_str(), nullptr, g_rankedProgressTopRowOptions.showMatches))
 		{
 			const bool value = !g_rankedProgressTopRowOptions.showMatches;
@@ -6128,6 +6564,10 @@ void DrawRankedProgressOverlayStandalone()
 			g_rankedProgressTopRowOptions.showGlobalLeaderboardPlacement = value;
 			SaveRankedProgressTopRowOption("RankedProgressShowGlobalLeaderboardPlacement", value, &Settings::settingsIni.rankedProgressShowGlobalLeaderboardPlacement);
 		}
+	};
+	if (ImGui::BeginPopupContextWindow("ranked_progress_context", ImGuiPopupFlags_MouseButtonRight))
+	{
+		drawProgressMenu();
 		ImGui::EndPopup();
 	}
 
@@ -6142,9 +6582,10 @@ void DrawRankedProgressOverlayStandalone()
 	BuildAnimatedDisplayState(baseDisplay, &renderedDisplay, &renderedDelta, &deltaAlpha, &animationPhase);
 	if (!IsRankedDisplayValidForOverlay(renderedDisplay))
 	{
+		look.reset();
+		Seasonal::WindowFront();
 		ImGui::End();
 		ImGui::PopStyleVar();
-		ImGui::PopStyleColor();
 		if (!s_rankedProgressWindowOpen)
 		{
 			Settings::settingsIni.showRankedProgress = false;
@@ -6173,9 +6614,7 @@ void DrawRankedProgressOverlayStandalone()
 	const std::string characterName = getCharacterNameByIndexA(static_cast<int>(renderedDisplay.characterId));
 	const std::string rankLabel = FormatVisibleRankLabel(renderedDisplay.visibleRank, renderedDisplay.isUnranked);
 	const ImVec4 rankColor = GetVisibleRankColor(renderedDisplay.visibleRank, renderedDisplay.isUnranked);
-	const ImU32 rankColorU32 = ImGui::ColorConvertFloat4ToU32(
-		ImVec4(rankColor.x, rankColor.y, rankColor.z, rankColor.w * windowAlpha));
-	const ImVec2 startPos = ImGui::GetCursorScreenPos();
+	const ImU32 rankColorU32 = ImGui::ColorConvertFloat4ToU32(ImVec4(rankColor.x, rankColor.y, rankColor.z, rankColor.w * windowAlpha));
 	ImDrawList* const drawList = ImGui::GetWindowDrawList();
 	const uint32_t matches = hasStatsSnapshot ? statsSnapshot.totalPoints : 0u;
 	const uint32_t wins = hasStatsSnapshot ? statsSnapshot.earnedPoints : 0u;
@@ -6184,65 +6623,33 @@ void DrawRankedProgressOverlayStandalone()
 		: 0.0;
 	const uint32_t losses = matches > wins ? (matches - wins) : 0u;
 
-	std::string prefixText = characterName;
-	prefixText += " (";
-	const ImVec2 prefixSize = ImGui::CalcTextSize(prefixText.c_str());
-	const ImVec2 rankSize = ImGui::CalcTextSize(rankLabel.c_str());
-	const ImVec2 suffixSize = ImGui::CalcTextSize(")");
-	ImGui::TextUnformatted(prefixText.c_str());
-	DrawBoldText(drawList, ImVec2(startPos.x + prefixSize.x, startPos.y), rankColorU32, rankLabel.c_str());
-	drawList->AddText(ImVec2(startPos.x + prefixSize.x + rankSize.x + 1.0f, startPos.y),
-		ImGui::GetColorU32(ImGuiCol_Text), ")");
-	std::ostringstream statsText;
-	std::vector<std::string> recordParts;
+	// ---- Top line: character, the rank as a badge in its colour, the chosen stats (faint),
+	// and the menu button on the right.
+	std::vector<std::string> statParts;
 	if (g_rankedProgressTopRowOptions.showMatches)
 	{
-		std::ostringstream part;
-		part << static_cast<unsigned int>(matches) << " " << L("Matches");
-		recordParts.push_back(part.str());
+		statParts.push_back(std::to_string(matches) + " " + L("Matches"));
 	}
 	if (g_rankedProgressTopRowOptions.showWins)
 	{
-		std::ostringstream part;
-		part << static_cast<unsigned int>(wins) << " " << L("Wins");
-		recordParts.push_back(part.str());
+		statParts.push_back(std::to_string(wins) + " " + L("Wins"));
 	}
 	if (g_rankedProgressTopRowOptions.showLosses)
 	{
-		std::ostringstream part;
-		part << static_cast<unsigned int>(losses) << " " << L("Losses");
-		recordParts.push_back(part.str());
+		statParts.push_back(std::to_string(losses) + " " + L("Losses"));
 	}
-	if (!recordParts.empty())
+	if (g_rankedProgressTopRowOptions.showWinrate)
 	{
-		statsText << " - ";
-		for (size_t i = 0; i < recordParts.size(); ++i)
-		{
-			if (i != 0)
-			{
-				statsText << ", ";
-			}
-			statsText << recordParts[i];
-		}
-		if (g_rankedProgressTopRowOptions.showWinrate)
-		{
-			statsText << " (" << std::fixed;
-			statsText.precision(2);
-			statsText << winRatePercent << "%)";
-		}
-	}
-	else if (g_rankedProgressTopRowOptions.showWinrate)
-	{
-		statsText << " - " << std::fixed;
-		statsText.precision(2);
-		statsText << winRatePercent << "%";
+		char rate[32];
+		std::snprintf(rate, sizeof(rate), "%.2f%%", winRatePercent);
+		statParts.push_back(rate);
 	}
 	if (g_rankedProgressTopRowOptions.showCharacterLeaderboardPlacement)
 	{
 		int characterPlacement = 0;
 		if (g_rankedLeaderboardTracker.GetCharacterPlacement(renderedDisplay.characterId, &characterPlacement))
 		{
-			statsText << " - #" << characterPlacement << " " << L("in") << " " << characterName << " " << L("Leaderboard");
+			statParts.push_back("#" + FormatLpThousands(static_cast<uint32_t>(characterPlacement)) + " " + L("in") + " " + characterName);
 		}
 	}
 	if (g_rankedProgressTopRowOptions.showGlobalLeaderboardPlacement)
@@ -6250,21 +6657,62 @@ void DrawRankedProgressOverlayStandalone()
 		int globalPlacement = 0;
 		if (g_rankedLeaderboardTracker.GetGlobalPlacement(&globalPlacement))
 		{
-			statsText << " - #" << globalPlacement << " " << L("in Global Leaderboard");
+			statParts.push_back("#" + FormatLpThousands(static_cast<uint32_t>(globalPlacement)) + " " + L("global"));
 		}
 	}
+	std::string statsString;
+	for (size_t i = 0; i < statParts.size(); ++i)
+	{
+		statsString += (i ? "  \xC2\xB7  " : "") + statParts[i];
+	}
 
-	const std::string statsString = statsText.str();
-	const ImVec2 statsSize = ImGui::CalcTextSize(statsString.c_str());
-	drawList->AddText(ImVec2(startPos.x + prefixSize.x + rankSize.x + suffixSize.x + 4.0f, startPos.y),
-		ImGui::GetColorU32(ImGuiCol_Text), statsString.c_str());
-	ImGui::Dummy(ImVec2(prefixSize.x + rankSize.x + suffixSize.x + statsSize.x + 8.0f, ImGui::GetTextLineHeight()));
+	const float lineH = ImGui::GetTextLineHeight();
+	const float rowH = ImGui::GetFrameHeight();
+	const float contentW = ImGui::GetContentRegionAvail().x;
+	const ImVec2 topLeft = ImGui::GetCursorScreenPos();
+	const float textY = topLeft.y + (rowH - lineH) * 0.5f;
+	float x = topLeft.x;
+	drawList->AddText(ImVec2(x, textY), LabUi::Text(windowAlpha), characterName.c_str());
+	x += ImGui::CalcTextSize(characterName.c_str()).x + 8.0f * em;
+	{
+		// The rank as a pill outlined in its colour.
+		const ImVec2 size = ImGui::CalcTextSize(rankLabel.c_str());
+		const ImVec2 a(x, textY - 2.0f * em);
+		const ImVec2 b(x + size.x + 14.0f * em, textY + lineH + 2.0f * em);
+		drawList->AddRectFilled(a, b, LabUi::Field(windowAlpha), (b.y - a.y) * 0.5f);
+		drawList->AddRect(a, b, ImGui::ColorConvertFloat4ToU32(ImVec4(rankColor.x, rankColor.y, rankColor.z, 0.85f * windowAlpha)), (b.y - a.y) * 0.5f, 0, 1.2f);
+		DrawBoldText(drawList, ImVec2(x + 7.0f * em, textY), rankColorU32, rankLabel.c_str());
+		x = b.x + 10.0f * em;
+	}
+	const float moreSide = rowH;
+	const float statsRight = topLeft.x + contentW - moreSide - 8.0f * em;
+	if (!statsString.empty() && x < statsRight)
+	{
+		LabUi::TextEllipsis(drawList, ImVec2(x, textY), statsRight, statsString.c_str(), LabUi::Soft(windowAlpha));
+	}
+	ImGui::Dummy(ImVec2(contentW - moreSide - 4.0f * em, rowH));
+	if (!statsString.empty() && ImGui::IsItemHovered())
+	{
+		LabUi::ItemTip(statsString.c_str());
+	}
+	ImGui::SameLine(0.0f, 0.0f);
+	ImGui::SetCursorScreenPos(ImVec2(topLeft.x + contentW - moreSide, topLeft.y));
+	if (LabUi::IconButton("##rp_more", LabUi::Icon_More, moreSide, LabUi::Soft(windowAlpha), L("Ranked windows and what the top line shows (or right-click the overlay)").c_str(), false))
+	{
+		ImGui::OpenPopup("##rp_more_menu");
+	}
+	if (ImGui::BeginPopup("##rp_more_menu"))
+	{
+		drawProgressMenu();
+		ImGui::EndPopup();
+	}
+	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-	const float availableBarWidth = ImGui::GetContentRegionAvail().x;
-	const float barWidth = availableBarWidth > 320.0f ? availableBarWidth : 320.0f;
+	// ---- The bar: LP into the rank on the fill, LP still to go on the rest.
+	const float barWidth = (std::max)(ImGui::GetContentRegionAvail().x, 200.0f * em);
 	const ImVec2 barPos = ImGui::GetCursorScreenPos();
 	// Tall enough for the LP text that sits inside it.
-	const float barHeight = (std::max)(g_rankedOverlayTuning.barHeight, ImGui::GetTextLineHeight() + 6.0f);
+	const float barHeight = (std::max)(g_rankedOverlayTuning.barHeight * em, lineH + 6.0f * em);
 	const ImVec2 barSize(barWidth, barHeight);
 	DrawRankedProgressBar(drawList, barPos, barSize, renderedDisplay, rankColor, windowAlpha);
 	ImGui::InvisibleButton("##ranked_progress_bar", barSize);
@@ -6278,113 +6726,153 @@ void DrawRankedProgressOverlayStandalone()
 	{
 		ImGui::GetIO().MouseDrawCursor = true;
 	}
-	ImGui::Dummy(ImVec2(1.0f, 6.0f));
 
-	const float availableRowWidth = ImGui::GetContentRegionAvail().x;
-	const float fullWidth = availableRowWidth > 1.0f ? availableRowWidth : 1.0f;
-	const float thirdWidth = fullWidth / 3.0f;
-	char leftBuffer[64] = {};
-	char rightBuffer[64] = {};
-	std::snprintf(leftBuffer, sizeof(leftBuffer), "%s LP", FormatLpThousands(renderedDisplay.currentLp).c_str());
-	std::snprintf(rightBuffer, sizeof(rightBuffer), "%s LP", FormatLpThousands(renderedDisplay.nextThreshold).c_str());
-	ImGui::TextUnformatted(leftBuffer);
+	// ---- Under the bar: total LP left, the last change in the middle, the next rank's
+	// threshold right; then the demotion / promotion counters as pips.
+	const float fullWidth = (std::max)(ImGui::GetContentRegionAvail().x, 1.0f);
+	const ImVec2 underPos = ImGui::GetCursorScreenPos();
+	const std::string leftText = FormatLpThousands(renderedDisplay.currentLp) + " LP";
+	const std::string rightText = FormatLpThousands(renderedDisplay.nextThreshold) + " LP";
+	drawList->AddText(underPos, LabUi::Soft(windowAlpha), leftText.c_str());
 	if (std::abs(renderedDelta) > 0 && deltaAlpha > 0.0f)
 	{
 		char deltaBuffer[32] = {};
 		std::snprintf(deltaBuffer, sizeof(deltaBuffer), "%+d", renderedDelta);
-		ImVec4 deltaColor = renderedDelta >= 0
-			? ImVec4(g_rankedOverlayTuning.lpGainColor.x, g_rankedOverlayTuning.lpGainColor.y, g_rankedOverlayTuning.lpGainColor.z, deltaAlpha)
-			: ImVec4(g_rankedOverlayTuning.lpLossColor.x, g_rankedOverlayTuning.lpLossColor.y, g_rankedOverlayTuning.lpLossColor.z, deltaAlpha);
+		const ImVec4& base = renderedDelta >= 0 ? g_rankedOverlayTuning.lpGainColor : g_rankedOverlayTuning.lpLossColor;
+		const ImU32 deltaColor = ImGui::ColorConvertFloat4ToU32(ImVec4(base.x, base.y, base.z, deltaAlpha * windowAlpha));
 		const float deltaWidth = ImGui::CalcTextSize(deltaBuffer).x;
-		const float centeredDeltaOffset = (fullWidth - deltaWidth) * 0.5f;
-		ImGui::SameLine(centeredDeltaOffset > thirdWidth ? centeredDeltaOffset : thirdWidth);
-		ImGui::PushStyleColor(ImGuiCol_Text, deltaColor);
-		DrawBoldText(drawList, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(deltaColor), deltaBuffer);
-		ImGui::Dummy(ImVec2(deltaWidth + 2.0f, ImGui::GetTextLineHeight()));
-		ImGui::PopStyleColor();
+		DrawBoldText(drawList, ImVec2(underPos.x + (fullWidth - deltaWidth) * 0.5f, underPos.y), deltaColor, deltaBuffer);
 	}
-	const float rightTextOffset = fullWidth - ImGui::CalcTextSize(rightBuffer).x;
-	ImGui::SameLine(rightTextOffset > (thirdWidth * 2.0f) ? rightTextOffset : (thirdWidth * 2.0f));
-	ImGui::PushStyleColor(ImGuiCol_Text, GetRankedThresholdColor());
-	ImGui::TextUnformatted(rightBuffer);
-	ImGui::PopStyleColor();
+	const float rightWidth = ImGui::CalcTextSize(rightText.c_str()).x;
+	drawList->AddText(ImVec2(underPos.x + fullWidth - rightWidth, underPos.y), ImGui::GetColorU32(GetRankedThresholdColor()), rightText.c_str());
+	ImGui::Dummy(ImVec2(fullWidth, lineH));
+	LabUi::ItemTip(L("Your total LP, and the LP the next rank starts at.").c_str());
 
 	const bool showPromotionCounter = renderedDisplay.promotionCounterLimit > 0u;
 	const bool showDemotionCounter = renderedDisplay.demotionCounterLimit > 0u;
 	if (showPromotionCounter || showDemotionCounter)
 	{
-		char demotionBuffer[64] = {};
-		char demotionDeltaBuffer[32] = {};
-		char promotionBuffer[64] = {};
-		char promotionDeltaBuffer[32] = {};
-		if (showDemotionCounter)
+		// "Demotion" and its pips on the left, "Promotion", a bar and "1,372 / 7,168" on the
+		// right; a fading change beside each when a match just moved it. Hover for the numbers.
+		// Pips only for a counter of a few discrete steps (demotion: one per loss, 5 at most); a
+		// counter that counts up to thousands (promotion: 3,072-20,480) is a continuous bar with
+		// its numbers - as pips, any value past 10 drew every pip filled (Kam 2026-12-17).
+		const ImVec2 counterPos = ImGui::GetCursorScreenPos();
+		constexpr uint32_t kMaxPips = 10u;
+		const float pip = 3.5f * em;
+		const float pipGap = 10.0f * em;
+		auto pipsWidth = [&](uint32_t limit)
 		{
-			std::snprintf(
-				demotionBuffer,
-				sizeof(demotionBuffer),
-				L("Demotion %u/%u").c_str(),
-				static_cast<unsigned int>(renderedDisplay.demotionCounter),
-				static_cast<unsigned int>(renderedDisplay.demotionCounterLimit));
-		}
-		if (showPromotionCounter)
+			const uint32_t shown = (std::min)(limit, kMaxPips);
+			return shown == 0 ? 0.0f : (shown - 1) * pipGap + pip * 2.0f;
+		};
+		auto drawPips = [&](float startX, uint32_t value, uint32_t limit, ImU32 on)
 		{
-			std::snprintf(
-				promotionBuffer,
-				sizeof(promotionBuffer),
-				L("Promotion %u/%u").c_str(),
-				static_cast<unsigned int>(renderedDisplay.promotionCounter),
-				static_cast<unsigned int>(renderedDisplay.promotionCounterLimit));
-		}
-
+			const uint32_t shown = (std::min)(limit, kMaxPips);
+			for (uint32_t i = 0; i < shown; ++i)
+			{
+				const ImVec2 c(startX + pip + i * pipGap, counterPos.y + lineH * 0.5f);
+				if (i < value)
+					drawList->AddCircleFilled(c, pip, on, 12);
+				else
+					drawList->AddCircle(c, pip, LabUi::Faint(windowAlpha), 12, 1.2f);
+			}
+			return pipsWidth(limit);
+		};
+		// A slim rounded bar, filled value/limit of the way.
+		auto drawCounterBar = [&](float startX, float width, uint32_t value, uint32_t limit, ImU32 on)
+		{
+			const float h = 6.0f * em;
+			const ImVec2 a(startX, counterPos.y + (lineH - h) * 0.5f);
+			const ImVec2 b(startX + width, a.y + h);
+			drawList->AddRectFilled(a, b, LabUi::Field(windowAlpha), h * 0.5f);
+			const float fraction = limit > 0u ? (std::min)(1.0f, static_cast<float>(value) / static_cast<float>(limit)) : 0.0f;
+			if (fraction > 0.0f)
+			{
+				// At least a round dot, so a small value still shows.
+				const float fillW = (std::max)(h, width * fraction);
+				drawList->AddRectFilled(a, ImVec2(a.x + fillW, b.y), on, h * 0.5f);
+			}
+		};
+		float leftEnd = counterPos.x;
 		if (showDemotionCounter)
 		{
 			const bool nextLossMayDemote = renderedDisplay.demotionCounter + 1u >= renderedDisplay.demotionCounterLimit;
-			ImGui::PushStyleColor(
-				ImGuiCol_Text,
-				nextLossMayDemote ? g_rankedOverlayTuning.lpLossColor : GetRankedThresholdColor());
-			ImGui::TextUnformatted(demotionBuffer);
-			ImGui::PopStyleColor();
+			const std::string label = L("Demotion");
+			drawList->AddText(counterPos, nextLossMayDemote ? ImGui::GetColorU32(g_rankedOverlayTuning.lpLossColor) : LabUi::Faint(windowAlpha), label.c_str());
+			const float pipsX = counterPos.x + ImGui::CalcTextSize(label.c_str()).x + 6.0f * em;
+			const ImU32 lossColour = ImGui::GetColorU32(g_rankedOverlayTuning.lpLossColor);
+			float pipsW = 0.0f;
+			if (renderedDisplay.demotionCounterLimit <= kMaxPips)
+			{
+				pipsW = drawPips(pipsX, renderedDisplay.demotionCounter, renderedDisplay.demotionCounterLimit, lossColour);
+			}
+			else
+			{
+				const std::string numbers = FormatLpThousands(renderedDisplay.demotionCounter) + " / " + FormatLpThousands(renderedDisplay.demotionCounterLimit);
+				const float barW = 60.0f * em;
+				drawCounterBar(pipsX, barW, renderedDisplay.demotionCounter, renderedDisplay.demotionCounterLimit, lossColour);
+				drawList->AddText(ImVec2(pipsX + barW + 6.0f * em, counterPos.y), LabUi::Soft(windowAlpha), numbers.c_str());
+				pipsW = barW + 6.0f * em + ImGui::CalcTextSize(numbers.c_str()).x;
+			}
 			if (demotionDelta != 0 && demotionDeltaAlpha > 0.0f)
 			{
-				std::snprintf(demotionDeltaBuffer, sizeof(demotionDeltaBuffer), "%+d", demotionDelta);
-				ImVec4 demotionDeltaColor = demotionDelta > 0
-					? ImVec4(g_rankedOverlayTuning.lpLossColor.x, g_rankedOverlayTuning.lpLossColor.y, g_rankedOverlayTuning.lpLossColor.z, demotionDeltaAlpha)
-					: ImVec4(g_rankedOverlayTuning.lpGainColor.x, g_rankedOverlayTuning.lpGainColor.y, g_rankedOverlayTuning.lpGainColor.z, demotionDeltaAlpha);
-				ImGui::SameLine();
-				DrawBoldText(drawList, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(demotionDeltaColor), demotionDeltaBuffer);
-				ImGui::Dummy(ImVec2(ImGui::CalcTextSize(demotionDeltaBuffer).x + 2.0f, ImGui::GetTextLineHeight()));
+				char buffer[32] = {};
+				std::snprintf(buffer, sizeof(buffer), "%+d", demotionDelta);
+				const ImVec4& base = demotionDelta > 0 ? g_rankedOverlayTuning.lpLossColor : g_rankedOverlayTuning.lpGainColor;
+				DrawBoldText(drawList, ImVec2(pipsX + pipsW + 6.0f * em, counterPos.y),
+					ImGui::ColorConvertFloat4ToU32(ImVec4(base.x, base.y, base.z, demotionDeltaAlpha * windowAlpha)), buffer);
 			}
+			ImGui::SetCursorScreenPos(counterPos);
+			ImGui::InvisibleButton("##rp_demotion", ImVec2(pipsX + pipsW - counterPos.x, lineH));
+			LabUi::ItemTip(FormatText(L("Demotion %u/%u").c_str(), renderedDisplay.demotionCounter, renderedDisplay.demotionCounterLimit).c_str());
+			leftEnd = pipsX + pipsW + 40.0f * em;   // room for the fading change
 		}
-		else
-		{
-			ImGui::Dummy(ImVec2(1.0f, ImGui::GetTextLineHeight()));
-		}
-
 		if (showPromotionCounter)
 		{
-			float promotionWidth = ImGui::CalcTextSize(promotionBuffer).x;
-			float promotionDeltaWidth = 0.0f;
+			const std::string label = L("Promotion");
+			const float labelW = ImGui::CalcTextSize(label.c_str()).x;
+			const ImU32 gainColour = ImGui::GetColorU32(g_rankedOverlayTuning.lpGainColor);
+			const float right = counterPos.x + fullWidth;
+			float labelX = 0.0f;
+			if (renderedDisplay.promotionCounterLimit <= kMaxPips)
+			{
+				const float pipsX = right - pipsWidth(renderedDisplay.promotionCounterLimit);
+				labelX = pipsX - 6.0f * em - labelW;
+				drawPips(pipsX, renderedDisplay.promotionCounter, renderedDisplay.promotionCounterLimit, gainColour);
+			}
+			else
+			{
+				// The bar takes what the line has left between the demotion counter and the
+				// numbers, within sensible bounds.
+				const std::string numbers = FormatLpThousands(renderedDisplay.promotionCounter) + " / " + FormatLpThousands(renderedDisplay.promotionCounterLimit);
+				const float numbersW = ImGui::CalcTextSize(numbers.c_str()).x;
+				const float spare = right - leftEnd - numbersW - labelW - 12.0f * em;
+				const float barW = (std::max)(40.0f * em, (std::min)(140.0f * em, spare));
+				const float numbersX = right - numbersW;
+				const float barX = numbersX - 6.0f * em - barW;
+				labelX = barX - 6.0f * em - labelW;
+				drawCounterBar(barX, barW, renderedDisplay.promotionCounter, renderedDisplay.promotionCounterLimit, gainColour);
+				drawList->AddText(ImVec2(numbersX, counterPos.y), LabUi::Soft(windowAlpha), numbers.c_str());
+			}
+			drawList->AddText(ImVec2(labelX, counterPos.y), LabUi::Faint(windowAlpha), label.c_str());
 			if (promotionDelta != 0 && promotionDeltaAlpha > 0.0f)
 			{
-				std::snprintf(promotionDeltaBuffer, sizeof(promotionDeltaBuffer), "%+d", promotionDelta);
-				promotionDeltaWidth = ImGui::CalcTextSize(promotionDeltaBuffer).x + ImGui::GetStyle().ItemSpacing.x;
+				char buffer[32] = {};
+				std::snprintf(buffer, sizeof(buffer), "%+d", promotionDelta);
+				const ImVec4& base = promotionDelta > 0 ? g_rankedOverlayTuning.lpGainColor : g_rankedOverlayTuning.lpLossColor;
+				DrawBoldText(drawList, ImVec2(labelX - 6.0f * em - ImGui::CalcTextSize(buffer).x, counterPos.y),
+					ImGui::ColorConvertFloat4ToU32(ImVec4(base.x, base.y, base.z, promotionDeltaAlpha * windowAlpha)), buffer);
 			}
-			const float promotionOffset = fullWidth - promotionWidth - promotionDeltaWidth;
-			ImGui::SameLine(promotionOffset > thirdWidth ? promotionOffset : thirdWidth);
-			if (promotionDeltaWidth > 0.0f)
-			{
-				ImVec4 promotionDeltaColor = promotionDelta > 0
-					? ImVec4(g_rankedOverlayTuning.lpGainColor.x, g_rankedOverlayTuning.lpGainColor.y, g_rankedOverlayTuning.lpGainColor.z, promotionDeltaAlpha)
-					: ImVec4(g_rankedOverlayTuning.lpLossColor.x, g_rankedOverlayTuning.lpLossColor.y, g_rankedOverlayTuning.lpLossColor.z, promotionDeltaAlpha);
-				DrawBoldText(drawList, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(promotionDeltaColor), promotionDeltaBuffer);
-				ImGui::Dummy(ImVec2(ImGui::CalcTextSize(promotionDeltaBuffer).x + 2.0f, ImGui::GetTextLineHeight()));
-				ImGui::SameLine();
-			}
-			ImGui::PushStyleColor(ImGuiCol_Text, GetRankedThresholdColor());
-			ImGui::TextUnformatted(promotionBuffer);
-			ImGui::PopStyleColor();
+			ImGui::SetCursorScreenPos(ImVec2(labelX, counterPos.y));
+			ImGui::InvisibleButton("##rp_promotion", ImVec2(right - labelX, lineH));
+			LabUi::ItemTip(FormatText(L("Promotion %u/%u").c_str(), renderedDisplay.promotionCounter, renderedDisplay.promotionCounterLimit).c_str());
 		}
+		ImGui::SetCursorScreenPos(ImVec2(counterPos.x, counterPos.y + lineH));
+		ImGui::Dummy(ImVec2(fullWidth, 0.0f));
 	}
+	// The height the window needs for all of this (next frame's size constraint).
+	s_rankedProgressContentHeight = ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + ImGui::GetCurrentWindow()->WindowPadding.y;
 
 	g_rankedProgressAnimationSnapshot.characterId = renderedDisplay.characterId;
 	g_rankedProgressAnimationSnapshot.displayedRank = renderedDisplay.visibleRank;
@@ -6394,9 +6882,10 @@ void DrawRankedProgressOverlayStandalone()
 	g_rankedProgressAnimationSnapshot.displayedDelta = renderedDelta;
 	g_rankedProgressAnimationSnapshot.deltaAlpha = deltaAlpha;
 	g_rankedProgressAnimationSnapshot.phase = animationPhase;
+	look.reset();
+	Seasonal::WindowFront();
 	ImGui::End();
 	ImGui::PopStyleVar();
-	ImGui::PopStyleColor();
 	if (!s_rankedProgressWindowOpen)
 	{
 		Settings::settingsIni.showRankedProgress = false;
@@ -6433,7 +6922,6 @@ namespace
 	RankedProgressOverlaySnapshot g_lastLiveRanked;
 	bool g_haveLastLiveRanked = false;
 	bool g_steamUploadsOpenRequested = false;
-	int g_steamUploadsRecenterFrames = 0;
 
 	// The ranked overlay is only "active" on the ranked screens, but the write
 	// that persists a match lands while the player is on exactly those screens,
@@ -6528,167 +7016,210 @@ void DrawSteamUploadsDialog()
 
 	TrackLiveRankedForPersistView();
 	RefreshPersistedProfileView();
+	if (g_devUploadsMode > 0)
+	{
+		// Developer preview (dev.steamuploads): 1 nothing yet, 2 in sync, 3 unsaved progress.
+		g_persistedView = PersistedProfileView{};
+		if (g_devUploadsMode >= 2)
+		{
+			g_persistedView.valid = true;
+			g_persistedView.serial = ~0ull;
+			GetLocalTime(&g_persistedView.when);
+			g_persistedView.whenTickMs = GetTickCount64() - 154000ULL;
+			g_persistedView.haveRanked = true;
+			g_persistedView.ranked.active = true;
+			g_persistedView.ranked.isUnranked = false;
+			g_persistedView.ranked.currentRank = 24;
+			g_persistedView.ranked.currentLp = 41250;
+			g_persistedView.ranked.earnedPoints = 212;
+			g_persistedView.ranked.totalPoints = 377;
+			g_persistedView.haveNetColor = true;
+			g_persistedView.netColor = 3;
+			g_persistedView.netCounter = 54;
+			g_lastLiveRanked = g_persistedView.ranked;
+			if (g_devUploadsMode == 3)
+			{
+				g_lastLiveRanked.currentRank = 25;
+				g_lastLiveRanked.currentLp = 42630;
+				g_lastLiveRanked.earnedPoints = 214;
+				g_lastLiveRanked.totalPoints = 380;
+			}
+			g_haveLastLiveRanked = true;
+		}
+	}
 
 	const std::string title = L("Last saved to the server###SteamUploadsDialog");
 	if (g_steamUploadsOpenRequested)
 	{
 		ImGui::OpenPopup(title.c_str());
 		g_steamUploadsOpenRequested = false;
-		g_steamUploadsRecenterFrames = 3;
 	}
 
-	// 2026-09-26: the dialog opened off-centre. CenterNextModalOnOpen centres
-	// with a pivot under ImGuiCond_Appearing, i.e. using the window's size on
-	// the frame it first appears -- and with height 0 + AlwaysAutoResize that
-	// size was not known yet, so it centred a near-empty window and never
-	// re-fired. Do what the sibling dialogs do (a real default size, no
-	// auto-resize) and, belt and braces, re-centre for the first few frames.
-	RankedUi::SetNextModalDefaultSize(560.0f, 440.0f);
-	if (g_steamUploadsRecenterFrames > 0)
+	// Centred and sized to its content every frame, like the Jukebox's dialogs (it used to open
+	// off-centre: a pivot-centred window whose size was not known yet on its first frame).
+	const float em = LabUi::Em();
+	const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+	if (displaySize.x > 0.0f && displaySize.y > 0.0f)
 	{
-		const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
-		if (displaySize.x > 0.0f && displaySize.y > 0.0f)
-		{
-			ImGui::SetNextWindowPos(ImVec2(displaySize.x * 0.5f, displaySize.y * 0.5f),
-				ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-		}
-		--g_steamUploadsRecenterFrames;
+		ImGui::SetNextWindowPos(ImVec2(displaySize.x * 0.5f, displaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 	}
-	else
+	ImGui::SetNextWindowSize(ImVec2(400.0f * em, 0.0f), ImGuiCond_Always);
+	// Solid, whatever the overlay's see-through setting (the Jukebox's dialogs do the same).
+	ImVec4 solid = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+	solid.w = 1.0f;
+	ImGui::PushStyleColor(ImGuiCol_PopupBg, solid);
+	ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+	if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse))
 	{
-		RankedUi::CenterNextModalOnOpen();
-	}
-	bool open = true;
-	if (!ImGui::BeginPopupModal(title.c_str(), &open, ImGuiWindowFlags_NoCollapse))
-	{
+		ImGui::PopStyleVar();
+		ImGui::PopStyleColor();
 		return;
 	}
-	if (!open)
+	bool close = false;
 	{
-		ImGui::EndPopup();
-		return;
+		LabUi::Scope look;
+		ImDrawList* const draw = ImGui::GetWindowDrawList();
+
+		// ---- Head: what this is, when it last happened, and a close button.
+		const bool haveSync = g_persistedView.valid;
+		const ULONGLONG agoMs = haveSync ? GetTickCount64() - g_persistedView.whenTickMs : 0;
+		const unsigned agoMin = static_cast<unsigned>(agoMs / 60000ULL);
+		const unsigned agoSec = static_cast<unsigned>((agoMs / 1000ULL) % 60ULL);
+		{
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float s = 32.0f * em;
+			draw->AddCircleFilled(ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), s * 0.5f, LabUi::Field(), 32);
+			LabUi::DrawIcon(draw, LabUi::Icon_Upload, ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), 15.0f * em, LabUi::Soft());
+			ImGui::Dummy(ImVec2(s, s));
+			ImGui::SameLine(0.0f, 10.0f * em);
+			ImGui::BeginGroup();
+			ImGui::TextUnformatted(L("Last saved to the server").c_str());
+			if (haveSync)
+			{
+				ImGui::TextDisabled("%02u:%02u:%02u  \xC2\xB7  %u min %02u s %s",
+					g_persistedView.when.wHour, g_persistedView.when.wMinute, g_persistedView.when.wSecond,
+					agoMin, agoSec, L("ago").c_str());
+			}
+			else
+			{
+				ImGui::TextDisabled("%s", L("Nothing has been uploaded yet this session.").c_str());
+			}
+			ImGui::EndGroup();
+			const float side = ImGui::GetFrameHeight();
+			LabUi::SameLineRight(side);
+			if (LabUi::IconButton("##su_close", LabUi::Icon_Close, side, LabUi::Soft(), L("Close").c_str(), false))
+			{
+				close = true;
+			}
+		}
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+
+		if (haveSync)
+		{
+			RankedProgressOverlaySnapshot live{};
+			const bool haveLive = g_devUploadsMode == 0 && CaptureRankedProgressOverlaySnapshot(&live) && live.active;
+			const RankedProgressOverlaySnapshot& saved = g_persistedView.ranked;
+			const RankedProgressOverlaySnapshot& now = haveLive ? live : (g_haveLastLiveRanked ? g_lastLiveRanked : saved);
+
+			uint8_t liveColor = 0, liveCounter = 0;
+			const bool haveLiveNet = CaptureLocalNetworkSquareValues(&liveColor, &liveCounter);
+
+			const bool rankedInSync = !g_persistedView.haveRanked ||
+				(saved.currentRank == now.currentRank && saved.isUnranked == now.isUnranked &&
+				 saved.currentLp == now.currentLp && saved.earnedPoints == now.earnedPoints &&
+				 saved.totalPoints == now.totalPoints);
+			const bool netInSync = !g_persistedView.haveNetColor || !haveLiveNet ||
+				(g_persistedView.netColor == liveColor && g_persistedView.netCounter == liveCounter);
+
+			// ---- The verdict, as a strip in its colour.
+			const bool inSync = rankedInSync && netInSync;
+			LabUi::BeginBanner("##su_verdict", inSync ? LabUi::Good(0.14f) : LabUi::Gold(0.14f));
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(inSync ? LabUi::Good() : LabUi::Gold()));
+			ImGui::TextUnformatted(inSync ? L("Steam has your current state.").c_str() : L("Some progress is not saved yet").c_str());
+			ImGui::PopStyleColor();
+			if (!inSync)
+			{
+				if (g_persistedView.haveRanked)
+				{
+					const long long dLp = static_cast<long long>(now.currentLp) - static_cast<long long>(saved.currentLp);
+					const long long dWins = static_cast<long long>(now.earnedPoints) - static_cast<long long>(saved.earnedPoints);
+					const long long dMatches = static_cast<long long>(now.totalPoints) - static_cast<long long>(saved.totalPoints);
+					if (dLp != 0 || dWins != 0 || dMatches != 0)
+					{
+						ImGui::Text("%+lld LP, %+lld %s, %+lld %s", dLp, dWins, L("Wins").c_str(), dMatches, L("Matches").c_str());
+					}
+				}
+				LabUi::Hint(L("This is what the server currently has. Anything beyond it is lost if the game closes now.").c_str());
+			}
+			LabUi::EndBanner();
+			ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+
+			// ---- Rank: what the server has, and (when different) what you have now.
+			if (g_persistedView.haveRanked)
+			{
+				LabUi::BeginCard("##su_rank");
+				const float col1 = 80.0f * em;
+				const float col2 = (ImGui::GetContentRegionAvail().x - col1) * 0.5f;
+				const float lineH = ImGui::GetTextLineHeight();
+				auto row = [&](const char* label, const std::string& savedText, const std::string& nowText, bool differs, bool header)
+				{
+					const ImVec2 p = ImGui::GetCursorScreenPos();
+					ImDrawList* const cardDraw = ImGui::GetWindowDrawList();
+					cardDraw->AddText(p, header ? LabUi::Faint() : LabUi::Faint(), label);
+					cardDraw->AddText(ImVec2(p.x + col1, p.y), header ? LabUi::Faint() : LabUi::Text(), savedText.c_str());
+					if (!rankedInSync)
+					{
+						cardDraw->AddText(ImVec2(p.x + col1 + col2, p.y), header ? LabUi::Faint() : (differs ? LabUi::Gold() : LabUi::Text()), nowText.c_str());
+					}
+					ImGui::Dummy(ImVec2(1.0f, lineH));
+				};
+				if (!rankedInSync)
+				{
+					row("", L("On the server"), L("Right now"), false, true);
+				}
+				row(L("Rank").c_str(), FormatRankForPersistView(saved), FormatRankForPersistView(now),
+					saved.currentRank != now.currentRank || saved.isUnranked != now.isUnranked, false);
+				row(L("LP").c_str(), FormatLpThousands(saved.currentLp), FormatLpThousands(now.currentLp), saved.currentLp != now.currentLp, false);
+				row(L("Wins").c_str(), std::to_string(saved.earnedPoints), std::to_string(now.earnedPoints), saved.earnedPoints != now.earnedPoints, false);
+				row(L("Matches").c_str(), std::to_string(saved.totalPoints), std::to_string(now.totalPoints), saved.totalPoints != now.totalPoints, false);
+				LabUi::EndCard();
+			}
+
+			// ---- Net colour: the square the server has (and the live one when it moved).
+			if (g_persistedView.haveNetColor)
+			{
+				LabUi::BeginCard("##su_net");
+				LabUi::CardTitle(L("Net colour").c_str(), netInSync ? nullptr : L("Saved on the server").c_str());
+				DrawNetworkSquareColorForValues(g_persistedView.netColor, g_persistedView.netCounter, 1.0f);
+				if (!netInSync)
+				{
+					ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+					ImGui::TextDisabled("%s", L("As of right now").c_str());
+					DrawNetworkSquareColorForValues(liveColor, liveCounter, 1.0f);
+				}
+				LabUi::EndCard();
+			}
+		}
+
+		ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
+		const std::string closeLabel = L("Close");
+		LabUi::SameLineRight(ImGui::CalcTextSize(closeLabel.c_str()).x + 16.0f * em);
+		if (LabUi::Button(closeLabel.c_str(), true) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+		{
+			close = true;
+		}
 	}
-
-	if (!g_persistedView.valid)
+	if (close)
 	{
-		ImGui::TextWrapped("%s", L("Nothing has been uploaded yet this session.").c_str());
-		ImGui::Spacing();
-		if (ImGui::Button(L("Close").c_str(), ImVec2(120.0f, 0.0f)))
+		if (g_devUploadsMode > 0)
 		{
-			ImGui::CloseCurrentPopup();
+			g_devUploadsMode = 0;
+			g_persistedView = PersistedProfileView{};
+			g_haveLastLiveRanked = false;
 		}
-		ImGui::EndPopup();
-		return;
-	}
-
-	const ULONGLONG agoMs = GetTickCount64() - g_persistedView.whenTickMs;
-	const unsigned agoMin = static_cast<unsigned>(agoMs / 60000ULL);
-	const unsigned agoSec = static_cast<unsigned>((agoMs / 1000ULL) % 60ULL);
-
-	RankedProgressOverlaySnapshot live{};
-	const bool haveLive = CaptureRankedProgressOverlaySnapshot(&live) && live.active;
-	const RankedProgressOverlaySnapshot& saved = g_persistedView.ranked;
-	const RankedProgressOverlaySnapshot& now = haveLive ? live : (g_haveLastLiveRanked ? g_lastLiveRanked : saved);
-
-	uint8_t liveColor = 0, liveCounter = 0;
-	const bool haveLiveNet = CaptureLocalNetworkSquareValues(&liveColor, &liveCounter);
-
-	// When the server already has exactly what we have, the comparison table
-	// is noise: just say so, in green, with the sync time.
-	const bool rankedInSync = !g_persistedView.haveRanked ||
-		(saved.currentRank == now.currentRank && saved.isUnranked == now.isUnranked &&
-		 saved.currentLp == now.currentLp && saved.earnedPoints == now.earnedPoints &&
-		 saved.totalPoints == now.totalPoints);
-	const bool netInSync = !g_persistedView.haveNetColor || !haveLiveNet ||
-		(g_persistedView.netColor == liveColor && g_persistedView.netCounter == liveCounter);
-	if (rankedInSync && netInSync)
-	{
-		ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "%s", L("Steam has your current state.").c_str());
-		ImGui::Text("%s: %02u:%02u:%02u  (%u min %02u s %s)",
-			L("Last synced").c_str(),
-			g_persistedView.when.wHour, g_persistedView.when.wMinute, g_persistedView.when.wSecond,
-			agoMin, agoSec, L("ago").c_str());
-		if (g_persistedView.haveRanked)
-		{
-			ImGui::TextDisabled("%s %s, %u LP", L("Rank").c_str(), FormatRankForPersistView(saved).c_str(),
-				static_cast<unsigned int>(saved.currentLp));
-		}
-		if (g_persistedView.haveNetColor)
-		{
-			DrawNetworkSquareColorForValues(g_persistedView.netColor, g_persistedView.netCounter, 1.0f);
-		}
-		ImGui::Spacing();
-		if (ImGui::Button(L("Close").c_str(), ImVec2(120.0f, 0.0f)))
-		{
-			ImGui::CloseCurrentPopup();
-		}
-		ImGui::EndPopup();
-		return;
-	}
-
-	ImGui::Text("%s: %02u:%02u:%02u  (%u min %02u s %s)",
-		L("Last successful upload").c_str(),
-		g_persistedView.when.wHour, g_persistedView.when.wMinute, g_persistedView.when.wSecond,
-		agoMin, agoSec, L("ago").c_str());
-	ImGui::TextWrapped("%s", L("This is what the server currently has. Anything beyond it is lost if the game closes now.").c_str());
-	ImGui::Separator();
-
-	if (ImGui::BeginTable("steam_uploads_table", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp))
-	{
-		ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 110.0f);
-		ImGui::TableSetupColumn(L("Saved on the server").c_str());
-		ImGui::TableSetupColumn(L("As of right now").c_str());
-		ImGui::TableHeadersRow();
-
-		if (g_persistedView.haveRanked)
-		{
-			DrawPersistRow(L("Rank").c_str(), FormatRankForPersistView(saved), FormatRankForPersistView(now),
-				saved.currentRank != now.currentRank || saved.isUnranked != now.isUnranked);
-			DrawPersistRow(L("LP").c_str(), std::to_string(saved.currentLp), std::to_string(now.currentLp),
-				saved.currentLp != now.currentLp);
-			DrawPersistRow(L("Wins").c_str(), std::to_string(saved.earnedPoints), std::to_string(now.earnedPoints),
-				saved.earnedPoints != now.earnedPoints);
-			DrawPersistRow(L("Matches").c_str(), std::to_string(saved.totalPoints), std::to_string(now.totalPoints),
-				saved.totalPoints != now.totalPoints);
-		}
-		ImGui::EndTable();
-	}
-
-	if (g_persistedView.haveNetColor)
-	{
-		ImGui::Spacing();
-		ImGui::TextUnformatted(L("Net colour").c_str());
-		ImGui::Indent();
-		ImGui::TextDisabled("%s", L("Saved on the server").c_str());
-		DrawNetworkSquareColorForValues(g_persistedView.netColor, g_persistedView.netCounter, 1.0f);
-		if (haveLiveNet)
-		{
-			ImGui::TextDisabled("%s", L("As of right now").c_str());
-			DrawNetworkSquareColorForValues(liveColor, liveCounter, 1.0f);
-		}
-		ImGui::Unindent();
-	}
-
-	ImGui::Separator();
-	if (g_persistedView.haveRanked)
-	{
-		const long long dLp = static_cast<long long>(now.currentLp) - static_cast<long long>(saved.currentLp);
-		const long long dWins = static_cast<long long>(now.earnedPoints) - static_cast<long long>(saved.earnedPoints);
-		const long long dMatches = static_cast<long long>(now.totalPoints) - static_cast<long long>(saved.totalPoints);
-		if (dLp == 0 && dWins == 0 && dMatches == 0)
-		{
-			ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "%s", L("Everything is saved.").c_str());
-		}
-		else
-		{
-			ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.2f, 1.0f), "%s: %+lld LP, %+lld %s, %+lld %s",
-				L("Unsaved progress").c_str(), dLp, dWins, L("Wins").c_str(), dMatches, L("Matches").c_str());
-		}
-	}
-	ImGui::Spacing();
-	if (ImGui::Button(L("Close").c_str(), ImVec2(120.0f, 0.0f)))
-	{
 		ImGui::CloseCurrentPopup();
 	}
 	ImGui::EndPopup();
+	ImGui::PopStyleVar();
+	ImGui::PopStyleColor();
 }

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <random>
 #include <string>
+#include "Game/TrainingTools.h"
 
 DummyActionManager& DummyActionManager::Instance()
 {
@@ -71,7 +72,7 @@ const char* DummyActionManager::TriggerWhen(TriggerType trigger)
 	case UnlimitedPlaybackManager::Trigger_OnHitRecovery:
 		return "the instant the dummy stops being hit and can act again - not during a combo, and not after a knockdown";
 	case UnlimitedPlaybackManager::Trigger_ThrowTech:
-		return "after the dummy techs a throw";
+		return "the first frame the dummy can act after teching a throw, on the ground or in the air";
 	case UnlimitedPlaybackManager::Trigger_KeyPress:
 		return "when you press the playback hotkey";
 	case UnlimitedPlaybackManager::Trigger_OnLoop:
@@ -389,7 +390,8 @@ bool DummyActionManager::MoveActions(TriggerType trigger, const std::vector<size
 void DummyActionManager::SetRecordingName(TriggerType trigger, size_t index, const std::string& name)
 {
 	Trigger& slot = Get(trigger);
-	if (index >= slot.actions.size() || slot.actions[index].source != Source_Recording) { return; }
+	// Any action can be named. A recording with no name falls back to "slot N".
+	if (index >= slot.actions.size()) { return; }
 	slot.actions[index].recordingName = name;
 	Save();
 }
@@ -518,7 +520,10 @@ std::string DummyActionManager::ActionSourceSummary(const Action& action)
 		return action.fileName.empty() ? L("no file picked") : action.fileName;
 
 	case Source_CfSlot:
-		return FormatText(L("slot %d").c_str(), action.cfSlot);
+		// A live slot: whatever it holds when the trigger fires. A name, when given, leads.
+		return action.recordingName.empty()
+			? FormatText(L("slot %d").c_str(), action.cfSlot)
+			: action.recordingName + "  " + FormatText(L("(slot %d, live)").c_str(), action.cfSlot);
 
 	case Source_Recording:
 	{
@@ -579,11 +584,46 @@ std::string DummyActionManager::ActionSourceSummary(const Action& action)
 	return "";
 }
 
+std::string DummyActionManager::ActionName(const Action& action)
+{
+	const std::string& name = action.recordingName;
+	if (name.empty()) { return ""; }
+	// Recordings used to be given "Slot N" when nobody named them, in whatever language was
+	// on at the time. That is a placeholder, not a name.
+	if (action.source == Source_Recording || action.source == Source_CfSlot)
+	{
+		if (name == FormatText(L("Slot %d").c_str(), action.cfSlot)
+			|| name == FormatText("Slot %d", action.cfSlot))
+		{
+			return "";
+		}
+	}
+	return name;
+}
+
+std::string DummyActionManager::ActionDescription(const Action& action)
+{
+	std::string detail = L(SourceLabel(action.source));
+	const std::string summary = ActionSummary(action);
+	if (!summary.empty()) { detail += "  -  " + summary; }
+	return detail;
+}
+
+std::string DummyActionManager::ActionDisplay(const Action& action)
+{
+	const std::string name = ActionName(action);
+	return name.empty() ? ActionDescription(action) : name;
+}
+
 std::string DummyActionManager::Summary(TriggerType trigger) const
 {
 	const Trigger& slot = Get(trigger);
 	if (slot.actions.empty()) { return ""; }
-	if (slot.actions.size() == 1) { return ActionSummary(slot.actions.front()); }
+	if (slot.actions.size() == 1)
+	{
+		const std::string name = ActionName(slot.actions.front());
+		return name.empty() ? ActionSummary(slot.actions.front()) : name;
+	}
 	return FormatText(L("%d actions").c_str(), static_cast<int>(slot.actions.size()));
 }
 
@@ -598,7 +638,9 @@ void DummyActionManager::SyncTriggerEnable()
 	for (int i = 0; i < UnlimitedPlaybackManager::Trigger_Count; ++i)
 	{
 		const TriggerType trigger = static_cast<TriggerType>(i);
-		playback.GetTrigger(trigger).enabled = IsRunnable(trigger);
+		// The Training page's master switch (TrainingTools.h): off, nothing is armed, and the
+		// table itself is left as it is.
+		playback.GetTrigger(trigger).enabled = IsRunnable(trigger) && TrainingTools::Enabled();
 	}
 }
 
@@ -862,6 +904,8 @@ bool DummyActionManager::ExportTo(const std::string& path, const Extras* extras,
 			(action.source == Source_File ? out.embeddedFiles : out.frozenSlots)++;
 			const int slot = action.source == Source_CfSlot ? action.cfSlot : 1;
 			const bool enabled = action.enabled;
+			// A name the user gave survives the freeze.
+			if (!ActionName(action).empty()) { name = action.recordingName; }
 			action = Action{};
 			action.enabled = enabled;
 			action.source = Source_Recording;
@@ -945,6 +989,12 @@ bool DummyActionManager::WriteTo(const std::string& path, const TriggerTable& tr
 			{
 				fprintf(file, "actiondelay=%d\n", action.delayFrames);
 			}
+			// Recordings write theirs below, always; any other action only once it is named.
+			if (action.source != Source_Recording && action.source != Source_CfSlot
+				&& !action.recordingName.empty())
+			{
+				fprintf(file, "name=%s\n", action.recordingName.c_str());
+			}
 
 			switch (action.source)
 			{
@@ -956,6 +1006,8 @@ bool DummyActionManager::WriteTo(const std::string& path, const TriggerTable& tr
 				break;
 			case Source_CfSlot:
 				fprintf(file, "slot=%d\n", action.cfSlot);
+				if (!action.recordingName.empty())
+					fprintf(file, "name=%s\n", action.recordingName.c_str());
 				break;
 			case Source_Recording:
 				fprintf(file, "slot=%d\n", action.cfSlot);

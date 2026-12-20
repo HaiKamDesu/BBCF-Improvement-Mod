@@ -1,12 +1,13 @@
 #pragma once
 
-// Copies Windows Firewall rules that name one program so they name another, for 4 GB mode
-// (LaaRedirect.h): rules are tied to an exe's path, and BBCF_IM_4GB.exe would otherwise start
-// with none of the rules a player (or Steam's installer) gave BBCF.exe - a firewall prompt
-// mid-match and blocked incoming connections until it is answered.
+// Windows Firewall rules that name one program, copied for another or removed.
 //
-// Header-only because two programs use it: the mod counts what is missing (reading rules needs
-// no admin rights) and the updater, run elevated, adds them (adding does).
+// Versions before 9.0 ran 4 GB mode from a copy of the game, BBCF_IM_4GB.exe, and copied the
+// firewall rules BBCF.exe had for it. 4 GB mode now sets the flag in BBCF.exe itself (LaaExe.h),
+// so nothing is copied any more; the uninstaller still removes rules an old version made for the
+// copy (removing needs admin rights, so the mod's start cannot do it).
+//
+// Header-only because two programs use it: the mod and the updater, run elevated.
 
 #include <Windows.h>
 #include <netfw.h>

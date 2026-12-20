@@ -97,6 +97,8 @@ bool TasPlaybackDocument::OpenCfSlot(int slot) {
 	m_facingLeft = facing != 0;
 	m_savedFrames = m_frames;
 	m_savedFacingLeft = m_facingLeft;
+	m_originalFrames = m_frames;
+	m_originalFacingLeft = m_facingLeft;
 	m_undo.clear();
 	m_redo.clear();
 	m_cursor = 0;
@@ -113,6 +115,8 @@ bool TasPlaybackDocument::OpenBuffer(const std::string& name, const std::vector<
 	m_facingLeft = facingLeft;
 	m_savedFrames = m_frames;
 	m_savedFacingLeft = m_facingLeft;
+	m_originalFrames = m_frames;
+	m_originalFacingLeft = m_facingLeft;
 	m_undo.clear();
 	m_redo.clear();
 	m_cursor = 0;
@@ -173,6 +177,18 @@ bool TasPlaybackDocument::Save() {
 	m_error.clear();
 	m_status = L("Saved.");
 	return true;
+}
+
+void TasPlaybackDocument::RestoreOriginal() {
+	if (!DiffersFromOriginal()) {
+		return;
+	}
+	PushUndo();
+	ApplyState(State{ m_originalFrames, m_originalFacingLeft });
+}
+
+bool TasPlaybackDocument::DiffersFromOriginal() const {
+	return m_frames != m_originalFrames || m_facingLeft != m_originalFacingLeft;
 }
 
 void TasPlaybackDocument::Trim() {
@@ -259,6 +275,28 @@ bool TasPlaybackDocument::DeleteFrames(size_t index, size_t count) {
 		m_cursor = m_frames.size();
 	}
 	return true;
+}
+
+bool TasPlaybackDocument::InsertFrames(size_t index, const std::vector<TasFrameInput>& frames) {
+	if (frames.empty()) {
+		return false;
+	}
+	index = (std::min)(index, m_frames.size());
+	PushUndo();
+	std::vector<uint16_t> block;
+	block.reserve(frames.size());
+	for (const TasFrameInput& f : frames) {
+		block.push_back(static_cast<uint16_t>(f.p1 & 0xFF));   // no taunt bit in a recording
+	}
+	m_frames.insert(m_frames.begin() + static_cast<long>(index), block.begin(), block.end());
+	return true;
+}
+
+std::string TasPlaybackDocument::ClipboardSourceName() const {
+	if (m_source == Source::CfSlot) {
+		return FormatText(L("slot %d").c_str(), m_cfSlot);
+	}
+	return m_sourceName;
 }
 
 bool TasPlaybackDocument::DuplicateFrames(size_t index, size_t count) {

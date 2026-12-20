@@ -31,4 +31,7 @@ private:
 	// Last set of window types that asked for the mouse cursor, so the log records the
 	// change rather than one line per frame.
 	std::string m_lastCursorClaimants;
+	// The replay database was put away with the menu key (not closed with its own button):
+	// the next press brings it back as it was instead of opening the mod menu.
+	bool m_replayDbHiddenByToggle = false;
 };

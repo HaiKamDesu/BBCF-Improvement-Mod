@@ -42,4 +42,17 @@ namespace ReplayPauseHud
 	// actually happened rather than inferring it from a screenshot - which is how the broken
 	// version of this feature passed.
 	int PlaybackState();
+
+	// Pauses (state 0 -> 1) or resumes (1 -> 0) the replay through that same field, the one the
+	// game's own pause button sets. Nothing happens from any other state (2/3: the game's other
+	// playback modes). False when the field cannot be read or was not in the expected state.
+	bool SetPaused(bool paused);
+
+	// Hides the scrolling input-history columns down both sides of a replay while leaving the
+	// live "Player 1 / Player 2" stick-and-button panels up. The game draws the two with
+	// separate calls behind separate items (TRI_InputInfo = history, TRI_VrKeyInfo = stick
+	// panel) in FUN_006CFA30; this turns the history call's `je` at 0x6CFA91 into a `jmp`, so
+	// the history is never drawn but its data keeps being recorded. Same rules as SetEnabled:
+	// idempotent, writes only on a change, restored byte for byte. Located by Locate().
+	void SetHideInputHistory(bool hide);
 }

@@ -107,6 +107,9 @@ public:
 		// Saved to disk as hex, so a lab of captured recordings is one file.
 		std::vector<char> recordingFrames;
 		bool recordingFacingLeft = false;
+		// The name the user gave the action, any source (saved as name=). A Recording's is
+		// also the name it was captured or imported under. When set, a row shows only this
+		// and keeps the full description for its tooltip; see ActionName.
 		std::string recordingName;
 
 		// Source_Animation. Naoto's EN specials need a flag held down for his own script
@@ -185,6 +188,7 @@ public:
 	void RemoveActions(TriggerType trigger, std::vector<size_t> indices);
 	bool MoveActions(TriggerType trigger, const std::vector<size_t>& fromIndicesSorted,
 		size_t insertionIndex, size_t* outInsertedAt = nullptr);
+	// Names any action; an empty name goes back to showing the description.
 	void SetRecordingName(TriggerType trigger, size_t index, const std::string& name);
 	void SetActionsDelay(TriggerType trigger, const std::vector<size_t>& indices, int delayFrames);
 	// Unpacks a Playback Library file (*.upl) into captured-recording actions on the
@@ -197,6 +201,13 @@ public:
 	static std::string ActionSummary(const Action& action);
 	// The same without the delay suffix.
 	static std::string ActionSourceSummary(const Action& action);
+	// What the user named the action, or empty when it has no name of its own. The "Slot N"
+	// a recording got by default when nobody named it does not count.
+	static std::string ActionName(const Action& action);
+	// The full description a row shows for an unnamed action: "Recording  -  Name (n frames)".
+	static std::string ActionDescription(const Action& action);
+	// What a row shows: the name when there is one, otherwise the description.
+	static std::string ActionDisplay(const Action& action);
 	// For a trigger: its single action's summary, or how many it holds.
 	std::string Summary(TriggerType trigger) const;
 

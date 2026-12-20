@@ -1,5 +1,6 @@
 #include "IWindow.h"
 #include "Core/logger.h"
+#include "Overlay/Seasonal.h"
 
 void IWindow::Update()
 {
@@ -18,7 +19,9 @@ void IWindow::Update()
 	BeforeDraw();
 
 	ImGui::Begin(m_windowTitle.c_str(), GetWindowOpenPointer(), m_windowFlags);
+	Seasonal::WindowBack();    // no-ops unless a seasonal look is on
 	Draw();
+	Seasonal::WindowFront();
 	ImGui::End();
 
 	AfterDraw();

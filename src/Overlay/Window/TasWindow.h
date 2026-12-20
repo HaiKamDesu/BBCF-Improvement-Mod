@@ -4,6 +4,7 @@
 #include "Overlay/Window/IWindow.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -48,21 +49,32 @@ private:
 
     // The window reads top to bottom in the order the tool is actually used: what state
     // am I in, what am I starting from, what have I built, what am I adding, play it back.
+    // Each part is a card (LabUi), the state a coloured pill at the top.
     void DrawInactiveState(TasManager& manager);
-    void DrawStatusStrip(TasManager& manager) const;
+    void DrawStatusStrip(TasManager& manager);
+    // While a live capture runs: a red strip with its own Stop, above everything it locks.
+    void DrawRecordingBanner(TasManager& manager);
     void DrawBaseStateSection(TasManager& manager);
     void DrawTimeline(TasManager& manager);
+    // The frames around the playhead, both players, one cell each; click one to go there.
+    void DrawFrameStrip(TasManager& manager, bool busy);
+    // The whole movie as one bar: played part, section marks, playhead; drag and release.
+    void DrawScrubBar(TasManager& manager, bool busy);
     void DrawSections(TasManager& manager);
     void DrawComposer(TasManager& manager);
-    // One player's row: label, notation field, Record/Stop, frame-count badge. Returns the
-    // frame count the field currently parses to, or -1 if the notation is invalid.
+    // One player's row: label, notation field, input pad, Record/Stop, frame-count badge.
+    // Returns the frame count the field currently parses to, or -1 if the notation is invalid.
     int DrawComposerRow(TasManager& manager, int player, const char* label, const char* id,
-        const std::string& hint, char* buffer, size_t bufferSize, float badgeWidth);
+        const std::string& hint, char* buffer, size_t bufferSize);
+    // A numpad of directions and A/B/C/D/taunt toggles that writes notation into a field, for
+    // building input with the mouse and for learning the notation.
+    void DrawInputPad(int player, char* buffer, size_t bufferSize);
     void DrawPlaybackSection(TasManager& manager);
     void DrawFooter(TasManager& manager);
 
-    // Occasional work, kept behind buttons so it does not compete with the editor.
-    void DrawMovieFilePopup(TasManager& manager);
+    // Load and save the movie as a text file: a small card at the bottom.
+    void DrawFileSection(TasManager& manager);
+    // Occasional reading, kept behind the "?" so it does not compete with the editor.
     void DrawHelpPopup() const;
     // Committing on top of existing frames throws the rest of the movie away, so it asks
     // first. This is the only destructive action in the editor.
@@ -104,4 +116,17 @@ private:
     // actually moved, so the user can scrub the strip by hand without it snapping back.
     size_t m_lastPlayhead = 0;
     bool m_hasLastPlayhead = false;
+
+    // Buttons toggled on the input pad, held on the next direction it writes (bits as in a
+    // packed frame: A 0x10, B 0x20, C 0x40, D 0x80, taunt 0x100).
+    uint16_t m_padButtons = 0;
+
+    // Modals are opened at the window's level, where they are drawn: a button inside a card
+    // (a child window) would open one under the card's id instead.
+    bool m_openInsertWarning = false;
+    bool m_openHelp = false;
+
+    // How tall the editor's content was last frame. The editor fits its height to it, so it
+    // never shows a strip of empty window or a scrollbar it does not need.
+    float m_contentHeight = 0.0f;
 };

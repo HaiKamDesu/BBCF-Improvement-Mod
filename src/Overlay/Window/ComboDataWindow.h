@@ -1,5 +1,4 @@
 #pragma once
-#pragma once
 #include "IWindow.h"
 
 class ComboDataWindow : public IWindow
@@ -11,6 +10,7 @@ public:
 	~ComboDataWindow() override = default;
 
 protected:
+	void BeforeDraw() override;
 	void Draw() override;
 private:
 	void DrawMainSection();

@@ -43,6 +43,7 @@ No unit test suite is present; normal validation is build plus operator in-game 
   in `MainMenuNav.cpp`'s table, which is also what the search indexes.
 - Localization: `resource/localization/Localization.csv`; generated accessor is `src/Core/LocalizationKeys.autogen.h`.
 - Replay/URT: `src/Game/ReplayTakeover`, `ReplayRewind`, `ReplayStates`, `SnapshotApparatus`; docs in `docs/replay_takeover`.
+- Replay AI (bots built from database replays, fought as the training dummy): `src/Game/ReplayAi`, `src/Overlay/Window/ReplayAiPanel.*`; doc `docs/GhostBots.md`.
 - Networking/Steam: `src/Network`, `src/SteamApiWrapper`, packet structs in `src/Network/Packet.h`.
 - Palettes: `src/Palette`, hooks in `src/Hooks/hooks_palette.*`, config in `resource/palettes.ini`.
   Character-specific palette redirection (Platinum's item states) is documented in

@@ -1,17 +1,21 @@
 #include "LocalInputPanel.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include "DeviceArt.h"
 
 #include "Core/ControllerOverrideManager.h"
 #include "Core/Localization.h"
 #include "Core/Settings.h"
+#include "Core/utils.h"
 #include "Input/LocalInputManager.h"
+#include "Network/TestLink.h"
 #include "Overlay/imgui_utils.h"
 
 #include "imgui.h"
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -33,6 +37,9 @@ namespace
 	bool g_openQuickRename = false;
 	std::string g_disconnectedName;     // set when the configured device unplugs mid-way
 	bool g_openDisconnected = false;
+	// Dev builds, in a TestLink copy: "ctl.ui configure|rename|disconnected" opens that dialog
+	// on the first device, for screenshots of each.
+	std::string g_devOpen;
 
 	// Kept out of the player cards: hidden by the player, keyboards nobody has typed on, and
 	// anything unplugged. They live in the "Hidden devices" list instead.
@@ -110,16 +117,78 @@ namespace
 	{
 		OpaquePopup()
 		{
+			const float em = LabUi::Em();
 			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
-			ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(22, 24, 30, 255));
+			ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 9.0f * em);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+			ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel()));
 			ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 140));
 		}
 		~OpaquePopup()
 		{
 			ImGui::PopStyleColor(2);
-			ImGui::PopStyleVar();
+			ImGui::PopStyleVar(3);
 		}
 	};
+
+	// The dialogs' header (2026-12-16 restyle, like the Training page's dialogs): a mark in a
+	// round field, the title, a faint line under it and an x. Returns true when the x is pressed.
+	bool DialogHeader(LabUi::Icon icon, ImU32 iconColour, const char* title, const char* note)
+	{
+		const float em = LabUi::Em();
+		const float side = 30.0f * em;
+		const float closeSide = 22.0f * em;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float right = p.x + ImGui::GetContentRegionAvail().x;
+		const float lineH = ImGui::GetTextLineHeight();
+		const bool two = note && *note;
+		const float textH = two ? lineH * 2.0f + 2.0f * em : lineH;
+		draw->AddCircleFilled(ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.5f, LabUi::Field(), 32);
+		LabUi::DrawIcon(draw, icon, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), 15.0f * em, iconColour);
+		const float tx = p.x + side + 10.0f * em;
+		const float ty = p.y + (side - textH) * 0.5f;
+		LabUi::TextEllipsis(draw, ImVec2(tx, ty), right - closeSide - 8.0f * em, title, LabUi::Text());
+		if (two)
+			LabUi::TextEllipsis(draw, ImVec2(tx, ty + lineH + 2.0f * em), right - closeSide - 8.0f * em, note, LabUi::Faint());
+		ImGui::SetCursorScreenPos(ImVec2(right - closeSide, p.y + (side - closeSide) * 0.5f));
+		const bool close = LabUi::IconButton("##dialog_close", LabUi::Icon_Close, closeSide, LabUi::Soft(), L("Close").c_str(), false);
+		ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + side));
+		ImGui::Dummy(ImVec2(0.0f, 6.0f * em));
+		return close;
+	}
+
+	// Buttons at the bottom right; the last is the accent one. Returns the index pressed, or -1.
+	int DialogButtons(std::initializer_list<const char*> labels)
+	{
+		const float em = LabUi::Em();
+		float width = 0.0f;
+		for (const char* label : labels)
+			width += ImGui::ButtonWidth(label) + 6.0f * em;
+		width -= 6.0f * em;
+		ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), ImGui::GetContentRegionMax().x - width));
+		int pressed = -1;
+		int i = 0;
+		const int last = static_cast<int>(labels.size()) - 1;
+		for (const char* label : labels)
+		{
+			if (i > 0)
+				ImGui::SameLine(0.0f, 6.0f * em);
+			if (LabUi::Button(label, i == last))
+				pressed = i;
+			++i;
+		}
+		return pressed;
+	}
+
+	// A faint caption above a part of a dialog.
+	void Caption(const char* text)
+	{
+		ImGui::Dummy(ImVec2(0.0f, 2.0f * LabUi::Em()));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Faint()));
+		ImGui::TextUnformatted(text);
+		ImGui::PopStyleColor();
+	}
 
 	void StopCapture()
 	{
@@ -187,26 +256,26 @@ namespace
 
 		// Tile background: lit in the player's colour while the device is used.
 		const ImU32 fill = active ? DeviceArt::PlayerColor(device.side, 0.45f)
-			: hovered ? IM_COL32(60, 65, 78, 255) : IM_COL32(42, 46, 56, 255);
+			: hovered ? LabUi::FieldHover() : LabUi::Field();
 		draw->AddRectFilled(a, b, fill, 6.0f);
 		if (active)
 			draw->AddRect(a, b, DeviceArt::PlayerColor(device.side), 6.0f, 0, 2.0f);
 
 		const float iconH = height * 0.62f;
-		const ImU32 iconColor = device.connected ? IM_COL32(225, 230, 240, 255) : IM_COL32(110, 115, 125, 255);
+		const ImU32 iconColor = device.connected ? LabUi::Soft() : LabUi::Faint(0.7f);
 		DeviceArt::DrawIcon(draw, ImVec2(a.x + 10.0f, a.y + (height - iconH) * 0.5f), iconH,
 			DeviceArt::StyleFor(device), iconColor);
 
 		const float textX = a.x + 18.0f + iconH * 1.6f;
 		const float textW = b.x - 8.0f - textX;
 		draw->AddText(ImVec2(textX, a.y + height * 0.14f),
-			device.connected ? IM_COL32(240, 240, 245, 255) : IM_COL32(130, 130, 140, 255), FitText(device.name, textW).c_str());
+			device.connected ? LabUi::Text() : LabUi::Faint(), FitText(device.name, textW).c_str());
 		std::string sub = KindText(device);
 		if (!device.connected)
 			sub += "  -  " + L("unplugged");
 		else if (device.pinned)
 			sub += "  -  " + L("always this player");
-		draw->AddText(ImVec2(textX, a.y + height * 0.54f), IM_COL32(150, 155, 168, 255), FitText(sub, textW).c_str());
+		draw->AddText(ImVec2(textX, a.y + height * 0.54f), LabUi::Faint(), FitText(sub, textW).c_str());
 		if (hovered && (textW < ImGui::CalcTextSize(device.name.c_str()).x || textW < ImGui::CalcTextSize(sub.c_str()).x)
 			&& !ImGui::IsMouseDown(ImGuiMouseButton_Left))
 			ImGui::SetTooltip("%s\n%s", device.name.c_str(), sub.c_str()); // shortened: the full text
@@ -219,20 +288,22 @@ namespace
 		bool* openConfigure, DeviceView* target)
 	{
 		ImGui::PushID(side);
-		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
-		ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(26, 28, 35, 235));
-		ImGui::BeginChild("##card", ImVec2(width, height), ImGuiChildFlags_Borders);
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * LabUi::Em());
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * LabUi::Em(), 8.0f * LabUi::Em()));
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel(LabUi::kCardAlpha)));
+		ImGui::BeginChild("##card", ImVec2(width, height), ImGuiChildFlags_AlwaysUseWindowPadding);
 
 		// Header: the player's name and a dot that lights while that player presses anything.
 		ImDrawList* draw = ImGui::GetWindowDrawList();
 		const ImVec2 p = ImGui::GetCursorScreenPos();
 		const bool hasInput = (Manager::Get().PlayerWord(side, false) | Manager::Get().PlayerWord(side, true)) != 0;
-		BigText(side == Side_P1 ? L("Player 1").c_str() : L("Player 2").c_str(), IM_COL32(235, 237, 242, 255), 1.3f);
+		BigText(side == Side_P1 ? L("Player 1").c_str() : L("Player 2").c_str(), LabUi::Text(), 1.15f);
 		const float dotR = ImGui::GetFontSize() * 0.32f;
 		const ImVec2 dot(p.x + ImGui::GetContentRegionAvail().x - dotR - 2.0f, p.y + ImGui::GetFontSize() * 0.65f);
-		draw->AddCircleFilled(dot, dotR, hasInput ? DeviceArt::PlayerColor(side) : IM_COL32(60, 64, 74, 255));
-		ImGui::Separator();
-		ImGui::Spacing();
+		draw->AddCircleFilled(dot, dotR, hasInput ? DeviceArt::PlayerColor(side) : LabUi::Line());
+		if (ImGui::IsMouseHoveringRect(ImVec2(dot.x - dotR, dot.y - dotR), ImVec2(dot.x + dotR, dot.y + dotR)))
+			ImGui::SetTooltip("%s", L("Lights while this player presses anything.").c_str());
 
 		int shown = 0;
 		for (const DeviceView& device : devices)
@@ -249,7 +320,7 @@ namespace
 		}
 		ImGui::EndChild();
 		ImGui::PopStyleColor();
-		ImGui::PopStyleVar();
+		ImGui::PopStyleVar(3);
 
 		if (ImGui::BeginDragDropTarget())
 		{
@@ -289,7 +360,7 @@ namespace
 				ImGui::TableNextRow();
 				ImGui::TableNextColumn();
 				if (device.buttons & info.bit)
-					ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.55f, 1.0f), "%s", info.name);
+					ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Good()), "%s", info.name);
 				else
 					ImGui::TextUnformatted(info.name);
 				ImGui::TableNextColumn();
@@ -324,7 +395,7 @@ namespace
 			ImGui::EndTable();
 		}
 		if (g_captureFor >= 0)
-			ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), L("Press a button on %s for %s... (the game ignores input while listening)").c_str(),
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), L("Press a button on %s for %s... (the game ignores input while listening)").c_str(),
 				device.name.c_str(), kGameButtons[g_captureFor].name);
 		if (changed)
 		{
@@ -337,6 +408,10 @@ namespace
 
 	void DrawConfigureWindow(const std::vector<DeviceView>& devices)
 	{
+		// The page's look (2026-12-16 restyle): a header with the device, its name and kind, and
+		// an x; the side as two player-coloured buttons; the live displays under faint captions;
+		// Done at the bottom right.
+		const float em = LabUi::Em();
 		const ImVec2 display = ImGui::GetIO().DisplaySize;
 		ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 		OpaquePopup opaque;
@@ -358,88 +433,105 @@ namespace
 		}
 		const DeviceView& device = *it;
 		// Narrower on a small game window, so the window never runs off the screen.
-		const float contentWidth = (std::max)(260.0f, (std::min)(620.0f,
+		const float contentWidth = (std::max)(260.0f * em, (std::min)(620.0f * em,
 			ImGui::GetIO().DisplaySize.x * 0.92f - ImGui::GetStyle().WindowPadding.x * 2.0f));
+		bool close = false;
 
-		// Header: icon, name (Rename to edit), and which player it plays for.
-		ImDrawList* draw = ImGui::GetWindowDrawList();
-		const float iconH = ImGui::GetFontSize() * 1.8f;
-		DeviceArt::DrawIcon(draw, ImGui::GetCursorScreenPos(), iconH, DeviceArt::StyleFor(device),
-			IM_COL32(225, 230, 240, 255));
-		ImGui::Dummy(ImVec2(iconH * 1.6f, iconH));
-		ImGui::SameLine();
-		ImGui::BeginGroup();
-		if (g_renaming)
+		// Header: the device's icon, its name (or the rename field) and kind, rename and close.
 		{
-			ImGui::SetNextItemWidth(260.0f);
-			ImGui::SetKeyboardFocusHere();
-			const bool done = ImGui::InputText("##rename", g_renameBuffer, sizeof(g_renameBuffer), ImGuiInputTextFlags_EnterReturnsTrue);
-			ImGui::SameLine();
-			if (done || ImGui::SmallButton(L("Save").c_str()))
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float iconH = 26.0f * em;
+			const float rowH = 34.0f * em;
+			const float side = 22.0f * em;
+			const float right = p.x + contentWidth;
+			draw->AddRectFilled(p, ImVec2(p.x + iconH * 1.6f + 12.0f * em, p.y + rowH), LabUi::Field(), 7.0f * em);
+			DeviceArt::DrawIcon(draw, ImVec2(p.x + 6.0f * em, p.y + (rowH - iconH) * 0.5f), iconH, DeviceArt::StyleFor(device), LabUi::Text());
+			const float tx = p.x + iconH * 1.6f + 22.0f * em;
+			if (g_renaming)
 			{
-				manager.Rename(device.id, g_renameBuffer);
-				g_renaming = false;
+				ImGui::SetCursorScreenPos(ImVec2(tx, p.y + (rowH - ImGui::GetFrameHeight()) * 0.5f));
+				const std::string saveText = L("Save");
+				const float saveW = ImGui::ButtonWidth(saveText.c_str());
+				ImGui::SetNextItemWidth(right - tx - side - saveW - 20.0f * em);
+				ImGui::SetKeyboardFocusHere();
+				const bool done = ImGui::InputText("##rename", g_renameBuffer, sizeof(g_renameBuffer), ImGuiInputTextFlags_EnterReturnsTrue);
+				ImGui::SameLine(0.0f, 6.0f * em);
+				if (done || LabUi::Button(saveText.c_str(), true))
+				{
+					manager.Rename(device.id, g_renameBuffer);
+					g_renaming = false;
+				}
 			}
-		}
-		else
-		{
-			BigText(device.name.c_str(), IM_COL32(240, 240, 245, 255), 1.3f);
-			ImGui::SameLine();
-			if (ImGui::SmallButton(L("Rename").c_str()))
+			else
 			{
-				strncpy_s(g_renameBuffer, device.name.c_str(), _TRUNCATE);
-				g_renaming = true;
+				const float lineH = ImGui::GetTextLineHeight();
+				const float ty = p.y + (rowH - lineH * 2.0f - 2.0f * em) * 0.5f;
+				LabUi::TextEllipsis(draw, ImVec2(tx, ty), right - side * 2.0f - 14.0f * em, device.name.c_str(), LabUi::Text());
+				LabUi::TextEllipsis(draw, ImVec2(tx, ty + lineH + 2.0f * em), right - side * 2.0f - 14.0f * em, KindText(device).c_str(), LabUi::Faint());
+				ImGui::SetCursorScreenPos(ImVec2(right - side * 2.0f - 6.0f * em, p.y + (rowH - side) * 0.5f));
+				if (LabUi::IconButton("##rename_start", LabUi::Icon_Edit, side, LabUi::Soft(), L("Rename").c_str(), false))
+				{
+					strncpy_s(g_renameBuffer, device.name.c_str(), _TRUNCATE);
+					g_renaming = true;
+				}
 			}
+			ImGui::SetCursorScreenPos(ImVec2(right - side, p.y + (rowH - side) * 0.5f));
+			if (LabUi::IconButton("##configure_close", LabUi::Icon_Close, side, LabUi::Soft(), L("Close").c_str(), false))
+				close = true;
+			ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rowH));
+			ImGui::Dummy(ImVec2(contentWidth, 4.0f * em));
 		}
-		ImGui::TextDisabled("%s", KindText(device).c_str());
-		ImGui::EndGroup();
 
-		ImGui::Spacing();
+		// Which player it plays for.
+		ImGui::AlignTextToFramePadding();
 		ImGui::TextUnformatted(L("Plays for").c_str());
-		ImGui::SameLine();
+		ImGui::SameLine(0.0f, 10.0f * em);
 		for (Side side : { Side_P1, Side_P2 })
 		{
 			const bool current = device.side == side;
-			ImGui::PushStyleColor(ImGuiCol_Button, current ? DeviceArt::PlayerColor(side) : IM_COL32(50, 54, 64, 255));
+			ImGui::PushStyleColor(ImGuiCol_Button, current ? DeviceArt::PlayerColor(side) : LabUi::Field());
 			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, DeviceArt::PlayerColor(side, 0.75f));
-			ImGui::PushStyleColor(ImGuiCol_Text, current ? IM_COL32(15, 20, 20, 255) : IM_COL32(230, 230, 235, 255));
-			if (ImGui::Button(side == Side_P1 ? L("Player 1").c_str() : L("Player 2").c_str(), ImVec2(110.0f, 0.0f)) && !current)
+			ImGui::PushStyleColor(ImGuiCol_Text, current ? IM_COL32(15, 20, 20, 255) : LabUi::Text());
+			if (ImGui::Button(side == Side_P1 ? L("Player 1").c_str() : L("Player 2").c_str(), ImVec2(110.0f * em, 0.0f)) && !current)
 				manager.Assign(device.id, side);
 			ImGui::PopStyleColor(3);
 			if (side == Side_P1)
-				ImGui::SameLine();
+				ImGui::SameLine(0.0f, 4.0f * em);
 		}
 
-		ImGui::Spacing();
-		ImGui::SeparatorText(L("What the game sees").c_str());
+		Caption(L("What the game sees").c_str());
 		DeviceArt::DrawGameInput(device.buttons, ImGui::GetFontSize() * 6.0f);
 
-		ImGui::SeparatorText(KindText(device).c_str());
+		Caption(KindText(device).c_str());
 		const float artWidth = device.kind == DeviceKind::Keyboard ? contentWidth : contentWidth * 0.72f;
 		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (contentWidth - artWidth) * 0.5f);
 		DeviceArt::DrawDevice(device, manager.GetMapping(device.id), artWidth);
 
-		ImGui::Spacing();
+		ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
 		const bool custom = manager.HasCustomMapping(device.id);
 		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + contentWidth);
 		if (custom)
 		{
-			ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s",
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s",
 				L("This device uses the buttons set below instead of the game's Button Settings.").c_str());
-			if (ImGui::Button(L("Use the game's Button Settings again").c_str()))
+			if (LabUi::IconTextButton("##mapping_reset", LabUi::Icon_Reset, L("Use the game's Button Settings again").c_str()))
 				manager.ResetMapping(device.id);
 		}
 		else
 		{
-			ImGui::TextDisabled("%s", L("Set this device's buttons in the game's own Button Settings (Options, character select, or the pause menu). They are remembered for this device, on either player.").c_str());
+			LabUi::Hint(L("Set this device's buttons in the game's own Button Settings (Options, character select, or the pause menu). They are remembered for this device, on either player.").c_str());
 		}
 		ImGui::PopTextWrapPos();
 		ImGui::SetNextItemWidth(contentWidth);
 		if (ImGui::CollapsingHeader(L("Change this device's buttons in the mod instead").c_str()))
 			DrawMappingFallback(device);
 
-		ImGui::Spacing();
-		if (ImGui::Button(L("Done").c_str(), ImVec2(120.0f, 0.0f)))
+		ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + contentWidth - ImGui::ButtonWidth(L("Done").c_str()));
+		if (LabUi::Button(L("Done").c_str(), true))
+			close = true;
+		if (close)
 		{
 			StopCapture();
 			g_renaming = false;
@@ -459,20 +551,25 @@ namespace
 		const ImVec2 display = ImGui::GetIO().DisplaySize;
 		ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 		OpaquePopup opaque;
+		ImGui::SetNextWindowSize(ImVec2(360.0f * LabUi::Em(), 0.0f), ImGuiCond_Always);
 		if (ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			ImGui::TextUnformatted(L("Rename").c_str());
-			ImGui::SetNextItemWidth(280.0f);
+			bool close = DialogHeader(LabUi::Icon_Edit, LabUi::Accent(), L("Rename").c_str(),
+				L("Shown on the player cards.").c_str());
+			ImGui::SetNextItemWidth(-1.0f);
 			if (ImGui::IsWindowAppearing())
 				ImGui::SetKeyboardFocusHere();
 			const bool enter = ImGui::InputText("##quick_rename", g_renameBuffer, sizeof(g_renameBuffer), ImGuiInputTextFlags_EnterReturnsTrue);
-			if (enter || ImGui::Button(L("Save").c_str(), ImVec2(120.0f, 0.0f)))
+			ImGui::Dummy(ImVec2(0.0f, 4.0f * LabUi::Em()));
+			const int pressed = DialogButtons({ L("Cancel").c_str(), L("Save").c_str() });
+			if (enter || pressed == 1)
 			{
 				Manager::Get().Rename(g_quickRenameId, g_renameBuffer);
-				ImGui::CloseCurrentPopup();
+				close = true;
 			}
-			ImGui::SameLine();
-			if (ImGui::Button(L("Cancel").c_str(), ImVec2(120.0f, 0.0f)))
+			if (pressed == 0 || (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsAnyItemActive()))
+				close = true;
+			if (close)
 				ImGui::CloseCurrentPopup();
 			ImGui::EndPopup();
 		}
@@ -490,13 +587,17 @@ namespace
 		// centred pivot would land it off to one side (docs/ImGuiModalCentering.md).
 		ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 		OpaquePopup opaque;
+		ImGui::SetNextWindowSize(ImVec2(380.0f * LabUi::Em(), 0.0f), ImGuiCond_Always);
 		if (ImGui::BeginPopupModal(kDisconnectedPopup, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			BigText(L("Controller disconnected").c_str(), IM_COL32(255, 200, 120, 255), 1.25f);
+			bool close = DialogHeader(LabUi::Icon_Block, LabUi::Gold(), L("Controller disconnected").c_str(),
+				g_disconnectedName.empty() ? nullptr : g_disconnectedName.c_str());
 			if (!g_disconnectedName.empty())
-				ImGui::Text(L("%s was unplugged. Plug it back in and it returns to the same player.").c_str(), g_disconnectedName.c_str());
-			ImGui::Spacing();
-			if (ImGui::Button(L("OK").c_str(), ImVec2(120.0f, 0.0f)))
+				LabUi::Hint(FormatText(L("%s was unplugged. Plug it back in and it returns to the same player.").c_str(), g_disconnectedName.c_str()).c_str());
+			ImGui::Dummy(ImVec2(0.0f, 4.0f * LabUi::Em()));
+			if (DialogButtons({ L("OK").c_str() }) == 0 || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+				close = true;
+			if (close)
 				ImGui::CloseCurrentPopup();
 			ImGui::EndPopup();
 		}
@@ -550,29 +651,44 @@ namespace
 			const float width = ImGui::GetContentRegionAvail().x;
 			ImGui::InvisibleButton("##hide_drop", ImVec2(width, height));
 			ImDrawList* draw = ImGui::GetWindowDrawList();
-			draw->AddRectFilled(a, ImVec2(a.x + width, a.y + height), IM_COL32(34, 37, 46, 255), 5.0f);
-			draw->AddRect(a, ImVec2(a.x + width, a.y + height), IM_COL32(120, 126, 140, 255), 5.0f, 0, 1.5f);
+			draw->AddRectFilled(a, ImVec2(a.x + width, a.y + height), LabUi::Panel(LabUi::kCardAlpha), 7.0f * LabUi::Em());
+			draw->AddRect(a, ImVec2(a.x + width, a.y + height), LabUi::Faint(), 7.0f * LabUi::Em(), 0, 1.5f);
 			const std::string text = L("Drop here to hide it");
 			const ImVec2 size = ImGui::CalcTextSize(text.c_str());
-			draw->AddText(ImVec2(a.x + (width - size.x) * 0.5f, a.y + (height - size.y) * 0.5f), IM_COL32(200, 205, 215, 255), text.c_str());
+			draw->AddText(ImVec2(a.x + (width - size.x) * 0.5f, a.y + (height - size.y) * 0.5f), LabUi::Soft(), text.c_str());
 			HideDropTarget(devices);
 			return;
 		}
 		const bool flashing = held;
 
-		ImGui::Spacing();
-		char label[128];
-		snprintf(label, sizeof(label), L("Hidden devices (%d)").c_str(), static_cast<int>(hidden.size()));
-		std::string header = label;
-		if (dragging)
-			header += "  -  " + L("Drop here to hide it");
-		header += "###hidden_devices";
-		ImGui::PushStyleColor(ImGuiCol_Header, flashing ? DeviceArt::PlayerColor(Side_P1, 0.9f) : IM_COL32(40, 44, 54, 255));
-		ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(55, 60, 72, 255));
-		ImGui::PushStyleColor(ImGuiCol_Text, flashing ? IM_COL32(10, 20, 20, 255) : IM_COL32(220, 222, 228, 255));
-		ImGui::SetNextItemOpen(g_hiddenOpen, ImGuiCond_Always);
-		g_hiddenOpen = ImGui::CollapsingHeader(header.c_str());
-		ImGui::PopStyleColor(3);
+		// A slim bar: how many are hidden, and Show / Hide for the list. It lights in Player 1's
+		// colour while a hidden device is pressed, and it is where a dragged device is dropped
+		// to hide it.
+		{
+			const float em = LabUi::Em();
+			char label[128];
+			snprintf(label, sizeof(label), L("%d hidden devices").c_str(), static_cast<int>(hidden.size()));
+			std::string text = label;
+			if (dragging)
+				text += "  -  " + L("Drop here to hide it");
+			ImGui::PushStyleColor(ImGuiCol_ChildBg, flashing ? ImGui::ColorConvertU32ToFloat4(DeviceArt::PlayerColor(Side_P1, 0.45f))
+				: ImGui::ColorConvertU32ToFloat4(LabUi::Panel(LabUi::kCardAlpha)));
+			ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * em);
+			ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * em, 5.0f * em));
+			ImGui::BeginChild("##hidden_bar", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+				ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextDisabled("%s", text.c_str());
+			const std::string toggle = g_hiddenOpen ? L("Hide list") : L("Show list");
+			LabUi::SameLineRight(ImGui::ButtonWidth(toggle.c_str()));
+			if (LabUi::Button(toggle.c_str()))
+				g_hiddenOpen = !g_hiddenOpen;
+			LabUi::ItemTip(L("Devices you hid, never used, or that are unplugged. Drag one onto a player to use it there; drop a device on this bar to hide it.").c_str());
+			ImGui::EndChild();
+			ImGui::PopStyleVar(3);
+			ImGui::PopStyleColor();
+		}
 		HideDropTarget(devices);
 		if (held && !g_hiddenOpen && ImGui::IsItemHovered())
 			ImGui::SetTooltip("%s", L("A hidden device is being pressed. Open the list to see which one.").c_str());
@@ -589,10 +705,10 @@ namespace
 			const float width = ImGui::GetContentRegionAvail().x;
 			const bool active = d->connected && (d->controls.any() || now - d->lastInputMs < kGlowMs);
 			draw->AddRectFilled(a, ImVec2(a.x + width, a.y + height),
-				active ? DeviceArt::PlayerColor(Side_P1, 0.45f) : IM_COL32(34, 37, 46, 255), 5.0f);
+				active ? DeviceArt::PlayerColor(Side_P1, 0.45f) : LabUi::Row(LabUi::kCardAlpha), 5.0f * LabUi::Em());
 			const float iconH = height * 0.62f;
 			DeviceArt::DrawIcon(draw, ImVec2(a.x + 8.0f, a.y + (height - iconH) * 0.5f), iconH,
-				DeviceArt::StyleFor(*d), d->connected ? IM_COL32(200, 205, 215, 255) : IM_COL32(100, 104, 112, 255));
+				DeviceArt::StyleFor(*d), d->connected ? LabUi::Soft() : LabUi::Faint(0.7f));
 			const float textX = a.x + 16.0f + iconH * 1.6f;
 			// Unplugged devices that were never hidden have nothing to show; they reappear on
 			// their own when plugged back in.
@@ -602,11 +718,11 @@ namespace
 			// Name, then why it is here; both shortened to stay clear of the Show button.
 			const float textRight = a.x + width - (canShow ? buttonW + 16.0f : 8.0f);
 			const std::string name = FitText(d->name, textRight - textX);
-			draw->AddText(ImVec2(textX, a.y + height * 0.18f), d->connected ? IM_COL32(225, 228, 235, 255) : IM_COL32(120, 124, 132, 255), name.c_str());
+			draw->AddText(ImVec2(textX, a.y + height * 0.18f), d->connected ? LabUi::Text() : LabUi::Faint(), name.c_str());
 			const float reasonX = textX + ImGui::CalcTextSize(name.c_str()).x + 10.0f;
 			const std::string reason = FitText(HiddenReason(*d), textRight - reasonX);
 			if (!reason.empty())
-				draw->AddText(ImVec2(reasonX, a.y + height * 0.18f), IM_COL32(140, 145, 158, 255), reason.c_str());
+				draw->AddText(ImVec2(reasonX, a.y + height * 0.18f), LabUi::Faint(), reason.c_str());
 
 			if (canShow)
 			{
@@ -635,70 +751,84 @@ namespace
 	void DrawFooter()
 	{
 		Manager& manager = Manager::Get();
-		ImGui::Spacing();
+		const float em = LabUi::Em();
 		if (manager.SteamInputLikely())
 		{
-			ImGui::TextColoredWrapped(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "%s", Messages.Steam_input_active_notice());
-			ImGui::ShowHelpMarkerSameLine(Messages.Steam_input_limitations());
+			LabUi::BeginBanner("##steam_input", LabUi::Gold(0.13f));
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Gold()));
+			ImGui::TextWrapped("%s", Messages.Steam_input_active_notice());
+			ImGui::PopStyleColor();
+			LabUi::ItemTip(Messages.Steam_input_limitations());
+			LabUi::EndBanner();
 		}
 
-		// Each control and its help marker move to the next line together when the menu is too
-		// narrow for both.
-		const float spacing = ImGui::GetStyle().ItemSpacing.x;
-		const float marker = ImGui::HelpMarkerWidth();
-		const std::string autoLabel = L("Automatically detect controllers");
+		// One card: the automatic detection switch, and the three things you do by hand.
+		LabUi::BeginCard("##controller_tools");
 		bool autoDetect = Settings::settingsIni.autoUpdateControllers;
-		if (ImGui::Checkbox(autoLabel.c_str(), &autoDetect))
+		const std::string refreshLabel = L("Refresh");
+		const std::string resetLabel = L("Reset sides");
+		const std::string reportLabel = L("Report");
+		const float bw = [&](const std::string& s, bool icon) {
+			return (icon ? 10.0f * em + 16.0f * em + 6.0f * em + ImGui::CalcTextSize(s.c_str()).x + 10.0f * em : ImGui::ButtonWidth(s.c_str()));
+		}(refreshLabel, true);
+		const float buttonsW = bw + ImGui::ButtonWidth(resetLabel.c_str())
+			+ 10.0f * em + 16.0f * em + 6.0f * em + ImGui::CalcTextSize(reportLabel.c_str()).x + 10.0f * em + 12.0f * em;
+		const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+		ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - 15.0f * em) * 0.5f);
+		if (LabUi::Switch("##auto_detect", &autoDetect, 28.0f / 34.0f))
 		{
 			Settings::settingsIni.autoUpdateControllers = autoDetect;
 			Settings::changeSetting("AutomaticallyUpdateControllers", autoDetect ? "1" : "0");
 			manager.SetAutoDetect(autoDetect);
 		}
-		ImGui::ShowHelpMarkerSameLine(L("Notices controllers being plugged in and out while the game runs. Turn off only if your PC stutters when devices change; then use Refresh after plugging something in.").c_str());
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowStart.y));
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(L("Detect controllers automatically").c_str());
+		LabUi::ItemTip(L("Notices controllers being plugged in and out while the game runs. Turn off only if your PC stutters when devices change; then use Refresh after plugging something in.").c_str());
 
-		const std::string refreshLabel = L("Refresh controllers");
-		const std::string resetLabel = L("Reset sides");
-		const std::string reportLabel = L("Log what's happening now");
-		ImGui::SameLineOrWrap(ImGui::ButtonWidth(refreshLabel.c_str()));
-		if (ImGui::SmallButton(refreshLabel.c_str()))
+		LabUi::SameLineRight(buttonsW);
+		if (LabUi::IconTextButton("##refresh_controllers", LabUi::Icon_Refresh, refreshLabel.c_str()))
 			manager.Refresh();
-		ImGui::SameLineOrWrap(ImGui::ButtonWidth(resetLabel.c_str()) + spacing + marker);
-		if (ImGui::SmallButton(resetLabel.c_str()))
+		LabUi::ItemTip(L("Look for controllers again now (for when automatic detection is off).").c_str());
+		ImGui::SameLine(0.0f, 6.0f * em);
+		if (LabUi::Button(resetLabel.c_str()))
 			manager.ResetAssignments();
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Forgets every device you moved by hand: keyboards go back to Player 1, the first controller to Player 1, the second to Player 2.").c_str());
+		LabUi::ItemTip(L("Forgets every device you moved by hand: keyboards go back to Player 1, the first controller to Player 1, the second to Player 2.").c_str());
 
 		// For testers: one click writes the whole input state and recent presses to DEBUG.txt,
 		// so a report can point at the exact moment something went wrong.
 		static int s_lastReport = -1;
 		static double s_reportShownAt = -100.0;
-		if (ImGui::SmallButton(reportLabel.c_str()))
+		ImGui::SameLine(0.0f, 6.0f * em);
+		if (LabUi::IconTextButton("##controller_report", LabUi::Icon_Bug, reportLabel.c_str()))
 		{
-			s_lastReport = manager.LogReport("the player pressed Log what's happening now");
+			s_lastReport = manager.LogReport("the player pressed Report on the Controllers page");
 			s_reportShownAt = ImGui::GetTime();
 		}
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Found a controller problem? Press this right when it happens: everything about your controllers and your last button presses goes into DEBUG.txt in the BBCF_IM folder for the bug report.").c_str());
+		LabUi::ItemTip(L("Found a controller problem? Press this right when it happens: everything about your controllers and your last button presses goes into DEBUG.txt in the BBCF_IM folder for the bug report.").c_str());
 		if (ImGui::GetTime() - s_reportShownAt < 6.0)
 		{
 			char done[128];
 			snprintf(done, sizeof(done), L("Written to DEBUG.txt as report #%d").c_str(), s_lastReport);
 			const std::string status = s_lastReport > 0 ? std::string(done)
 				: L("Debug logs are off. Turn on Generate debug logs in Settings first.");
-			ImGui::SameLineOrWrap(ImGui::CalcTextSize(status.c_str()).x);
-			ImGui::TextColoredWrapped(s_lastReport > 0 ? ImVec4(0.55f, 0.9f, 0.55f, 1.0f) : ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
-				"%s", status.c_str());
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(s_lastReport > 0 ? LabUi::Good() : LabUi::Gold()));
+			ImGui::TextWrapped("%s", status.c_str());
+			ImGui::PopStyleColor();
 		}
 
 		if (Settings::settingsIni.enableInDevelopmentFeatures)
 		{
-			if (ImGui::SmallButton(Messages.Open_Joy_cpl()))
+			if (LabUi::Button(Messages.Open_Joy_cpl()))
 				ControllerOverrideManager::GetInstance().OpenControllerControlPanel();
 			char steam[128];
 			snprintf(steam, sizeof(steam), Messages.STEAM_INPUT_s(), manager.SteamInputLikely() ? Messages.ON() : Messages.OFF());
-			ImGui::SameLineOrWrap(ImGui::CalcTextSize(steam).x);
+			ImGui::SameLine();
+			ImGui::AlignTextToFramePadding();
 			ImGui::TextDisabled("%s", steam);
 		}
+		LabUi::EndCard();
 	}
 }
 
@@ -714,9 +844,17 @@ void LocalInputPanel::Draw()
 	}
 
 	const std::vector<DeviceView> devices = manager.Devices();
+#ifdef BBCF_DEV_TOOLS
+	static bool s_registered = false;
+	if (!s_registered && TestLink::Active())
+	{
+		s_registered = true;
+		TestLink::RegisterCommand("ctl.ui", [](const std::string& what) { g_devOpen = what; });
+	}
+#endif
 
-	ImGui::TextWrapped("%s", L("Drag a keyboard or controller to the other player to switch sides. Controllers can be plugged in at any time: the first one joins Player 1, the second Player 2. Click one to test it.").c_str());
-	ImGui::Spacing();
+	LabUi::Hint(L("Drag a device to the other player to switch sides. Click one to test it.").c_str());
+	LabUi::ItemTip(L("Controllers can be plugged in at any time: the first one joins Player 1, the second Player 2.").c_str());
 
 	const float spacing = ImGui::GetStyle().ItemSpacing.x;
 	const float avail = ImGui::GetContentRegionAvail().x;
@@ -741,6 +879,22 @@ void LocalInputPanel::Draw()
 	if (!stacked)
 		ImGui::SameLine();
 	DrawCard(Side_P2, devices, cardWidth, cardHeight(stacked ? rows[1] : both), &openConfigure, &target);
+	if (!g_devOpen.empty())
+	{
+		auto first = std::find_if(devices.begin(), devices.end(), [](const DeviceView& d) { return !Hidden(d); });
+		if (first != devices.end())
+		{
+			if (g_devOpen == "configure") { openConfigure = true; target = *first; }
+			else if (g_devOpen == "rename")
+			{
+				g_quickRenameId = first->id;
+				strncpy_s(g_renameBuffer, first->name.c_str(), _TRUNCATE);
+				g_openQuickRename = true;
+			}
+			else if (g_devOpen == "disconnected") { g_disconnectedName = first->name; g_openDisconnected = true; }
+		}
+		g_devOpen.clear();
+	}
 	if (openConfigure)
 	{
 		g_configureId = target.id;

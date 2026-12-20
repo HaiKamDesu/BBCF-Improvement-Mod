@@ -831,6 +831,27 @@ bool PaletteManager::SwitchPalette(CharIndex charIndex, CharPaletteHandle& palHa
 	return true;
 }
 
+bool PaletteManager::ApplyNativeColour(CharPaletteHandle& palHandle, int colour)
+{
+	if (colour < 0 || colour > MAX_PAL_INDEX || !palHandle.IsPaletteDataReady())
+		return false;
+	if (colour == palHandle.GetOrigPalIndex())
+		return true;
+	static IMPL_data_t data;   // ~8 KB: not on the stack
+	data = IMPL_data_t();
+	sprintf_s(data.palInfo.palName, "Colour %d", colour + 1);
+	for (int file = 0; file < TOTAL_PALETTE_FILES; ++file)
+	{
+		char* src = nullptr;
+		if (!palHandle.TryGetPalFileAddr(colour, file, &src) || !src)
+			return false;
+		memcpy(data.file0 + file * IMPL_PALETTE_DATALEN, src, IMPL_PALETTE_DATALEN);
+	}
+	palHandle.SetSelectedCustomPalIndex(0);
+	palHandle.ReplacePalData(&data);
+	return true;
+}
+
 void PaletteManager::ReplacePaletteFile(const char * newPalData, PaletteFile palFile, CharPaletteHandle& palHandle)
 {
 	palHandle.ReplaceSinglePalFile(newPalData, palFile);

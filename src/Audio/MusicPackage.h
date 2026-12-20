@@ -1,6 +1,8 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <memory>
 #include <future>
 #include <map>
@@ -44,7 +46,48 @@ namespace MusicPackage
 		std::atomic<int> doneFiles{ 0 };
 		std::atomic<int> totalFiles{ 0 };
 		float Fraction() const;   // 0..1 by bytes
+		// The file being worked on now (its name as the user knows it), for a progress line.
+		void SetCurrent(const std::string& name);
+		std::string Current() const;
+	private:
+		mutable std::mutex m_lock;
+		std::string m_current;
 	};
+
+	// ---- Content identity --------------------------------------------------------------------
+	// Two songs are the same song when their files hold the same bytes: the first 16 bytes of the
+	// SHA-256 of the file, the same fingerprint music sharing uses to find a song a listener has
+	// already (MusicShare's own copies, SharedMusic/prints.txt). Read in pieces (no whole-file copy).
+	using Print = std::array<unsigned char, 16>;
+	bool PrintOfFile(const std::string& path, Print& out);
+
+	// What a file holds, read without unpacking it: its manifest, and for the entries `printsFor`
+	// names, their unpacked size and fingerprint (each entry is streamed through the hash).
+	struct EntryInfo { long long size = -1; bool printed = false; Print print{}; };
+	struct InspectResult
+	{
+		bool ok = false;
+		std::string error;
+		Manifest manifest;
+		std::map<std::string, EntryInfo> entries;   // archive name -> size / fingerprint
+	};
+	InspectResult Inspect(const std::string& path, const std::string& kind,
+		const std::function<std::vector<std::string>(const Manifest&)>& printsFor,
+		const std::shared_ptr<Progress>& progress = nullptr);
+
+	// Unpacks the entries given (archive name, where it should go, the name shown while it is
+	// unpacked) into new files: never over an existing file, "name (2).ext" when the name is
+	// taken. Each entry that fails is listed with why; the others still come.
+	struct ExtractJob { std::string archive, destination, label; };
+	struct ExtractResult
+	{
+		bool ok = false;                                 // the file could be opened at all
+		std::string error;
+		std::map<std::string, std::string> extracted;    // archive name -> the file it became
+		std::map<std::string, std::string> failed;       // archive name -> why
+	};
+	std::future<ExtractResult> ExtractAsync(const std::string& path, const std::vector<ExtractJob>& jobs,
+		std::shared_ptr<Progress> progress = nullptr);
 
 	struct SongFile
 	{

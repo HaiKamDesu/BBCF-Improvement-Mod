@@ -24,6 +24,10 @@ public:
 	// Must run before the first ImGui frame (that is when menus.ini is parsed).
 	static void RegisterLayoutSettings();
 
+	// The window's headline, "If it lags, whose side is it on?": the answer, the advice under it
+	// and the answer's colour. False outside an online match (no answer to give).
+	static bool GetLagVerdict(std::string* headline, std::string* advice, ImVec4* color);
+
 	// Open and bring to the front (buttons).
 	void OpenFocused();
 	// Ctrl+F2: open and focus, or close if it is already open.

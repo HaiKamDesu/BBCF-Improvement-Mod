@@ -5,11 +5,13 @@
 #include <Windows.h>
 #include <d3d9.h>
 
+#include <cmath>
 #include <vector>
 
 // The only translation unit that pulls in the stb implementation.
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
 #include "stb_image.h"
 
@@ -24,6 +26,7 @@ namespace Branding
 			const wchar_t* resourceName;
 			Logo logo;
 			IDirect3DTexture9* texture = nullptr;
+			bool missing = false;   // not in this build's resources: not looked for again
 		};
 
 		IDirect3DDevice9* g_device = nullptr;
@@ -33,9 +36,20 @@ namespace Branding
 			{ L"Logo_Oceanya.png" },
 			{ L"Logo_Laboratories.png" },
 			{ L"Logo_O_Centered.png" },
+			{ L"Backdrop_Match.jpg" },
+			// The same match at the game's other shapes (it lays its HUD out for each), for the
+			// Interface page's preview. Decoded on first use like the 16:9 one.
+			{ L"Backdrop_Match_16x10.jpg" },
+			{ L"Backdrop_Match_5x3.jpg" },
+			{ L"Backdrop_Match_4x3.jpg" },
+			// The replay database window's logo: the website's (frontend/web/logo.png of the
+			// replay server repo). Decoded on first use like the backdrops.
+			{ L"ReplayDb_Logo.png" },
 		};
 
-		enum { Logo_Oceanya = 0, Logo_Laboratories = 1, Logo_OMark = 2 };
+		// Logo_MatchBackdrop is decoded on first use (Move icons mode), not at device creation:
+		// a 1280x720 picture nobody may ever open is not worth the boot time or the VRAM.
+		enum { Logo_Oceanya = 0, Logo_Laboratories = 1, Logo_OMark = 2, Logo_MatchBackdrop = 3, Logo_ReplayDb = 7 };
 
 		HMODULE OwnModule()
 		{
@@ -158,13 +172,14 @@ namespace Branding
 
 		void CreateOne(LogoSource& source)
 		{
-			if (source.texture)
+			if (source.texture || source.missing)
 				return;
 
 			const unsigned char* data = nullptr;
 			DWORD size = 0;
 			if (!FindEmbeddedPng(source.resourceName, &data, &size))
 			{
+				source.missing = true;
 				LOG(2, "[Branding] Embedded artwork not found in the DLL resources.\n");
 				return;
 			}
@@ -227,8 +242,8 @@ namespace Branding
 		if (g_created || !g_device)
 			return;
 
-		for (LogoSource& source : g_logos)
-			CreateOne(source);
+		for (int i = 0; i < Logo_MatchBackdrop; ++i)
+			CreateOne(g_logos[i]);
 
 		g_created = true;
 	}
@@ -244,4 +259,34 @@ namespace Branding
 	const Logo& Oceanya() { return g_logos[Logo_Oceanya].logo; }
 	const Logo& Laboratories() { return g_logos[Logo_Laboratories].logo; }
 	const Logo& OMark() { return g_logos[Logo_OMark].logo; }
+
+	const Logo& MatchBackdrop()
+	{
+		LogoSource& source = g_logos[Logo_MatchBackdrop];
+		if (!source.texture && g_device)
+			CreateOne(source);
+		return source.logo;
+	}
+
+	const Logo& ReplayDbLogo()
+	{
+		LogoSource& source = g_logos[Logo_ReplayDb];
+		if (!source.texture && !source.missing && g_device)
+			CreateOne(source);
+		return source.logo;
+	}
+
+	const Logo& MatchBackdropFor(float aspect)
+	{
+		// 16:9, 16:10, 5:3, 4:3: the closest shape there is a picture of.
+		static const float kAspects[] = { 16.0f / 9.0f, 16.0f / 10.0f, 5.0f / 3.0f, 4.0f / 3.0f };
+		int best = 0;
+		for (int i = 1; i < 4; ++i)
+			if (std::fabs(kAspects[i] - aspect) < std::fabs(kAspects[best] - aspect))
+				best = i;
+		LogoSource& source = g_logos[Logo_MatchBackdrop + best];
+		if (!source.texture && g_device)
+			CreateOne(source);
+		return source.logo.IsValid() ? source.logo : MatchBackdrop();
+	}
 }

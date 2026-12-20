@@ -8,7 +8,7 @@
 //   choices as the overlay popup (update now / later / skip this version). Updating downloads,
 //   verifies and stages it through the normal pipeline, then hands over to BBCFIMUpdater.exe,
 //   which closes the game, installs and restarts it through Steam.
-// - No such release yet, update checks off, or Wine/Proton: one notice that the mod is off for
+// - No such release yet, or update checks off: one notice that the mod is off for
 //   this game version, with "don't show this again for this game version".
 //
 // Reads CheckUpdates, EnableInDevelopmentFeatures and Language straight from settings.ini:

@@ -143,6 +143,14 @@ a plain `ret`. Slot numbers are vtable slots. Widget vtable layout for `CNetwork
 | 0x00749680 | SCENE_CLobby_Init | 1653 | L1 | Loads lobby assets (fullimg/fhd_ads/fhd_hds, avatar acc bins), builds avatars, then **pushes request 4 to the task without clearing task+0x1C** (lobby state 0x6F/0x70 waits for it). If FUN_00541A00 of the lobby object ==3, may call FUN_006C4330 (network-ready latch). |
 | 0x0074B400 | SCENE_CLobby_Step | 271 | L1 | Per-step: camera/scene setup; when FUN_0073BE40 ready: fade 10, +0x2C++. |
 | 0x0074B510 | SCENE_CLobby_StartBgm | 178 | L1 | Builds a sound cue (0x38C) and fades in (FUN_004BFFB0(100,0)). |
+| 0x004A6620 | Net_RttToDelayTier | 77 | L2 | cdecl(int rttMs) -> tier: <0 -> -1 (unmeasured), <60 -> 4, <100 -> 3, <200 -> 2, <300 -> 1, else 0. Nine callers: 5 badge draws (below), the automatch ping filter (Automatch_Tick), the player-room and ranked join requirement checks (Task6/Task4), and Automatch_DrawMatchFound (LineS..LineD). |
+| 0x00657150 | PlayerRoomList_DrawRows | 3784 | L1 | Player room search list, 50 rows. Badge: `Icon_Draw(font, 0x30 + Net_RttToDelayTier(row vfunc+0x30), x+164, ...)`, skipped when the tier is -1. Twin of 0x00661060. |
+| 0x00661060 | RankedList_DrawRows | 2993 | L1 | Ranked search list, 50 rows, same badge call at x+164+64 (call site 0x00661872 area). |
+| 0x0068FCB0 | Icon_Draw | 1244 | L1 | cdecl(font*, int index, float x, float y, z, alpha, color, int visible, D3DXMATRIX* xf, ...). Draws one 63x63 cell of `icon.hip` (1024x2048 ARGB, 12 cells per row: u = (index % 12) * 63, v = (index / 12) * 63) at 42x42 on screen. Not a font: index 0x30..0x34 are the connection badges. 70 callers. |
+| 0x0070CC90 | Lobby_GetMemberDelayTier | 73 | L1 | cdecl(int member) -> Net_RttToDelayTier(short at [FUN_004A0FE0()+0x22D10 + member*0x98 + 0x9E]) when that slot's +0x4A == 2, else 0. Only caller 0x00727790. |
+| 0x00727790 | Lobby_DrawMemberPlate | 3909 | L1 | 3D lobby member plate (net_col_ square + name). Badge = 0x30 + Lobby_GetMemberDelayTier at x+80, or icon 0x76 (crown) instead. Screen identity from layout only. |
+| 0x00745EC0 | Lobby_DrawState_745EC0 | 3330 | L1 | 3D lobby UI handler (Lobby_CBase_Update dispatch). Badge from RTT field +0x5C of the shown member (piVar2[0x17]), skipped at -1. |
+| 0x007486E0 | Lobby_DrawState_7486E0 | 2147 | L1 | 3D lobby UI handler, same badge from member +0x5C at x+96. |
 | 0x0079E05C | __purecall | 42 | L1 | library: CRT pure-virtual handler. |
 
 Controller functions outside the list but needed to answer the questions. These were read; the
@@ -327,6 +335,30 @@ Message id N -> string at `0x009DE870 + 4*N` (base verified against 6 call sites
 | 0x48 | NTTSK_Creating |
 | 0x49 | NTTSK_Searching |
 | 0x4A | NTTSK_Connecting |
+
+### Connection (Delay) badges
+
+The "bars" shown next to players are **images, not text**: cells 48..52 (0x30..0x34) of `icon.hip`
+(`data/gr/gr_johchu_cmn.pac` -> `fhd_ads.pac`), each a coloured plate with an antenna and a baked
+digit: 0 red, 1 purple, 2 orange, 3 green, 4 white. Every on-screen badge is drawn as
+`Icon_Draw(&DAT_01463EC8, 0x30 + Net_RttToDelayTier(rtt), ...)` from five sites: ranked list,
+player room list, lobby member plate and two lobby UI handlers. Related cells, same atlas:
+59 = "4 + heart", 108..112 = "up-arrow 0..4" (requirement variants, caller not yet found).
+The match-found popup uses separate named glyphs `LineS/LineA/LineB/LineC/LineD` (tier 4..0).
+
+RTT source: the lobby ping/pong, `LobbyData_OnPong` 0x0046B9C0: `(_Xtime_get_ticks() - sent) * 100 / 1e6`.
+`_Xtime_get_ticks` counts 100 ns, so the value is real milliseconds. One sample overwrites the last
+(no averaging). Ranked/room rows copy it into node +0x78 (vfunc +0x30, -1 until measured).
+
+The tier also gates logic (automatch ping filter, room `RANK_RTT_FILTER` / session-flag requirement
+checks). Those must keep using tiers; only the five draw sites are display.
+
+Mod: `ConnectionBadgeMs` (setting `ConnectionBadgeShowsMs`, default off) redirects the rel32 of the
+tier call and of the Icon_Draw call at each of the six sites (five badges + match found) and draws
+"45ms" with `FUN_00655060` (args copied from the ranked row's level label at 0x00661B4B, scale 0.85)
+in the tier's plate colour. The functions are not hooked, so the logic callers stay vanilla.
+Verified in-game 2026-11-11 on the player room list and the ranked list; the three lobby sites and
+match found were not reachable (every lobby empty, no opponent).
 
 ## Flows
 

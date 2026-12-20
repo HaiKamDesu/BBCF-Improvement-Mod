@@ -332,7 +332,7 @@ Most important findings:
 | 0x006A1C40 | Stub_Noop | 15 | L1 | Empty function. |
 | 0x006AF620 | Localize_AppendText | 193 | L1 | Localization append (DLC append idlist). |
 | 0x006AF6F0 | Localize_LoadAppendIdList | 135 | L1 | Loads '_appendidlist.txt' from the catalog after the DLC query (task 1 state 0x1C). |
-| 0x006B2070 | Localize_Helper | 240 | L1 | Localization helper. |
+| 0x006B2070 | Localize_Helper | 240 | L2 | thiscall(table = 0x0161E450, const char* id, int* outIndex), ret 8. Binary search of the loaded localize ids; returns the UTF-16 text or 0 (outIndex -1). Message windows resolve their 64-byte ids through it (via 0x006B2CC0; an unknown id is drawn as the id itself). Text escapes: `^n;` new line. Hooked by the mod (src/Network/SignInRetry.cpp) to answer its own `BBCFIM_*` ids. |
 | 0x006B2FE0 | Localize_AddId | 517 | L1 | Localization id insert ('Localize ID overflow'). |
 | 0x006C3D40 | SaveSeq_State | 95 | L1 | Save sequence state getter. |
 | 0x006C4130 | SaveSeq_Start | 185 | L1 | Starts a save sequence ('SaveSequence'). |
@@ -459,6 +459,7 @@ All counts are frames (the game runs at 60 fps, so 60 frames = 1 s). "Entry" mea
 - **100**: uei idle, then uei Login. Waits at least 60 frames, then polls `Uei_PollLogin`, then shows the toast for 16 more frames.
   - 0: go to **task 3** (profile sync).
   - 100: `LOBBY_CannotLogin` message, TUS latch DAT_00CF77A8 = 1, go to **task 1** (online without uei: no D-codes, no saves).
+    **Mod** (src/Network/SignInRetry.cpp): this failure asks Retry / Continue without saving instead, in a message window opened like state 0x65 does (params: +0x04 message id, +0x8C cursor, +0x90 button count, +0x94 button ids 0x40 each, +0x214 button values; result through 0x006959F0, B gives the button valued 2). Retry re-enters state 100 (WorkMgr_ResetAll + Login), Continue does the vanilla latch + task 1. The mod's own state 0x1A0 holds the question; the call at 0x004A70E6 is repointed at the mod's wrapper.
   - 0x6E: go to 0x65.
 - **0x65**: `LOBBY_RegistConfirm` yes/no. Yes goes to 0x66, no goes to task 1.
 - **0x66**: uei CreateUser. 0 goes back to 100, 100 shows `LOBBY_CannotRegister` and goes to task 1.
@@ -672,7 +673,7 @@ States:
 | F1 | dispatcher 0x004A6FB1 | ISteamUser::BLoggedOn false (networker vt+0x2C >= 100) while in task 1, 3..9 | Steam | Task 1: exit (0xE). Others: 0xD and dialog `NTER_Signout` | Leaves network mode |
 | F2 | dispatcher | netServer tick vt+0x94 >= 100 (netMgr[1] 0x8000000) | Steam/local (part C) | Forced exit 0xD and `NTER_Signout` | Leaves network mode |
 | F3 | task 2 state 3 | init poll >= 100: +0xAB0 == 9 (poll 0x6B) gives RatingAge, else InitError | Steam/server | `NTER_RatingAge` / `NTER_InitError` | Exits (0xE). **Pending init has no timeout** |
-| F4 | task 2/8 state 100 | uei login status 0xB | uei server | `LOBBY_CannotLogin`; TUS latch = 1 | Continues to task 1 without uei. D-codes and saves are off for the session |
+| F4 | task 2/8 state 100 | uei login status 0xB | uei server | `LOBBY_CannotLogin`; TUS latch = 1 | Continues to task 1 without uei. D-codes and saves are off for the session. Mod: task 2 asks Retry / Continue (retry any number of times); task 8 is still vanilla |
 | F5 | task 2/8 state 0x66 | uei create user 0xB | uei server | `LOBBY_CannotRegister` | Task 1 |
 | F6 | task 8 state 0x67 | uei GetLobby 0xB | uei server | `LOBBY_CannotGetLobby` | Back to task 1 |
 | F7 | task 8 state 0x6C | lobbyData join start != 0, or poll result not 0 (0x6C = full) | Steam lobby | `PlayerMatch_ConnectError` / `MemberFull` | Back to the lobby list. **Pending poll has no timeout** |

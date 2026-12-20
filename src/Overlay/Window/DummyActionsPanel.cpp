@@ -1,4 +1,6 @@
 #include "DummyActionsPanel.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Seasonal.h"
 
 #include "Core/HotkeyManager.h"
 #include "Core/logger.h"
@@ -14,8 +16,10 @@
 #include "Game/TasManager.h"
 #include "Game/TrainingSide.h"
 #include "Game/gamestates.h"
+#include "Network/TestLink.h"
 #include "Overlay/Window/ScrWindow.h"
 #include "Overlay/Window/UnlimitedPlaybackWindow.h"
+#include "Overlay/Widget/TasPlaybackEditorView.h"
 #include "Overlay/imgui_utils.h"
 
 #include "imgui.h"
@@ -83,7 +87,23 @@ namespace
 	bool g_animSelectFromDraft = false;
 	char g_animFilter[64] = "";
 	int g_pendingCfSlot = 1;
-	bool g_pendingCfSlotKeepCopy = false;
+	// New CF slot actions keep a copy by default: that is what can be renamed, saved to a
+	// file, sent to another slot and shared in a training file. Off = follow the slot live.
+	bool g_pendingCfSlotKeepCopy = true;
+	// The modal reopened an action that already holds a copy: Done keeps its frames unless
+	// g_cfRecopy asks for the slot's current recording instead.
+	bool g_cfEditingCopy = false;
+	bool g_cfRecopy = false;
+	char g_cfName[128] = "";
+
+	// The frame editor (TasPlaybackEditorView) for an action's own recording, as a normal
+	// window: a captured copy is written back into that action on every change; a live CF slot
+	// entry opens the slot itself, which the editor writes through. Opened from a row's "Edit
+	// recording..." or the CF Recording Slot dialog's "Edit frames...".
+	TasPlaybackEditorView g_recordingEditor;
+	bool g_recordingEditorNeedsOpen = false;
+	int g_recordingEditorTrigger = -1;
+	int g_recordingEditorIndex = -1;
 	std::string g_cfSlotError;
 
 	// The trigger-settings modal is separate from the source modals: it configures WHEN the
@@ -98,6 +118,18 @@ namespace
 
 	// A trigger whose delete needs confirming because it holds several actions.
 	int g_confirmClearTrigger = UnlimitedPlaybackManager::Trigger_Count;
+
+	// Dev builds, in a TestLink copy: "dummy.ui <what> [trigger] [index]" puts one of this
+	// panel's dialogs or menus on screen, for screenshots of each (see RegisterDevCommands).
+	std::string g_devOpen;
+	int g_devTrigger = -1;
+	bool DevTake(const char* what, int trigger = -1)
+	{
+		if (g_devOpen != what || (trigger >= 0 && g_devTrigger >= 0 && g_devTrigger != trigger))
+			return false;
+		g_devOpen.clear();
+		return true;
+	}
 
 	void BeginFilePick(TriggerType trigger, int actionIndex);
 
@@ -123,7 +155,12 @@ namespace
 	// Measured rather than guessed: a hand-picked default is either too short for a library
 	// list or leaves a slab of dead space above the buttons for a one-field form.
 	float g_modalBodyContentHeight = 0.0f;
+	// Height of the dialog's header line (DialogHeader) with its spacing, measured as drawn.
+	float g_modalHeaderHeight = 40.0f;
 	bool g_modalFitPending = false;
+	// The fit is applied over a few frames, not one: the body's rounded sections size
+	// themselves to their content a frame late, so the first measurement comes up short.
+	int g_modalFitFrames = 0;
 
 	// Every modal's size, as the user left it, keyed by its window title. ImGui already keeps
 	// each of these windows separate (they have distinct titles), but it only persists them
@@ -132,6 +169,10 @@ namespace
 	std::map<std::string, ImVec2> g_modalSizes;
 	std::map<std::string, ImVec2> g_modalSizesLogged;
 	bool g_modalApplyRememberedSize = false;
+	// A remembered size was applied: the fit that follows may only make it taller (a size
+	// saved before a modal gained a field must not cut that field off), never smaller.
+	bool g_modalFitGrowOnly = false;
+	ImVec2 g_modalRememberedApplied(0.0f, 0.0f);
 
 	// A clickable label whose hover/press highlight is a faint white wash rather than the
 	// theme's blue Header colour, which reads as a selected list row rather than a button.
@@ -147,33 +188,158 @@ namespace
 		const float width = glyphWidth + ImGui::CalcTextSize(label).x
 			+ (style.FramePadding.x * 2.0f);
 
-		const ImVec2 start = ImGui::GetCursorPos();
-
 		ImGui::PushStyleColor(ImGuiCol_Header,        ImVec4(1.0f, 1.0f, 1.0f, 0.07f));
 		ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
 		ImGui::PushStyleColor(ImGuiCol_HeaderActive,  ImVec4(1.0f, 1.0f, 1.0f, 0.16f));
 		const bool pressed = ImGui::Selectable(id, false, 0, ImVec2(width, 0.0f));
 		ImGui::PopStyleColor(3);
 
-		// Painted over the Selectable that was just drawn.
-		const ImVec2 after = ImGui::GetCursorPos();
-		ImGui::SetCursorPos(ImVec2(start.x + style.FramePadding.x, start.y));
+		// Painted over the Selectable that was just drawn, straight into the draw list: moving
+		// the cursor back to paint it left the layout at a set position ImGui then refused as the
+		// end of a window or group.
+		const ImVec2 rmin = ImGui::GetItemRectMin();
+		const ImVec2 rmax = ImGui::GetItemRectMax();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const float y = rmin.y + (rmax.y - rmin.y - ImGui::GetTextLineHeight()) * 0.5f;
+		float x = rmin.x + style.FramePadding.x;
 		if (glyph)
 		{
-			ImGui::PushStyleColor(ImGuiCol_Text, glyphColor);
-			ImGui::TextUnformatted(glyph);
-			ImGui::PopStyleColor();
-			ImGui::SameLine(0.0f, 4.0f);
-			ImGui::TextUnformatted(label);
+			draw->AddText(ImVec2(x, y), ImGui::GetColorU32(glyphColor), glyph);
+			x += ImGui::CalcTextSize(glyph).x + 4.0f;
+			draw->AddText(ImVec2(x, y), ImGui::GetColorU32(ImGuiCol_Text), label);
 		}
 		else
 		{
-			ImGui::PushStyleColor(ImGuiCol_Text, glyphColor);
-			ImGui::TextUnformatted(label);
-			ImGui::PopStyleColor();
+			draw->AddText(ImVec2(x, y), ImGui::GetColorU32(glyphColor), label);
 		}
-		ImGui::SetCursorPos(after);
 		return pressed;
+	}
+
+	// ---- the dialogs' look (2026-12-16 restyle) ----
+	//
+	// Every dialog of the panel is drawn the same way, matching the Jukebox and TAS dialogs: no
+	// title bar, a header line (an icon in a round field, the title, a faint line saying what it
+	// is for, an x to close), the body, then Cancel and the main button at the bottom right.
+
+	// Solid and a little roomier than a menu popup: a dialog over the menu must not let the text
+	// behind it show through (the overlay's own see-through setting included).
+	struct DialogLook
+	{
+		DialogLook()
+		{
+			const float em = LabUi::Em();
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * em, 12.0f * em));
+			ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 9.0f * em);
+			ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel()));
+			ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.45f));
+		}
+		~DialogLook()
+		{
+			ImGui::PopStyleColor(2);
+			ImGui::PopStyleVar(3);
+		}
+	};
+
+	const ImGuiWindowFlags kDialogFlags = ImGuiWindowFlags_NoTitleBar;
+
+	// The header line. Returns true when its x was pressed.
+	bool DialogHeader(LabUi::Icon icon, ImU32 iconColour, const char* title, const char* note)
+	{
+		const float em = LabUi::Em();
+		const float side = 30.0f * em;
+		const float closeSide = 22.0f * em;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float lineH = ImGui::GetTextLineHeight();
+		const bool twoLines = note && *note;
+		const float textH = twoLines ? lineH * 2.0f + 2.0f * em : lineH;
+		const float rowH = (std::max)(side, textH);
+		const float right = p.x + ImGui::GetContentRegionAvail().x;
+
+		draw->AddCircleFilled(ImVec2(p.x + side * 0.5f, p.y + rowH * 0.5f), side * 0.5f, LabUi::Field(), 32);
+		LabUi::DrawIcon(draw, icon, ImVec2(p.x + side * 0.5f, p.y + rowH * 0.5f), 15.0f * em, iconColour);
+
+		const float textX = p.x + side + 10.0f * em;
+		const float textMax = right - closeSide - 8.0f * em;
+		const float textY = p.y + (rowH - textH) * 0.5f;
+		LabUi::TextEllipsis(draw, ImVec2(textX, textY), textMax, title, LabUi::Text());
+		if (twoLines)
+			LabUi::TextEllipsis(draw, ImVec2(textX, textY + lineH + 2.0f * em), textMax, note, LabUi::Faint());
+
+		ImGui::SetCursorScreenPos(ImVec2(right - closeSide, p.y + (rowH - closeSide) * 0.5f));
+		const bool close = LabUi::IconButton("##dialog_close", LabUi::Icon_Close, closeSide, LabUi::Soft(),
+			L("Close without changing anything").c_str(), false);
+		ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rowH));
+		ImGui::Dummy(ImVec2(0.0f, 6.0f * LabUi::Em()));
+		return close;
+	}
+
+	// Cancel and the main button, at the bottom right. Escape is Cancel. Returns 1 for the main
+	// button (never while it is disabled), -1 for Cancel, 0 for neither.
+	int DialogFooter(const char* primary, bool primaryDisabled = false, const char* primaryTip = nullptr)
+	{
+		const float em = LabUi::Em();
+		const std::string cancel = L("Cancel");
+		const float width = ImGui::ButtonWidth(cancel.c_str()) + 6.0f * em + ImGui::ButtonWidth(primary);
+		const float x = ImGui::GetContentRegionMax().x - width;
+		if (x > ImGui::GetCursorPosX())
+			ImGui::SetCursorPosX(x);
+		int result = 0;
+		if (LabUi::Button(cancel.c_str()))
+			result = -1;
+		ImGui::SameLine(0.0f, 6.0f * em);
+		if (LabUi::Button(primary, true, primaryDisabled))
+			result = 1;
+		if (primaryTip)
+			LabUi::ItemTip(primaryTip);
+		if (result == 0 && ImGui::IsKeyPressed(ImGuiKey_Escape, false)
+			&& ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive())
+			result = -1;
+		return result;
+	}
+
+	// A rounded block of the body that groups related fields (a card, without the page's veil:
+	// the Training page dims its cards while its switch is off, and a dialog must not be).
+	void BeginSection(const char* id)
+	{
+		const float em = LabUi::Em();
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Row()));
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * em);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * em, 8.0f * em));
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+		ImGui::BeginChild(id, ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY,
+			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+		ImGui::PopStyleVar(3);
+		ImGui::PopStyleColor();
+	}
+
+	void EndSection()
+	{
+		ImGui::EndChild();
+	}
+
+	// A section's faint caption, above its block.
+	void SectionCaption(const char* text)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Faint()));
+		ImGui::TextUnformatted(text);
+		ImGui::PopStyleColor();
+	}
+
+	// The name of one field, with its explanation on hover; the control follows at `at`.
+	void FieldLabel(const char* label, float at, const char* tip)
+	{
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(label);
+		LabUi::ItemTip(tip);
+		ImGui::SameLine(at);
+	}
+
+	// Where the controls of a dialog's labelled fields start.
+	float FieldColumn()
+	{
+		return 130.0f * LabUi::Em();
 	}
 
 	// A plain centred confirmation, which does not need the fit-and-remember machinery the
@@ -216,6 +382,8 @@ namespace
 	void RequestModalFit()
 	{
 		g_modalFitPending = true;
+		g_modalFitFrames = 4;
+		g_modalFitGrowOnly = false;
 		// Cleared so a fit can never be applied from the previous modal's measurement.
 		g_modalBodyContentHeight = 0.0f;
 		// A size the user has already settled on beats fitting to content.
@@ -250,7 +418,9 @@ namespace
 		if (g_modalApplyRememberedSize && haveRemembered)
 		{
 			g_modalApplyRememberedSize = false;
-			g_modalFitPending = false;   // a chosen size is not to be second-guessed
+			// A chosen size is kept, but still grown if the content no longer fits in it.
+			g_modalFitGrowOnly = true;
+			g_modalRememberedApplied = rememberedSize;
 			ImGui::SetNextWindowSize(rememberedSize, ImGuiCond_Always);
 			if (display.x > 0.0f && display.y > 0.0f)
 			{
@@ -266,16 +436,34 @@ namespace
 		bool fittedThisFrame = false;
 		if (g_modalFitPending && g_modalBodyContentHeight > 0.0f)
 		{
-			g_modalFitPending = false;
+			if (--g_modalFitFrames <= 0)
+			{
+				g_modalFitPending = false;
+			}
 			fittedThisFrame = true;
 			const ImGuiStyle& style = ImGui::GetStyle();
 			float fitted = g_modalBodyContentHeight
 				+ ModalFooterReserve()
 				+ (style.WindowPadding.y * 2.0f)
-				+ ImGui::GetFrameHeight();   // title bar
+				+ g_modalHeaderHeight;   // the dialog's header line
 			const float ceiling = display.y > 0.0f ? display.y * 0.85f : height;
 			fitted = (std::min)((std::max)(fitted, 120.0f), ceiling);
-			ImGui::SetNextWindowSize(ImVec2(width, fitted), ImGuiCond_Always);
+			if (g_modalFitGrowOnly)
+			{
+				if (fitted > g_modalRememberedApplied.y + 0.5f)
+				{
+					g_modalRememberedApplied.y = fitted;
+					ImGui::SetNextWindowSize(ImVec2((std::max)(g_modalRememberedApplied.x, width), fitted), ImGuiCond_Always);
+				}
+				else
+				{
+					fittedThisFrame = false;
+				}
+			}
+			else
+			{
+				ImGui::SetNextWindowSize(ImVec2(width, fitted), ImGuiCond_Always);
+			}
 		}
 		else
 		{
@@ -325,14 +513,20 @@ namespace
 		// Measured while still inside the child, where the cursor is relative to its content.
 		g_modalBodyContentHeight = ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y;
 		ImGui::EndChild();
-		ImGui::Separator();
+		ImGui::Dummy(ImVec2(0.0f, 2.0f));
 	}
 
 	// The gray caption Unlimited Playback's own context menus use, so these read the same.
+	// Faint and a little smaller, with a rule above it unless it opens the menu.
 	void ContextMenuHeader(const char* text)
 	{
-		ImGui::Separator();
-		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.58f, 0.58f, 1.0f));
+		const float em = LabUi::Em();
+		if (ImGui::GetCursorPosY() > ImGui::GetStyle().WindowPadding.y + 1.0f)
+		{
+			ImGui::Separator();
+		}
+		ImGui::Dummy(ImVec2(170.0f * em, 0.0f));   // menus no narrower than this
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Faint()));
 		ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 0.86f);
 		ImGui::TextUnformatted(text);
 		ImGui::PopFont();
@@ -381,7 +575,14 @@ namespace
 		case Manager::Source_CfSlot:
 		case Manager::Source_Recording:
 			g_pendingCfSlot = action.cfSlot;
-			g_pendingCfSlotKeepCopy = source == Manager::Source_Recording;
+			{
+				const bool editing = actionIndex >= 0 && static_cast<size_t>(actionIndex) < slot.actions.size()
+					&& slot.actions[actionIndex].source == source;
+				g_pendingCfSlotKeepCopy = editing ? source == Manager::Source_Recording : true;
+				g_cfEditingCopy = editing && source == Manager::Source_Recording && !action.recordingFrames.empty();
+			}
+			g_cfRecopy = false;
+			strncpy_s(g_cfName, action.recordingName.c_str(), sizeof(g_cfName) - 1);
 			g_cfSlotError.clear();
 			break;
 		default:
@@ -626,11 +827,13 @@ namespace
 			ImGui::OpenPopup(title);
 			g_settingsNeedsOpen = false;
 		}
-		// Sized for the loop, which carries the most controls of any trigger; the others just
-		// leave whitespace rather than being cut off.
-		BeginCenteredModalLayout(title, 470.0f,
-			trigger == UnlimitedPlaybackManager::Trigger_OnLoop ? 560.0f : 330.0f);
-		if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoScrollbar))
+		const float em = LabUi::Em();
+		// Sized for the loop, which carries the most controls of any trigger; the others are
+		// fitted to their content on the next frame.
+		BeginCenteredModalLayout(title, 470.0f * em,
+			trigger == UnlimitedPlaybackManager::Trigger_OnLoop ? 560.0f * em : 330.0f * em);
+		DialogLook look;
+		if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoScrollbar | kDialogFlags))
 		{
 			// Dismissed by clicking away rather than by a button, so nothing reset the state.
 			g_settingsTrigger = UnlimitedPlaybackManager::Trigger_Count;
@@ -642,12 +845,14 @@ namespace
 
 		RememberModalSize(title);
 
-		BeginModalBody();
+		const float headerTop = ImGui::GetCursorPosY();
+		const bool closePressed = DialogHeader(LabUi::Icon_Settings, LabUi::Accent(),
+			FormatText(L("%s settings").c_str(), L(Manager::TriggerLabel(trigger)).c_str()).c_str(),
+			FormatText(L("Fires %s.").c_str(), L(Manager::TriggerWhen(trigger)).c_str()).c_str());
+		g_modalHeaderHeight = ImGui::GetCursorPosY() - headerTop;
 
-		ContextMenuHeader(L(Manager::TriggerLabel(trigger)).c_str());
-		ImGui::TextWrapped("%s", FormatText(L("Fires %s.").c_str(),
-			L(Manager::TriggerWhen(trigger)).c_str()).c_str());
-		ImGui::VerticalSpacing(4);
+		BeginModalBody();
+		const float column = FieldColumn();
 
 		// The loop has no cooldown or delay of its own - its pacing is the setup and ending
 		// times below.
@@ -661,127 +866,146 @@ namespace
 				|| trigger == UnlimitedPlaybackManager::Trigger_Wakeup
 				|| trigger == UnlimitedPlaybackManager::Trigger_OnHitRecovery);
 
-			ImGui::TextUnformatted(L("Delay").c_str());
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(110.0f);
-			if (ImGui::InputInt("##trigger_delay", &config.delayFrames) && !canFireEarly
-				&& config.delayFrames < 0)
-			{
-				// Only a condition the game counts down to can be anticipated.
-				config.delayFrames = 0;
-			}
-			ImGui::SameLine();
-			ImGui::ShowHelpMarker(canFireEarly
+			SectionCaption(L("Timing").c_str());
+			BeginSection("##timing");
+			FieldLabel(L("Delay").c_str(), column, canFireEarly
 				? L("Frames between the condition and the action. Positive waits, for making a reversal late on purpose. NEGATIVE fires early, which is how a reversal's motion gets delivered before the dummy is actionable so the attack lands on the first frame it can - about the length of the motion, so -3 for a 623C. Only wakeup, the block gap, on hit and throw tech can go negative, because those are the conditions the game counts toward and can therefore be anticipated.").c_str()
 				: L("Frames to wait after the trigger condition before the action starts, for making a reversal late on purpose.").c_str());
-			if (canFireEarly && config.delayFrames < 0)
+			// Only a condition the game counts down to can be anticipated.
+			if (!canFireEarly && config.delayFrames < 0)
 			{
-				ImGui::SameLine();
-				ImGui::TextDisabled("%s", FormatText(L("%df early").c_str(), -config.delayFrames).c_str());
+				config.delayFrames = 0;
+			}
+			LabUi::Stepper("##trigger_delay", &config.delayFrames, canFireEarly ? -60 : 0, 999, "%df");
+			ImGui::SameLine(0.0f, 8.0f * em);
+			ImGui::AlignTextToFramePadding();
+			if (config.delayFrames < 0)
+			{
+				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Gold()));
+				ImGui::TextUnformatted(FormatText(L("%df early").c_str(), -config.delayFrames).c_str());
+				ImGui::PopStyleColor();
+			}
+			else
+			{
+				ImGui::TextDisabled("%s", config.delayFrames == 0 ? L("right away").c_str()
+					: canFireEarly ? L("late on purpose; below 0 fires early").c_str() : L("late on purpose").c_str());
 			}
 
-			ImGui::TextUnformatted(L("Cooldown").c_str());
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(110.0f);
-			if (ImGui::InputInt("##trigger_cooldown", &config.cooldownFrames) && config.cooldownFrames < 1)
+			FieldLabel(L("Cooldown").c_str(), column,
+				L("Blocks this trigger from firing again for this many frames after it activates.").c_str());
+			if (config.cooldownFrames < 1)
 			{
 				config.cooldownFrames = 1;
 			}
-			ImGui::SameLine();
-			ImGui::ShowHelpMarker(L("Blocks this trigger from firing again for this many frames after it activates.").c_str());
+			LabUi::Stepper("##trigger_cooldown", &config.cooldownFrames, 1, 999, "%df");
+			ImGui::SameLine(0.0f, 8.0f * em);
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextDisabled("%s", L("before it can fire again").c_str());
+			EndSection();
 		}
 
+		SectionCaption(L("Actions").c_str());
+		BeginSection("##actions");
 		// With more than one action, how the trigger chooses between them - the same three
 		// orders the Playback Library offered, since a trigger's list is what a library was.
 		if (Manager::Instance().Get(trigger).actions.size() > 1)
 		{
-			ImGui::VerticalSpacing(4);
-			ImGui::TextUnformatted(L("Picking order").c_str());
-			ImGui::SameLine();
-			ImGui::ShowHelpMarker(L("How the trigger chooses between its actions when it fires. Only actions that are on are considered.").c_str());
+			FieldLabel(L("Picking order").c_str(), column,
+				L("How the trigger chooses between its actions when it fires. Only actions that are on are considered.").c_str());
 			int mode = Manager::Instance().Get(trigger).selectionMode;
-			const char* modes[] = { L("Random").c_str(), L("Sequential").c_str(), L("Non-repeating Random").c_str() };
-			ImGui::SetNextItemWidth(220.0f);
-			if (ImGui::Combo("##trigger_picking", &mode, modes, IM_ARRAYSIZE(modes)))
+			const std::string modeNames[] = { L("Random"), L("In order"), L("No repeats") };
+			const char* modes[] = { modeNames[0].c_str(), modeNames[1].c_str(), modeNames[2].c_str() };
+			if (LabUi::Segment("##trigger_picking", modes, IM_ARRAYSIZE(modes), &mode))
 			{
 				Manager::Instance().SetSelectionMode(trigger, mode);
 			}
 		}
-
-		ImGui::VerticalSpacing(4);
-		ImGui::Checkbox(L("Mirror for the other side").c_str(), &config.autoMirror);
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Flips left and right when the dummy is on the opposite side from the one this action was written or recorded on, so a forward motion stays forward. Turn it off for something that depends on an absolute direction, like a corner setup.").c_str());
+		LabUi::OptionSwitch("##mirror", &config.autoMirror, L("Mirror for the other side").c_str(),
+			L("so a forward motion stays forward").c_str(),
+			L("Flips left and right when the dummy is on the opposite side from the one this action was written or recorded on, so a forward motion stays forward. Turn it off for something that depends on an absolute direction, like a corner setup.").c_str());
+		EndSection();
 
 		if (trigger == UnlimitedPlaybackManager::Trigger_KeyPress)
 		{
-			ImGui::VerticalSpacing(4);
-			ImGui::TextUnformatted(L("Hotkey").c_str());
-			ImGui::SameLine();
+			SectionCaption(L("Hotkey").c_str());
+			BeginSection("##hotkey");
+			FieldLabel(L("Hotkey").c_str(), column,
+				L("The key that fires this trigger. It is a global binding, shared with the Settings window's Hotkeys.").c_str());
 			DrawPlaybackHotkeyBind(playback, HotkeyManager::Hotkey_UnlimitedPlaybackTrigger);
+			EndSection();
 		}
 
 		if (trigger == UnlimitedPlaybackManager::Trigger_OnLoop)
 		{
-			ImGui::VerticalSpacing(4);
-			ImGui::TextUnformatted(L("Start and stop hotkey").c_str());
-			ImGui::SameLine();
+			SectionCaption(L("Loop").c_str());
+			BeginSection("##loop");
+			FieldLabel(L("Start and stop hotkey").c_str(), column + 30.0f * em,
+				L("The key that starts the loop, and stops it again. It is a global binding, shared with the Settings window's Hotkeys.").c_str());
 			DrawPlaybackHotkeyBind(playback, HotkeyManager::Hotkey_UnlimitedPlaybackLoop);
 
-			ImGui::VerticalSpacing(4);
 			float setupSeconds = playback.GetLoopSetupSeconds();
-			ImGui::TextUnformatted(L("Setup time (s)").c_str());
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(110.0f);
-			if (ImGui::InputFloat("##loop_setup", &setupSeconds, 0.5f))
+			FieldLabel(L("Setup time").c_str(), column + 30.0f * em,
+				L("How long the loop waits before each run, so you can get into position.").c_str());
+			if (LabUi::StepperF("##loop_setup", &setupSeconds, 0.0f, 60.0f, 0.5f, "%.1fs"))
 			{
 				playback.SetLoopSetupSeconds(setupSeconds);
 			}
-			ImGui::SameLine();
-			ImGui::ShowHelpMarker(L("How long the loop waits before each run, so you can get into position.").c_str());
 
 			float endingSeconds = playback.GetLoopEndingSeconds();
-			ImGui::TextUnformatted(L("Ending time (s)").c_str());
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(110.0f);
-			if (ImGui::InputFloat("##loop_ending", &endingSeconds, 0.5f))
+			FieldLabel(L("Ending time").c_str(), column + 30.0f * em,
+				L("How long the loop lets the run play out before resetting.").c_str());
+			if (LabUi::StepperF("##loop_ending", &endingSeconds, 0.0f, 60.0f, 0.5f, "%.1fs"))
 			{
 				playback.SetLoopEndingSeconds(endingSeconds);
 			}
-			ImGui::SameLine();
-			ImGui::ShowHelpMarker(L("How long the loop lets the run play out before resetting.").c_str());
+			EndSection();
 
-			ImGui::VerticalSpacing(4);
+			SectionCaption(L("Between runs").c_str());
+			BeginSection("##loop_reset");
 			bool restartLab = playback.GetLoopRestartLabState();
-			if (ImGui::Checkbox(L("Reset the lab between runs").c_str(), &restartLab))
+			if (LabUi::OptionSwitch("##restart_lab", &restartLab, L("Reset the lab between runs").c_str(),
+					L("positions, health and meter").c_str(),
+					L("Puts the lab back to its reset position before every run, so each one starts the same.").c_str()))
 			{
 				playback.SetLoopRestartLabState(restartLab);
 			}
-			int restartMode = playback.GetLoopRestartMode();
-			ImGui::TextUnformatted(L("Reset position").c_str());
+			FieldLabel(L("Reset position").c_str(), column,
+				L("Where both characters stand when the lab resets between runs. \"Where I set it\" uses a position you save with the button below.").c_str());
 			static const char* kResetModes[] = { "Middle", "Left corner", "Right corner", "Where I set it" };
-			for (int i = 0; i < 4; ++i)
+			const std::string resetNames[] = { L(kResetModes[0]), L(kResetModes[1]), L(kResetModes[2]), L(kResetModes[3]) };
+			const char* resetLabels[] = { resetNames[0].c_str(), resetNames[1].c_str(), resetNames[2].c_str(), resetNames[3].c_str() };
+			int restartMode = playback.GetLoopRestartMode();
+			if (LabUi::Segment("##reset_position", resetLabels, 4, &restartMode))
 			{
-				if (i) { ImGui::SameLine(); }
-				if (ImGui::RadioButton(L(kResetModes[i]).c_str(), restartMode == i))
-				{
-					playback.SetLoopRestartMode(i);
-				}
+				playback.SetLoopRestartMode(restartMode);
 			}
 			if (playback.GetLoopRestartMode() == UnlimitedPlaybackManager::LoopReset_Custom)
 			{
-				if (ImGui::Button(L("Save the current position").c_str()))
+				ImGui::SetCursorPosX(column);
+				if (LabUi::IconTextButton("##save_position", LabUi::Icon_Pin, L("Save the current position").c_str()))
 				{
 					playback.CaptureLoopCustomSnapshot();
 				}
-				ImGui::SameLine();
-				ImGui::TextDisabled("%s", playback.HasLoopCustomSnapshot()
-					? L("saved").c_str() : L("nothing saved yet").c_str());
+				ImGui::SameLine(0.0f, 8.0f * em);
+				ImGui::AlignTextToFramePadding();
+				if (playback.HasLoopCustomSnapshot())
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Good()));
+					ImGui::TextUnformatted(L("saved").c_str());
+					ImGui::PopStyleColor();
+				}
+				else
+				{
+					ImGui::TextDisabled("%s", L("nothing saved yet").c_str());
+				}
 			}
+			EndSection();
 		}
 
 		EndModalBodyAndSeparate();
-		if (ImGui::Button(L("Done").c_str()))
+		const int answer = DialogFooter(L("Done").c_str(), false,
+			L("Cancel puts these settings back. A hotkey you rebound stays rebound - that is a global binding, not part of this trigger.").c_str());
+		if (answer > 0)
 		{
 			g_settingsBackupValid = false;
 			g_settingsTrigger = UnlimitedPlaybackManager::Trigger_Count;
@@ -789,8 +1013,7 @@ namespace
 			Manager::Instance().Save();
 			ImGui::CloseCurrentPopup();
 		}
-		ImGui::SameLine();
-		if (ImGui::Button(L("Cancel").c_str()))
+		else if (answer < 0 || closePressed)
 		{
 			if (g_settingsBackupValid)
 			{
@@ -805,8 +1028,6 @@ namespace
 			g_settingsTrigger = UnlimitedPlaybackManager::Trigger_Count;
 			ImGui::CloseCurrentPopup();
 		}
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Cancel puts these settings back. A hotkey you rebound stays rebound - that is a global binding, not part of this trigger.").c_str());
 		ImGui::EndPopup();
 	}
 
@@ -858,13 +1079,24 @@ namespace
 		Manager& manager = Manager::Instance();
 		const bool anyConfigured = manager.AssignedCount() > 0;
 
-		// The Selectable is drawn first and the label painted back over it, so its
-		// highlight covers the plus as well. Drawing the plus first and the Selectable
-		// after left the lit area starting after the plus, cutting it in half.
-		if (DrawFaintSelectable("##dummy_add_action_btn", "+", L("Add Action").c_str(),
-				ImVec4(0.35f, 0.80f, 0.35f, 1.0f)))
+		// An outlined button with a plus, under the list (2026-12-13 Training page redesign).
 		{
-			ImGui::OpenPopup("##dummy_add_action");
+			const float em = LabUi::Em();
+			const std::string label = L("Add an action");
+			const float h = ImGui::GetFrameHeight();
+			const ImVec2 size(10.0f * em + 12.0f * em + 6.0f * em + ImGui::CalcTextSize(label.c_str()).x + 10.0f * em, h);
+			const ImVec2 pos = ImGui::GetCursorScreenPos();
+			if (ImGui::InvisibleButton("##dummy_add_action_btn", size))
+			{
+				ImGui::OpenPopup("##dummy_add_action");
+			}
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+			if (ImGui::IsItemHovered())
+				draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), LabUi::RowHover(), 5.0f * em);
+			draw->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), LabUi::Line(), 5.0f * em, 0, 1.0f);
+			LabUi::DrawIcon(draw, LabUi::Icon_Plus, ImVec2(pos.x + 10.0f * em + 6.0f * em, pos.y + h * 0.5f), 12.0f * em, LabUi::Good());
+			draw->AddText(ImVec2(pos.x + 10.0f * em + 12.0f * em + 6.0f * em, pos.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
+				LabUi::Soft(), label.c_str());
 		}
 
 		// Only worth offering when there is something to clear. Behind a confirmation
@@ -872,6 +1104,7 @@ namespace
 		if (anyConfigured)
 		{
 			ImGui::SameLine(0.0f, 12.0f);
+			ImGui::AlignTextToFramePadding();
 			if (DrawFaintSelectable("##dummy_clear_all_btn", nullptr, L("Clear All").c_str(),
 					ImVec4(0.90f, 0.35f, 0.35f, 1.0f)))
 			{
@@ -879,24 +1112,35 @@ namespace
 			}
 		}
 
+		if (DevTake("clearall")) { ImGui::OpenPopup(L("Clear every dummy action?").c_str()); }
+		if (DevTake("addmenu")) { ImGui::OpenPopup("##dummy_add_action"); }
 		CenterModalOnAppearing();
-		if (ImGui::BeginPopupModal(L("Clear every dummy action?").c_str(), nullptr,
-				ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			ImGui::TextUnformatted(
-				L("This removes every trigger and every action in them.").c_str());
-			ImGui::VerticalSpacing(6);
-			if (ImGui::Button(L("Clear All").c_str()))
+			DialogLook look;
+			ImGui::SetNextWindowSize(ImVec2(400.0f * LabUi::Em(), 0.0f), ImGuiCond_Always);
+			if (ImGui::BeginPopupModal(L("Clear every dummy action?").c_str(), nullptr,
+					ImGuiWindowFlags_AlwaysAutoResize | kDialogFlags))
 			{
-				manager.ClearAll();
-				ImGui::CloseCurrentPopup();
+				const bool closePressed = DialogHeader(LabUi::Icon_Trash, LabUi::Bad(),
+					L("Clear every dummy action?").c_str(),
+					FormatText(L("%d triggers, %d actions").c_str(), static_cast<int>(manager.AssignedCount()), [&]() {
+						int n = 0;
+						for (TriggerType t : Manager::TriggerOrder()) { n += static_cast<int>(manager.Get(t).actions.size()); }
+						return n;
+					}()).c_str());
+				LabUi::Hint(L("This removes every trigger and every action in them. Export the training file first if you want to keep them.").c_str());
+				ImGui::Dummy(ImVec2(0.0f, 4.0f * LabUi::Em()));
+				const int answer = DialogFooter(L("Clear All").c_str());
+				if (answer > 0)
+				{
+					manager.ClearAll();
+				}
+				if (answer != 0 || closePressed)
+				{
+					ImGui::CloseCurrentPopup();
+				}
+				ImGui::EndPopup();
 			}
-			ImGui::SameLine();
-			if (ImGui::Button(L("Cancel").c_str()))
-			{
-				ImGui::CloseCurrentPopup();
-			}
-			ImGui::EndPopup();
 		}
 
 		if (ImGui::BeginPopup("##dummy_add_action"))
@@ -992,6 +1236,8 @@ namespace
 		std::vector<size_t> remove;
 		int editIndex = -1;
 		int renameIndex = -1;
+		int keepCopyIndex = -1;
+		int editRecordingIndex = -1;
 		int sendIndex = -1;
 		int saveIndex = -1;
 		int setIndexOf = -1;
@@ -1027,6 +1273,152 @@ namespace
 			|| action.source == Manager::Source_File;
 	}
 
+	// A captured recording is the slot's raw memory, two bytes per frame (input byte, then a
+	// zero); the frame editor works on one byte per frame. Same conversion as the playback
+	// library's entries (CompactPlaybackBytes / ExpandPlaybackBytes). Handing the raw bytes to
+	// the editor showed every frame followed by a fake neutral one, and Trim cut one byte off
+	// the front, shifting every frame after it.
+	std::vector<char> CompactRecording(const std::vector<char>& raw)
+	{
+		std::vector<char> compact;
+		compact.reserve(raw.size() / 2);
+		for (size_t i = 0; i + 1 < raw.size(); i += 2) { compact.push_back(raw[i]); }
+		return compact;
+	}
+
+	std::vector<char> ExpandRecording(const std::vector<char>& compact)
+	{
+		std::vector<char> raw;
+		raw.reserve(compact.size() * 2);
+		for (char input : compact) { raw.push_back(input); raw.push_back(0); }
+		return raw;
+	}
+
+	// "Edit recording..." on a row.
+	void OpenRecordingEditor(TriggerType trigger, int index)
+	{
+		const Manager::Trigger& slot = Manager::Instance().Get(trigger);
+		if (index < 0 || static_cast<size_t>(index) >= slot.actions.size()) { return; }
+		const Manager::Action& action = slot.actions[index];
+		bool opened = false;
+		if (action.source == Manager::Source_Recording)
+		{
+			const std::string name = action.recordingName.empty()
+				? FormatText(L("Slot %d").c_str(), action.cfSlot) : action.recordingName;
+			opened = g_recordingEditor.OpenBuffer(name, CompactRecording(action.recordingFrames), action.recordingFacingLeft);
+		}
+		else if (action.source == Manager::Source_CfSlot)
+		{
+			opened = g_recordingEditor.OpenCfSlot(action.cfSlot);
+		}
+		if (!opened) { return; }
+		g_recordingEditor.SetLiveApply(true);
+		g_recordingEditorTrigger = static_cast<int>(trigger);
+		g_recordingEditorIndex = index;
+		g_recordingEditorNeedsOpen = true;
+	}
+
+	// A normal window, not a modal: the game keeps running behind it, so the recording can be
+	// edited and tried in turn. Live by default (TasPlaybackEditorView::SetLiveApply).
+	void DrawRecordingEditorWindow()
+	{
+		if (!g_recordingEditor.IsOpen()) { return; }
+		if (g_recordingEditorNeedsOpen)
+		{
+			const ImVec2 center(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y * 0.5f);
+			ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+			ImGui::SetNextWindowSize(ImVec2(760.0f, 560.0f), ImGuiCond_FirstUseEver);
+			ImGui::SetNextWindowFocus();
+			g_recordingEditorNeedsOpen = false;
+		}
+		bool open = true;
+		// The mod's look around the frame editor too (it is drawn in it already): solid enough
+		// to read over the game, and no smaller than its toolbar.
+		LabUi::Scope look;
+		const float em = LabUi::Em();
+		ImGui::SetNextWindowSizeConstraints(ImVec2(520.0f * em, 320.0f * em), ImVec2(FLT_MAX, FLT_MAX));
+		ImGui::SetNextWindowBgAlpha(0.97f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 9.0f * em);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * em, 10.0f * em));
+		const bool visible = ImGui::Begin((L("Edit recording") + "###dummyrecording").c_str(), &open, ImGuiWindowFlags_NoCollapse);
+		ImGui::PopStyleVar(2);
+		if (visible)
+		{
+			// What is being edited, and that it plays as it changes.
+			{
+				const Manager::Trigger& slot = Manager::Instance().Get(static_cast<TriggerType>(g_recordingEditorTrigger));
+				std::string what = L(Manager::TriggerLabel(static_cast<TriggerType>(g_recordingEditorTrigger)));
+				if (g_recordingEditorIndex >= 0 && static_cast<size_t>(g_recordingEditorIndex) < slot.actions.size())
+				{
+					what += "  -  " + Manager::ActionDisplay(slot.actions[g_recordingEditorIndex]);
+				}
+				const ImVec2 p = ImGui::GetCursorScreenPos();
+				const float side = ImGui::GetFrameHeight();
+				LabUi::DrawIcon(ImGui::GetWindowDrawList(), LabUi::Icon_Edit, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), 14.0f * em, LabUi::Accent());
+				ImGui::Dummy(ImVec2(side, side));
+				ImGui::SameLine(0.0f, 6.0f * em);
+				ImGui::AlignTextToFramePadding();
+				ImGui::TextUnformatted(what.c_str());
+				ImGui::SameLine(0.0f, 10.0f * em);
+				ImGui::TextDisabled("%s", L("changes play right away").c_str());
+				LabUi::ItemTip(L("Each change is written into the action as you make it, so the next time the trigger fires it plays the edited recording. Cancel in the editor puts the recording back as it was when you opened it.").c_str());
+			}
+			switch (g_recordingEditor.Draw())
+			{
+			case TasPlaybackEditorView::Outcome::Saved:
+			{
+				Manager& manager = Manager::Instance();
+				const TriggerType trigger = static_cast<TriggerType>(g_recordingEditorTrigger);
+				const Manager::Trigger& slot = manager.Get(trigger);
+				if (g_recordingEditorIndex >= 0 && static_cast<size_t>(g_recordingEditorIndex) < slot.actions.size()
+					&& slot.actions[g_recordingEditorIndex].source == Manager::Source_Recording)
+				{
+					// A live slot was written through by the editor itself; a copy is ours.
+					Manager::Action action = slot.actions[g_recordingEditorIndex];
+					action.recordingFrames = ExpandRecording(g_recordingEditor.Frames());
+					action.recordingFacingLeft = g_recordingEditor.FacingLeft();
+					manager.Replace(trigger, static_cast<size_t>(g_recordingEditorIndex), action);
+				}
+				break;
+			}
+			case TasPlaybackEditorView::Outcome::Closed:
+				open = false;
+				break;
+			default:
+				break;
+			}
+		}
+		ImGui::End();
+		if (!open)
+		{
+			g_recordingEditor.Close();
+		}
+	}
+
+	// "Keep a copy" on a live CF slot action: capture the slot now and make it a recording.
+	void KeepSlotCopy(TriggerType trigger, int index)
+	{
+		Manager& manager = Manager::Instance();
+		const Manager::Trigger& slot = manager.Get(trigger);
+		if (index < 0 || static_cast<size_t>(index) >= slot.actions.size()) { return; }
+		Manager::Action action = slot.actions[index];
+		if (action.source != Manager::Source_CfSlot) { return; }
+		std::vector<char> frames;
+		bool facingLeft = false;
+		if (!UnlimitedPlaybackManager::Instance().ReadSlotRecording(action.cfSlot, &frames, &facingLeft) || frames.empty())
+		{
+			return;
+		}
+		action.source = Manager::Source_Recording;
+		action.recordingFrames = frames;
+		action.recordingFacingLeft = facingLeft;
+		if (action.recordingName.empty())
+		{
+			action.recordingName = FormatText(L("Slot %d").c_str(), action.cfSlot);
+		}
+		manager.Replace(trigger, static_cast<size_t>(index), action);
+	}
+
 	void BeginActionSave(TriggerType trigger, int index)
 	{
 		if (NativeFileDialog::IsOpen()) { return; }
@@ -1037,7 +1429,8 @@ namespace
 		request.title = L("Save this action as a playback file");
 		request.filters.push_back({ L("Playback file"), "*.playback" });
 		request.defaultExtension = "playback";
-		std::string name = Manager::ActionSourceSummary(slot.actions[index]);
+		std::string name = Manager::ActionName(slot.actions[index]);
+		if (name.empty()) { name = Manager::ActionSourceSummary(slot.actions[index]); }
 		for (char& ch : name) { if (strchr("\\/:*?\"<>|", ch)) { ch = '_'; } }
 		request.initialPath = UnlimitedPlaybackManager::Instance().GetLibraryFolderPublic() + "\\" + name + ".playback";
 		if (NativeFileDialog::Open(kSaveDialogToken, request))
@@ -1064,36 +1457,44 @@ namespace
 
 		ImGui::PushID(i);
 
+		// The row's buttons show while the mouse is over it.
+		const ImVec2 actionRowMin = ImGui::GetCursorScreenPos();
+		const bool actionRowHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+			ImGui::IsMouseHoveringRect(actionRowMin, ImVec2(actionRowMin.x + ImGui::GetContentRegionAvail().x,
+				actionRowMin.y + ImGui::GetFrameHeight()));
 		if (multi)
 		{
-			bool on = action.enabled;
-			if (ImGui::Checkbox("##action_on", &on))
+			// Clicking the dot of one of a selection switches the selection.
+			if (LabUi::Dot("##action_on", action.enabled, L("Turn this action on or off").c_str()))
 			{
-				// Ticking one of a selection ticks the selection.
-				manager.SetActionsEnabled(trigger, RowGroup(trigger, i), on);
-			}
-			if (ImGui::IsItemHovered())
-			{
-				ImGui::SetTooltip("%s", L("Turn this action on or off").c_str());
+				manager.SetActionsEnabled(trigger, RowGroup(trigger, i), !action.enabled);
 			}
 			ImGui::SameLine(0.0f, 6.0f);
 		}
 		else
 		{
-			// A lone action has no switch: it is the trigger's whole content.
-			ImGui::TextDisabled("-");
+			// A lone action has no switch: it is the trigger's whole content. Its dot is only a mark.
+			const ImVec2 at = ImGui::GetCursorScreenPos();
+			const float side = 14.0f * LabUi::Em();
+			ImGui::Dummy(ImVec2(side, ImGui::GetFrameHeight()));
+			ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(at.x + side * 0.5f, at.y + ImGui::GetFrameHeight() * 0.5f),
+				4.0f * LabUi::Em(), LabUi::Accent(0.55f), 16);
 			ImGui::SameLine(0.0f, 6.0f);
 		}
 
 		// Buttons pinned to the right; the row's label takes the rest.
-		const float buttonsWidth = 78.0f;
+		const float rowIconSide = ImGui::GetFrameHeight() - 2.0f * LabUi::Em();
+		const float rowIconGap = 2.0f * LabUi::Em();
+		const float buttonsWidth = rowIconSide * 3.0f + rowIconGap * 2.0f;
 		const float buttonsAt = ImGui::GetContentRegionMax().x - buttonsWidth;
 		const float labelStart = ImGui::GetCursorPosX();
 		const float labelWidth = (std::max)(60.0f, buttonsAt - labelStart - 8.0f);
 
-		std::string detail = L(Manager::SourceLabel(action.source));
-		const std::string summary = Manager::ActionSummary(action);
-		if (!summary.empty()) { detail += "  -  " + summary; }
+		// A named action shows only its name; the description moves to the tooltip.
+		const std::string description = Manager::ActionDescription(action);
+		const bool named = !Manager::ActionName(action).empty();
+		const std::string summary = Manager::ActionDisplay(action);
+		std::string detail = summary;
 		if (multi && !action.enabled) { detail += "  "; detail += L("(off)"); }
 
 		// A Selectable the label is painted over, so the row can be picked and dragged and
@@ -1109,9 +1510,20 @@ namespace
 		}
 		ImGui::PopStyleColor(3);
 		const ImVec2 rowMax = ImGui::GetItemRectMax();
-		if (ImGui::IsItemHovered() && !runnable)
+		if (ImGui::IsItemHovered() && !ImGui::IsDragDropActive())
 		{
-			ImGui::SetTooltip("%s", L("This action is not set up enough to do anything yet.").c_str());
+			if (!runnable && named)
+			{
+				ImGui::SetTooltip("%s\n%s", description.c_str(), L("This action is not set up enough to do anything yet.").c_str());
+			}
+			else if (!runnable)
+			{
+				ImGui::SetTooltip("%s", L("This action is not set up enough to do anything yet.").c_str());
+			}
+			else if (named)
+			{
+				ImGui::SetTooltip("%s", description.c_str());
+			}
 		}
 
 		// Drag to reorder, within this trigger. A multi-selection drags as one.
@@ -1138,7 +1550,7 @@ namespace
 				{
 					const bool after = ImGui::GetIO().MousePos.y >= (rowMin.y + rowMax.y) * 0.5f;
 					const float y = after ? rowMax.y : rowMin.y;
-					ImGui::GetWindowDrawList()->AddLine(ImVec2(rowMin.x, y), ImVec2(rowMax.x, y), IM_COL32(120, 200, 255, 220), 1.5f);
+					ImGui::GetWindowDrawList()->AddLine(ImVec2(rowMin.x, y), ImVec2(rowMax.x, y), Seasonal::Accent(IM_COL32(120, 200, 255, 220)), 1.5f);
 					if (dropped->IsDelivery())
 					{
 						request->moveFrom.assign(from->indices, from->indices + from->count);
@@ -1151,22 +1563,46 @@ namespace
 
 		// The label, over the Selectable.
 		{
-			ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 0.88f);
 			const unsigned long long firedMs = UnlimitedPlaybackManager::Instance().GetActionLastFiredMs(trigger, index);
 			const bool justFired = firedMs != 0 && (GetTickCount64() - firedMs) < 500;
+			const bool rowOn = actionOn && triggerOn;
 			const ImVec4 color = !runnable ? kBrokenColor : justFired ? kActionFiredColor
-				: (actionOn && triggerOn) ? kDetailColor : kDetailOffColor;
+				: rowOn ? ImGui::ColorConvertU32ToFloat4(LabUi::Soft()) : ImGui::ColorConvertU32ToFloat4(LabUi::Faint());
 			ImGui::PushStyleColor(ImGuiCol_Text, color);
 			const ImVec2 textPos(rowMin.x + 4.0f, rowMin.y + (rowMax.y - rowMin.y - ImGui::GetTextLineHeight()) * 0.5f);
-			// Clipped with an ellipsis rather than wrapped, so a row is always one line and
+			// The source ("Notation", "File", ...) in the faint colour, what it plays in the row's
+			// own. Clipped with an ellipsis rather than wrapped, so a row is always one line and
 			// the buttons stay on it.
-			ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), textPos, ImVec2(rowMax.x - 2.0f, rowMax.y),
-				rowMax.x - 2.0f, detail.c_str(), nullptr, nullptr);
+			float textX = textPos.x;
+			const char* rest = detail.c_str();
+			const std::string source = L(Manager::SourceLabel(action.source));
+			if (!named && runnable && !justFired && detail.compare(0, source.size(), source) == 0)
+			{
+				// The row says it short ("Notation", not "From Input Notation"); the menus keep the long name.
+				const char* shortName = nullptr;
+				switch (action.source)
+				{
+				case Manager::Source_Notation:  shortName = "Notation"; break;
+				case Manager::Source_File:      shortName = "File"; break;
+				case Manager::Source_Animation: shortName = "Animation"; break;
+				case Manager::Source_CfSlot:    shortName = "CF slot"; break;
+				case Manager::Source_Burst:     shortName = "Burst"; break;
+				case Manager::Source_Recording: shortName = "Recording"; break;
+				default: break;
+				}
+				const std::string shown = shortName ? L(shortName) : source;
+				ImGui::GetWindowDrawList()->AddText(textPos, LabUi::Faint(), shown.c_str());
+				textX += ImGui::CalcTextSize(shown.c_str()).x;
+				rest = detail.c_str() + source.size();
+				if (strncmp(rest, "  -  ", 5) == 0) { rest += 5; }
+				textX += ImGui::CalcTextSize("  ").x;
+			}
+			LabUi::TextEllipsis(ImGui::GetWindowDrawList(), ImVec2(textX, textPos.y), rowMax.x - 2.0f, rest);
 			ImGui::PopStyleColor();
-			ImGui::PopFont();
 		}
 
 		// Right-click: the Playback Library's row menu, for actions.
+		if (DevTake("context", trigger)) { ImGui::OpenPopup("action_context"); }
 		if (ImGui::BeginPopupContextItem("action_context"))
 		{
 			ContextMenuHeader(summary.empty() ? L(Manager::SourceLabel(action.source)).c_str() : summary.c_str());
@@ -1180,9 +1616,28 @@ namespace
 			{
 				request->saveIndex = i;
 			}
-			if (ImGui::MenuItem(L("Rename").c_str(), nullptr, false, action.source == Manager::Source_Recording))
+			if (ImGui::MenuItem(L("Rename").c_str()))
 			{
 				request->renameIndex = i;
+			}
+			// Only where it can work: a recording or a live slot, inside a training match.
+			if (inTrainingMatch && (action.source == Manager::Source_Recording || action.source == Manager::Source_CfSlot)
+				&& ImGui::MenuItem(L("Edit recording...").c_str()))
+			{
+				request->editRecordingIndex = i;
+			}
+			if (action.source == Manager::Source_CfSlot)
+			{
+				// Turns a live slot into a captured copy: from then on it can be saved, sent and
+				// shared, and re-recording the slot no longer changes it.
+				if (ImGui::MenuItem(L("Keep a copy").c_str(), nullptr, false, inTrainingMatch))
+				{
+					request->keepCopyIndex = i;
+				}
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+				{
+					ImGui::SetTooltip("%s", L("Copies what the slot holds now into this action, so it can be renamed, saved to a file and sent to a slot, and stays the same when the slot is re-recorded.").c_str());
+				}
 			}
 			if (ImGui::MenuItem(L("Set delay...").c_str()))
 			{
@@ -1216,47 +1671,37 @@ namespace
 			ImGui::EndPopup();
 		}
 
-		// The three buttons.
+		// The three buttons, while the row is hovered.
 		ImGui::SameLine(buttonsAt > labelStart + 60.0f ? buttonsAt : 0.0f);
+		if (!actionRowHovered)
+		{
+			ImGui::Dummy(ImVec2(buttonsWidth, rowIconSide));
+		}
+		else
 		{
 			const bool canPlay = inTrainingMatch && runnable;
-			if (!canPlay) { ImGui::BeginDisabled(); }
-			if (ImGui::SmallButton(">") && canPlay)
+			if (LabUi::IconButton("##play", LabUi::Icon_Play, rowIconSide, LabUi::Good(),
+					inTrainingMatch ? L("Play now").c_str() : L("Play (Disabled due to not being in lab)").c_str(), false, !canPlay))
 			{
 				UnlimitedPlaybackManager::Instance().PlayActionNow(trigger, index);
 			}
-			if (!canPlay) { ImGui::EndDisabled(); }
-			ImGui::HoverTooltipEvenDisabled(inTrainingMatch
-				? L("Play now").c_str()
-				: L("Play (Disabled due to not being in lab)").c_str());
-		}
-		ImGui::SameLine();
-		{
+			ImGui::SameLine(0.0f, rowIconGap);
 			const bool editable = action.source != Manager::Source_Burst;
-			if (!editable) { ImGui::BeginDisabled(); }
-			if (ImGui::SmallButton("/") && editable)
+			if (LabUi::IconButton("##edit", LabUi::Icon_Edit, rowIconSide, LabUi::Soft(),
+					editable ? L("Edit").c_str() : L("Nothing to configure for a burst").c_str(), false, !editable))
 			{
 				request->editIndex = i;
 			}
-			if (!editable) { ImGui::EndDisabled(); }
-			ImGui::HoverTooltipEvenDisabled(editable
-				? L("Edit").c_str()
-				: L("Nothing to configure for a burst").c_str());
-		}
-		ImGui::SameLine();
-		ImGui::PushStyleColor(ImGuiCol_Text, kDeleteColor);
-		if (ImGui::SmallButton("X"))
-		{
-			request->remove = RowGroup(trigger, i);
-		}
-		ImGui::PopStyleColor();
-		if (ImGui::IsItemHovered())
-		{
+			ImGui::SameLine(0.0f, rowIconGap);
 			const std::vector<size_t> group = RowGroup(trigger, i);
-			ImGui::SetTooltip("%s", group.size() > 1
-				? FormatText(L("Remove these %d actions").c_str(), static_cast<int>(group.size())).c_str()
-				: multi ? L("Remove this action").c_str()
-				: L("Remove this action - it is the trigger's last, so the trigger goes with it").c_str());
+			const std::string removeTip = group.size() > 1
+				? FormatText(L("Remove these %d actions").c_str(), static_cast<int>(group.size()))
+				: multi ? L("Remove this action")
+				: L("Remove this action - it is the trigger's last, so the trigger goes with it");
+			if (LabUi::IconButton("##remove", LabUi::Icon_Close, rowIconSide, LabUi::Bad(), removeTip.c_str(), false))
+			{
+				request->remove = group;
+			}
 		}
 
 		ImGui::PopID();
@@ -1271,7 +1716,7 @@ namespace
 		const Manager::Trigger& slot = Manager::Instance().Get(trigger);
 		if (index >= 0 && static_cast<size_t>(index) < slot.actions.size())
 		{
-			strncpy_s(g_rowModalName, slot.actions[index].recordingName.c_str(), sizeof(g_rowModalName) - 1);
+			strncpy_s(g_rowModalName, Manager::ActionName(slot.actions[index]).c_str(), sizeof(g_rowModalName) - 1);
 			g_rowModalNewIndex = index + 1;
 			g_rowModalDelay = slot.actions[index].delayFrames;
 		}
@@ -1303,44 +1748,78 @@ namespace
 			g_rowModalNeedsOpen = false;
 		}
 		CenterModalOnAppearing();
-		if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+		const float em = LabUi::Em();
+		DialogLook look;
+		ImGui::SetNextWindowSize(ImVec2(380.0f * em, 0.0f), ImGuiCond_Always);
+		if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | kDialogFlags))
 		{
 			g_rowModal = RowModal_None;
 			return;
 		}
+		// The action the dialog is about, under its title.
+		std::string about = L(Manager::TriggerLabel(trigger));
+		{
+			const Manager::Trigger& slot = manager.Get(trigger);
+			if (g_rowModal != RowModal_ConfirmRemove && g_rowModalIndex >= 0 && g_rowModalIndex < count)
+			{
+				about += "  -  " + Manager::ActionDisplay(slot.actions[g_rowModalIndex]);
+			}
+		}
 		bool close = false;
+		bool closePressed = false;
 		switch (g_rowModal)
 		{
 		case RowModal_Send:
-			ImGui::TextUnformatted(L("CF Slot").c_str());
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(90.0f);
-			ImGui::InputInt("##send_slot", &g_rowModalSlot);
-			g_rowModalSlot = (std::max)(1, (std::min)(4, g_rowModalSlot));
-			ImGui::VerticalSpacing(4);
-			if (ImGui::Button(L("Send").c_str()))
+		{
+			closePressed = DialogHeader(LabUi::Icon_Upload, LabUi::Accent(), L("Send to CF Slot").c_str(), about.c_str());
+			LabUi::Hint(L("Copies this action's inputs into one of the game's own four recording slots, over what it holds.").c_str());
+			ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
+			FieldLabel(L("CF Slot").c_str(), 70.0f * em, nullptr);
+			const char* slots[] = { "1", "2", "3", "4" };
+			int slotIndex = (std::max)(1, (std::min)(4, g_rowModalSlot)) - 1;
+			if (LabUi::Segment("##send_slot", slots, 4, &slotIndex))
+			{
+				g_rowModalSlot = slotIndex + 1;
+			}
+			g_rowModalSlot = slotIndex + 1;
+			ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
+			const int answer = DialogFooter(L("Send").c_str());
+			if (answer > 0)
 			{
 				UnlimitedPlaybackManager::Instance().LoadActionIntoSlot(trigger, static_cast<size_t>(g_rowModalIndex), g_rowModalSlot);
-				close = true;
 			}
+			close = answer != 0;
 			break;
+		}
 		case RowModal_Rename:
-			ImGui::SetNextItemWidth(300.0f);
-			ImGui::InputText("##rename", g_rowModalName, IM_ARRAYSIZE(g_rowModalName));
-			ImGui::VerticalSpacing(4);
-			if (ImGui::Button(L("Done").c_str()))
+		{
+			closePressed = DialogHeader(LabUi::Icon_Edit, LabUi::Accent(), L("Rename").c_str(), L(Manager::TriggerLabel(trigger)).c_str());
+			if (ImGui::IsWindowAppearing()) { ImGui::SetKeyboardFocusHere(); }
+			ImGui::SetNextItemWidth(-1.0f);
+			const bool entered = ImGui::InputTextWithHint("##rename", L("Name (optional)").c_str(), g_rowModalName, IM_ARRAYSIZE(g_rowModalName),
+				ImGuiInputTextFlags_EnterReturnsTrue);
+			LabUi::Hint(L("The row shows only this name; the description moves to its tooltip. Leave it empty to show the description again.").c_str());
+			ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
+			const int answer = entered ? 1 : DialogFooter(L("Save").c_str());
+			if (answer > 0)
 			{
 				manager.SetRecordingName(trigger, static_cast<size_t>(g_rowModalIndex), g_rowModalName);
-				close = true;
 			}
+			close = answer != 0;
 			break;
+		}
 		case RowModal_SetIndex:
-			ImGui::SetNextItemWidth(110.0f);
-			ImGui::InputInt(L("Index").c_str(), &g_rowModalNewIndex);
+		{
+			closePressed = DialogHeader(LabUi::Icon_List, LabUi::Accent(), L("Set index").c_str(), about.c_str());
+			FieldLabel(L("Index").c_str(), 70.0f * em, L("Where in the trigger's list this action goes. The order matters when the trigger picks its actions in order.").c_str());
 			g_rowModalNewIndex = (std::max)(1, (std::min)(count, g_rowModalNewIndex));
+			LabUi::Stepper("##set_index", &g_rowModalNewIndex, 1, count, "%d");
+			ImGui::SameLine(0.0f, 8.0f * em);
+			ImGui::AlignTextToFramePadding();
 			ImGui::TextDisabled(L("Valid range: 1-%d").c_str(), count);
-			ImGui::VerticalSpacing(4);
-			if (ImGui::Button(L("Move").c_str()))
+			ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
+			const int answer = DialogFooter(L("Move").c_str(), g_rowModalNewIndex - 1 == g_rowModalIndex);
+			if (answer > 0)
 			{
 				const int from = g_rowModalIndex;
 				const int to = g_rowModalNewIndex - 1;
@@ -1349,43 +1828,47 @@ namespace
 					manager.MoveActions(trigger, { static_cast<size_t>(from) }, static_cast<size_t>(to > from ? to + 1 : to));
 					g_selection[trigger].clear();
 				}
-				close = true;
 			}
+			close = answer != 0;
 			break;
+		}
 		case RowModal_SetDelay:
-			if (g_rowModalDelayGroup.size() > 1)
-			{
-				ImGui::TextUnformatted(FormatText(L("For these %d actions").c_str(),
-					static_cast<int>(g_rowModalDelayGroup.size())).c_str());
-			}
-			ImGui::SetNextItemWidth(110.0f);
-			ImGui::InputInt(L("Frames").c_str(), &g_rowModalDelay);
+		{
+			closePressed = DialogHeader(LabUi::Icon_Pause, LabUi::Accent(), L("Set delay").c_str(),
+				g_rowModalDelayGroup.size() > 1
+					? FormatText(L("For these %d actions").c_str(), static_cast<int>(g_rowModalDelayGroup.size())).c_str()
+					: about.c_str());
+			FieldLabel(L("Frames").c_str(), 70.0f * em, nullptr);
 			g_rowModalDelay = (std::max)(0, g_rowModalDelay);
-			ImGui::SameLine();
-			ImGui::ShowHelpMarker(L("Frames to wait, once the trigger has fired and picked this action, before the action plays. Comes on top of the trigger's own delay, and each action on a trigger has its own.").c_str());
-			ImGui::VerticalSpacing(4);
-			if (ImGui::Button(L("Done").c_str()))
+			LabUi::Stepper("##set_delay", &g_rowModalDelay, 0, 999, "%df");
+			LabUi::Hint(L("Frames to wait, once the trigger has fired and picked this action, before the action plays. Comes on top of the trigger's own delay, and each action on a trigger has its own.").c_str());
+			ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
+			const int answer = DialogFooter(L("Done").c_str());
+			if (answer > 0)
 			{
 				manager.SetActionsDelay(trigger, g_rowModalDelayGroup, g_rowModalDelay);
-				close = true;
 			}
+			close = answer != 0;
 			break;
+		}
 		case RowModal_ConfirmRemove:
-			ImGui::TextUnformatted(FormatText(L("Remove these %d actions?").c_str(),
-				static_cast<int>(g_rowModalRemove.size())).c_str());
-			ImGui::VerticalSpacing(4);
-			if (ImGui::Button(L("Remove").c_str()))
+		{
+			const std::string question = FormatText(L("Remove these %d actions?").c_str(), static_cast<int>(g_rowModalRemove.size()));
+			closePressed = DialogHeader(LabUi::Icon_Trash, LabUi::Bad(), question.c_str(), about.c_str());
+			LabUi::Hint(L("The selected actions are taken off this trigger. The rest stay as they are.").c_str());
+			ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
+			const int answer = DialogFooter(L("Remove").c_str());
+			if (answer > 0)
 			{
 				manager.RemoveActions(trigger, g_rowModalRemove);
 				g_selection[trigger].clear();
-				close = true;
 			}
+			close = answer != 0;
 			break;
+		}
 		default: break;
 		}
-		ImGui::SameLine();
-		if (ImGui::Button(L("Cancel").c_str())) { close = true; }
-		if (close)
+		if (close || closePressed)
 		{
 			g_rowModal = RowModal_None;
 			ImGui::CloseCurrentPopup();
@@ -1418,18 +1901,25 @@ namespace
 		ImGui::PushID(static_cast<int>(trigger));
 
 		// ---- trigger row ----
+		// Its buttons show while the mouse is over the row (2026-12-13 Training page redesign).
+		const ImVec2 triggerRowMin = ImGui::GetCursorScreenPos();
+		const bool triggerRowHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+			ImGui::IsMouseHoveringRect(triggerRowMin, ImVec2(triggerRowMin.x + ImGui::GetContentRegionAvail().x,
+				triggerRowMin.y + ImGui::GetFrameHeight()));
+		if (triggerRowHovered)
+		{
+			ImGui::GetWindowDrawList()->AddRectFilled(triggerRowMin, ImVec2(triggerRowMin.x + ImGui::GetContentRegionAvail().x,
+				triggerRowMin.y + ImGui::GetFrameHeight()), LabUi::RowHover(), 4.0f * LabUi::Em());
+		}
 		{
 			bool on = slot.enabled;
-			if (ImGui::Checkbox("##trigger_on", &on))
+			if (LabUi::Check("##trigger_on", &on, L("Turn this trigger on or off").c_str()))
 			{
 				manager.SetTriggerEnabled(trigger, on);
 			}
-			if (ImGui::IsItemHovered())
-			{
-				ImGui::SetTooltip("%s", L("Turn this trigger on or off").c_str());
-			}
 		}
-		ImGui::SameLine(0.0f, 6.0f);
+		ImGui::SameLine(0.0f, 8.0f * LabUi::Em());
+		ImGui::AlignTextToFramePadding();
 
 		// Everything but the switch fades when the trigger is off, so on and off can be
 		// told apart from across the room.
@@ -1518,12 +2008,36 @@ namespace
 			ImGui::TextDisabled("%s", L("(off)").c_str());
 		}
 
-		// Buttons pinned to the right of the trigger row: settings, add, remove.
-		const float buttonsWidth = 78.0f;
+		// Buttons pinned to the right of the trigger row: settings, add, remove - drawn while the
+		// row is hovered; the popup they open is drawn every frame.
+		const float iconSide = ImGui::GetFrameHeight();
+		const float iconGap = 2.0f * LabUi::Em();
+		const float buttonsWidth = iconSide * 3.0f + iconGap * 2.0f;
 		const float buttonsAt = ImGui::GetContentRegionMax().x - buttonsWidth;
 		if (buttonsAt > 200.0f) { ImGui::SameLine(buttonsAt); } else { ImGui::SameLine(); }
 
-		if (ImGui::SmallButton("*"))
+		bool settingsPressed = false;
+		bool addPressed = false;
+		bool clearPressed = false;
+		if (triggerRowHovered)
+		{
+			settingsPressed = LabUi::IconButton("##settings", LabUi::Icon_Settings, iconSide, LabUi::Soft(),
+				L("Configure when this trigger fires").c_str(), false);
+			ImGui::SameLine(0.0f, iconGap);
+			addPressed = LabUi::IconButton("##add", LabUi::Icon_Plus, iconSide, LabUi::Good(),
+				L("Add another action to this trigger").c_str(), false);
+			ImGui::SameLine(0.0f, iconGap);
+			clearPressed = LabUi::IconButton("##clear", LabUi::Icon_Close, iconSide, LabUi::Bad(),
+				L("Remove this trigger and everything in it").c_str(), false);
+		}
+		else
+		{
+			ImGui::Dummy(ImVec2(buttonsWidth, iconSide));
+		}
+		if (DevTake("settings", trigger)) { settingsPressed = true; }
+		if (DevTake("add", trigger)) { addPressed = true; }
+		if (multi && DevTake("removetrigger", trigger)) { clearPressed = true; }
+		if (settingsPressed)
 		{
 			g_settingsTrigger = trigger;
 			g_settingsNeedsOpen = true;
@@ -1539,34 +2053,14 @@ namespace
 			g_settingsSelectionMode = slot.selectionMode;
 			g_settingsBackupValid = true;
 		}
-		if (ImGui::IsItemHovered())
-		{
-			ImGui::SetTooltip("%s", L("Configure when this trigger fires").c_str());
-		}
-		ImGui::SameLine();
-		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.35f, 0.80f, 0.35f, 1.0f));
-		const bool addPressed = ImGui::SmallButton("+");
-		ImGui::PopStyleColor();
 		if (addPressed)
 		{
 			ImGui::OpenPopup("##trigger_add");
-		}
-		if (ImGui::IsItemHovered())
-		{
-			ImGui::SetTooltip("%s", L("Add another action to this trigger").c_str());
 		}
 		if (ImGui::BeginPopup("##trigger_add"))
 		{
 			DrawSourceMenuItems(trigger);
 			ImGui::EndPopup();
-		}
-		ImGui::SameLine();
-		ImGui::PushStyleColor(ImGuiCol_Text, kDeleteColor);
-		const bool clearPressed = ImGui::SmallButton("X");
-		ImGui::PopStyleColor();
-		if (ImGui::IsItemHovered())
-		{
-			ImGui::SetTooltip("%s", L("Remove this trigger and everything in it").c_str());
 		}
 
 		// ---- action rows ----
@@ -1598,10 +2092,8 @@ namespace
 
 		if (!triggerOn) { ImGui::PopStyleVar(); }
 
-		// A faint rule under each block, so a list of them reads as blocks rather than a wall.
-		ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(1.0f, 1.0f, 1.0f, 0.06f));
-		ImGui::Separator();
-		ImGui::PopStyleColor();
+		// A little air under each block, so a list of them reads as blocks rather than a wall.
+		ImGui::Dummy(ImVec2(0.0f, 2.0f * LabUi::Em()));
 
 		// Mutations last, once nothing is reading the list any more.
 		if (request.editIndex >= 0 && static_cast<size_t>(request.editIndex) < slot.actions.size())
@@ -1618,6 +2110,8 @@ namespace
 		}
 		if (request.sendIndex >= 0)   { OpenRowModal(trigger, request.sendIndex, RowModal_Send); }
 		if (request.renameIndex >= 0) { OpenRowModal(trigger, request.renameIndex, RowModal_Rename); }
+		if (request.keepCopyIndex >= 0) { KeepSlotCopy(trigger, request.keepCopyIndex); }
+		if (request.editRecordingIndex >= 0) { OpenRecordingEditor(trigger, request.editRecordingIndex); }
 		if (request.setIndexOf >= 0)  { OpenRowModal(trigger, request.setIndexOf, RowModal_SetIndex); }
 		if (request.setDelayOf >= 0)
 		{
@@ -1666,26 +2160,30 @@ namespace
 		}
 
 		CenterModalOnAppearing();
-		if (ImGui::BeginPopupModal(L("Remove this trigger?").c_str(), nullptr,
-				ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			const int count = static_cast<int>(manager.Get(trigger).actions.size());
-			ImGui::TextUnformatted(FormatText(L("Remove %s and its %d actions?").c_str(),
-				L(Manager::TriggerLabel(trigger)).c_str(), count).c_str());
-			ImGui::VerticalSpacing(6);
-			if (ImGui::Button(L("Remove").c_str()))
+			DialogLook look;
+			ImGui::SetNextWindowSize(ImVec2(380.0f * LabUi::Em(), 0.0f), ImGuiCond_Always);
+			if (ImGui::BeginPopupModal(L("Remove this trigger?").c_str(), nullptr,
+					ImGuiWindowFlags_AlwaysAutoResize | kDialogFlags))
 			{
-				manager.Clear(trigger);
-				g_confirmClearTrigger = UnlimitedPlaybackManager::Trigger_Count;
-				ImGui::CloseCurrentPopup();
+				const int count = static_cast<int>(manager.Get(trigger).actions.size());
+				const bool closePressed = DialogHeader(LabUi::Icon_Trash, LabUi::Bad(),
+					L("Remove this trigger?").c_str(), L(Manager::TriggerLabel(trigger)).c_str());
+				LabUi::Hint(FormatText(L("Remove %s and its %d actions?").c_str(),
+					L(Manager::TriggerLabel(trigger)).c_str(), count).c_str());
+				ImGui::Dummy(ImVec2(0.0f, 4.0f * LabUi::Em()));
+				const int answer = DialogFooter(L("Remove").c_str());
+				if (answer > 0)
+				{
+					manager.Clear(trigger);
+				}
+				if (answer != 0 || closePressed)
+				{
+					g_confirmClearTrigger = UnlimitedPlaybackManager::Trigger_Count;
+					ImGui::CloseCurrentPopup();
+				}
+				ImGui::EndPopup();
 			}
-			ImGui::SameLine();
-			if (ImGui::Button(L("Cancel").c_str()))
-			{
-				g_confirmClearTrigger = UnlimitedPlaybackManager::Trigger_Count;
-				ImGui::CloseCurrentPopup();
-			}
-			ImGui::EndPopup();
 		}
 
 		ImGui::PopID();
@@ -1696,26 +2194,44 @@ namespace
 	// The action's own delay. The same field in every source's modal.
 	void DrawActionDelayField()
 	{
-		ImGui::Text("%s", L("Delay").c_str());
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth(90.0f);
-		if (ImGui::InputInt("##action_delay", &g_actionDelay) && g_actionDelay < 0)
-		{
-			g_actionDelay = 0;
-		}
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Frames to wait, once the trigger has fired and picked this action, before the action plays. Comes on top of the trigger's own delay, and each action on a trigger has its own.").c_str());
+		FieldLabel(L("Delay").c_str(), FieldColumn(),
+			L("Frames to wait, once the trigger has fired and picked this action, before the action plays. Comes on top of the trigger's own delay, and each action on a trigger has its own.").c_str());
+		g_actionDelay = (std::max)(0, g_actionDelay);
+		LabUi::Stepper("##action_delay", &g_actionDelay, 0, 999, "%df");
+		ImGui::SameLine(0.0f, 8.0f * LabUi::Em());
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextDisabled("%s", g_actionDelay == 0 ? L("plays as the trigger fires").c_str() : L("after the trigger fires").c_str());
 	}
 
-	void DrawNotationModal(TriggerType trigger)
+	// One line of status under a field: a dot and the text, both in the colour given.
+	void StatusLine(ImU32 colour, const char* text)
 	{
+		const float em = LabUi::Em();
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float lineH = ImGui::GetTextLineHeight();
+		ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + 4.0f * em, p.y + lineH * 0.5f), 3.0f * em, colour, 12);
+		ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f * em, p.y));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(colour));
+		ImGui::PushTextWrapPos(0.0f);
+		ImGui::TextUnformatted(text);
+		ImGui::PopTextWrapPos();
+		ImGui::PopStyleColor();
+	}
+
+	// Returns the dialog's footer answer, for DrawOpenModal to close on.
+	int DrawNotationModal(TriggerType trigger)
+	{
+		(void)trigger;
+		const float em = LabUi::Em();
 		BeginModalBody();
 
-		ImGui::TextWrapped("%s", L("Type what the dummy should do in numpad notation, one move per frame group. Examples: 5C, 236B, 623C, 41236D.").c_str());
-		ImGui::VerticalSpacing(4);
+		LabUi::Hint(L("Type what the dummy should do in numpad notation, one move per frame group. Examples: 5C, 236B, 623C, 41236D.").c_str());
+		ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
 
-		ImGui::SetNextItemWidth(360.0f);
-		if (ImGui::InputText("##notation", g_notationText, IM_ARRAYSIZE(g_notationText)))
+		BeginSection("##notation_section");
+		if (ImGui::IsWindowAppearing()) { ImGui::SetKeyboardFocusHere(); }
+		ImGui::SetNextItemWidth(-1.0f);
+		if (ImGui::InputTextWithHint("##notation", L("for example 623C").c_str(), g_notationText, IM_ARRAYSIZE(g_notationText)))
 		{
 			g_notationError.clear();
 			g_notationFrameCount = 0;
@@ -1729,7 +2245,7 @@ namespace
 		if (!empty && ok)
 		{
 			g_notationFrameCount = static_cast<int>(parsed.size());
-			ImGui::TextDisabled("%s", FormatText(L("%d frame(s)").c_str(), g_notationFrameCount).c_str());
+			StatusLine(LabUi::Good(), FormatText(L("%d frame(s)").c_str(), g_notationFrameCount).c_str());
 
 			// A playback frame has room for the four attack buttons and a direction, and
 			// nothing else, so the taunt the notation accepts cannot survive the trip.
@@ -1740,24 +2256,24 @@ namespace
 			}
 			if (hasTaunt)
 			{
-				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.35f, 1.0f));
-				ImGui::TextWrapped("%s", L("The taunt button cannot be played back and will be dropped. Everything else in this will work.").c_str());
-				ImGui::PopStyleColor();
+				StatusLine(LabUi::Gold(), L("The taunt button cannot be played back and will be dropped. Everything else in this will work.").c_str());
 			}
 		}
 		else if (!empty)
 		{
-			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.45f, 0.45f, 1.0f));
-			ImGui::TextWrapped("%s", L("That is not notation this can read. Directions are the numpad 1-9, buttons are A B C D, and ap is the taunt button.").c_str());
-			ImGui::PopStyleColor();
+			StatusLine(LabUi::Bad(), L("That is not notation this can read. Directions are the numpad 1-9, buttons are A B C D, and ap is the taunt button.").c_str());
 		}
-		ImGui::VerticalSpacing(4);
+		else
+		{
+			StatusLine(LabUi::Faint(), L("Nothing typed yet.").c_str());
+		}
+		ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
 		DrawActionDelayField();
+		EndSection();
 
 		EndModalBodyAndSeparate();
-		ImGui::VerticalSpacing(4);
-		if (!ok) { ImGui::BeginDisabled(); }
-		if (ImGui::Button(L("Done").c_str()) && ok)
+		const int answer = DialogFooter(L("Done").c_str(), !ok);
+		if (answer > 0 && ok)
 		{
 			Manager::Action& action = g_draft;
 			action.notation = g_notationText;
@@ -1790,45 +2306,90 @@ namespace
 			}
 			CommitModal();
 		}
-		if (!ok) { ImGui::EndDisabled(); }
-		ImGui::SameLine();
-		if (ImGui::Button(L("Cancel").c_str()))
+		else if (answer < 0)
 		{
 			CancelModal();
 		}
+		return answer;
 	}
 
-	void DrawCfSlotModal(TriggerType trigger)
+	int DrawCfSlotModal(TriggerType trigger)
 	{
+		const float em = LabUi::Em();
 		BeginModalBody();
 
-		ImGui::TextWrapped("%s", L("Play back one of the game's own four recording slots.").c_str());
-		ImGui::VerticalSpacing(4);
-		for (int slot = 1; slot <= 4; ++slot)
+		LabUi::Hint(L("Play back one of the game's own four recording slots.").c_str());
+		ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
+
+		BeginSection("##cf_section");
+		FieldLabel(L("Name").c_str(), FieldColumn(), L("Shown on the row instead of the slot's description. Optional.").c_str());
+		ImGui::SetNextItemWidth(-1.0f);
+		ImGui::InputTextWithHint("##cf_name", L("Name (optional)").c_str(), g_cfName, IM_ARRAYSIZE(g_cfName));
+		bool editFrames = false;
+		if (g_cfEditingCopy)
 		{
-			if (slot > 1) { ImGui::SameLine(); }
-			if (ImGui::RadioButton(FormatText(L("Slot %d").c_str(), slot).c_str(), &g_pendingCfSlot, slot))
+			FieldLabel(L("Recording").c_str(), FieldColumn(), nullptr);
+			ImGui::TextDisabled("%s", FormatText(L("A copy taken from slot %d, %d frames.").c_str(), g_draft.cfSlot,
+				static_cast<int>(g_draft.recordingFrames.size() / 2)).c_str());
+			if (!g_cfRecopy)
+			{
+				ImGui::SetCursorPosX(FieldColumn());
+				editFrames = LabUi::IconTextButton("##edit_frames", LabUi::Icon_Edit, L("Edit frames...").c_str());
+				LabUi::ItemTip(L("(keeps the name and delay above)").c_str());
+			}
+			LabUi::OptionSwitch("##recopy", &g_cfRecopy, L("Replace it with what a slot holds now").c_str(), "", nullptr);
+		}
+		if (!g_cfEditingCopy || g_cfRecopy)
+		{
+			FieldLabel(L("CF Slot").c_str(), FieldColumn(), nullptr);
+			const char* slots[] = { "1", "2", "3", "4" };
+			int slotIndex = (std::max)(1, (std::min)(4, g_pendingCfSlot)) - 1;
+			if (LabUi::Segment("##cf_slot", slots, 4, &slotIndex))
 			{
 				g_cfSlotError.clear();
 			}
+			g_pendingCfSlot = slotIndex + 1;
 		}
-		ImGui::VerticalSpacing(4);
-		ImGui::Checkbox(L("Keep a copy of the recording").c_str(), &g_pendingCfSlotKeepCopy);
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Off: plays whatever the slot holds when the trigger fires, so re-recording the slot changes what the dummy does. On: copies the slot's recording into this action now, so it stays the same however the slot changes - and it travels with the training file.").c_str());
+		if (!g_cfEditingCopy)
+		{
+			LabUi::OptionSwitch("##keep_copy", &g_pendingCfSlotKeepCopy, L("Keep a copy of the recording").c_str(),
+				g_pendingCfSlotKeepCopy ? L("stays as it is now").c_str() : L("follows the slot").c_str(),
+				L("Off: plays whatever the slot holds when the trigger fires, so re-recording the slot changes what the dummy does. On: copies the slot's recording into this action now, so it stays the same however the slot changes - and it travels with the training file.").c_str());
+		}
 		DrawActionDelayField();
 		if (!g_cfSlotError.empty())
 		{
-			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.45f, 0.45f, 1.0f));
-			ImGui::TextWrapped("%s", g_cfSlotError.c_str());
-			ImGui::PopStyleColor();
+			StatusLine(LabUi::Bad(), g_cfSlotError.c_str());
+		}
+		EndSection();
+
+		if (editFrames)
+		{
+			// Keeps what the dialog holds (name, delay), closes it, and opens the frame
+			// editor window on the action, where edits apply as they are made.
+			g_draft.recordingName = g_cfName;
+			const int index = g_modalActionIndex;
+			EndModalBodyAndSeparate();
+			CommitModal();
+			OpenRecordingEditor(trigger, index);
+			return 1;
 		}
 
 		EndModalBodyAndSeparate();
-		if (ImGui::Button(L("Done").c_str()))
+		const int answer = DialogFooter(L("Done").c_str());
+		if (answer > 0)
 		{
-			g_draft.cfSlot = g_pendingCfSlot;
-			if (g_pendingCfSlotKeepCopy)
+			g_draft.recordingName = g_cfName;
+			if (!(g_cfEditingCopy && !g_cfRecopy))
+			{
+				g_draft.cfSlot = g_pendingCfSlot;
+			}
+			if (g_cfEditingCopy && !g_cfRecopy)
+			{
+				// Name and delay only: the captured frames stay as they are.
+				CommitModal();
+			}
+			else if (g_pendingCfSlotKeepCopy || g_cfEditingCopy)  // a new copy, or a copy replaced
 			{
 				std::vector<char> frames;
 				bool facingLeft = false;
@@ -1837,18 +2398,16 @@ namespace
 				{
 					g_cfSlotError = FormatText(L("Slot %d is empty. Record something into it first.").c_str(),
 						g_pendingCfSlot);
+					return 0;   // stays open on the error
 				}
-				else
+				g_draft.source = Manager::Source_Recording;
+				g_draft.recordingFrames = frames;
+				g_draft.recordingFacingLeft = facingLeft;
+				if (g_draft.recordingName.empty())
 				{
-					g_draft.source = Manager::Source_Recording;
-					g_draft.recordingFrames = frames;
-					g_draft.recordingFacingLeft = facingLeft;
-					if (g_draft.recordingName.empty())
-					{
-						g_draft.recordingName = FormatText(L("Slot %d").c_str(), g_pendingCfSlot);
-					}
-					CommitModal();
+					g_draft.recordingName = FormatText(L("Slot %d").c_str(), g_pendingCfSlot);
 				}
+				CommitModal();
 			}
 			else
 			{
@@ -1857,11 +2416,11 @@ namespace
 				CommitModal();
 			}
 		}
-		ImGui::SameLine();
-		if (ImGui::Button(L("Cancel").c_str()))
+		else if (answer < 0)
 		{
 			CancelModal();
 		}
+		return answer;
 	}
 
 	void BeginFilePick(TriggerType trigger, int actionIndex)
@@ -1892,8 +2451,10 @@ namespace
 		return slash == std::string::npos ? path : path.substr(slash + 1);
 	}
 
-	void DrawAnimationModal(TriggerType trigger)
+	int DrawAnimationModal(TriggerType trigger)
 	{
+		(void)trigger;
+		const float em = LabUi::Em();
 		BeginModalBody();
 
 		Manager::Action& action = g_draft;
@@ -1906,24 +2467,22 @@ namespace
 
 		if (states.empty())
 		{
-			ImGui::TextWrapped("%s", L("The dummy's move list could not be read. This happens on the training character select screen.").c_str());
-			ImGui::VerticalSpacing(4);
-			if (ImGui::Button(L("Cancel").c_str())) { CancelModal(); }
-			return;
+			StatusLine(LabUi::Gold(), L("The dummy's move list could not be read. This happens on the training character select screen.").c_str());
+			EndModalBodyAndSeparate();
+			const int answer = DialogFooter(L("Done").c_str(), true);
+			if (answer < 0) { CancelModal(); }
+			return answer;
 		}
 
-		ImGui::SetNextItemWidth(180.0f);
+		// The filter and the four kinds of move, on one line.
+		const std::string categoryNames[] = { L("Normals"), L("Specials"), L("Common"), L("All") };
+		const char* categories[] = { categoryNames[0].c_str(), categoryNames[1].c_str(), categoryNames[2].c_str(), categoryNames[3].c_str() };
+		ImGui::SetNextItemWidth(190.0f * em);
 		ImGui::InputTextWithHint("##anim_filter", L("filter moves").c_str(),
 			g_animFilter, IM_ARRAYSIZE(g_animFilter));
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Matches both the readable name and the script's own name, so \"5C\" and \"NmlAtk5C\" both work.").c_str());
-
-		static const char* kCategories[] = { "Normals", "Specials", "Common", "All" };
-		for (int i = 0; i < 4; ++i)
-		{
-			if (i) { ImGui::SameLine(); }
-			ImGui::RadioButton(L(kCategories[i]).c_str(), &g_animCategory, i);
-		}
+		LabUi::ItemTip(L("Matches both the readable name and the script's own name, so \"5C\" and \"NmlAtk5C\" both work.").c_str());
+		ImGui::SameLine(0.0f, 8.0f * em);
+		LabUi::Segment("##anim_category", categories, 4, &g_animCategory);
 
 		if (g_animSelectFromDraft)
 		{
@@ -1959,7 +2518,13 @@ namespace
 			shown.push_back(i);
 		}
 
-		ImGui::BeginChild("##anim_list", ImVec2(190.0f, 260.0f), true);
+		// The list and the highlighted move's numbers, as two rounded panels.
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Row()));
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * em);
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * em, 6.0f * em));
+		const float listH = 260.0f * em;
+		ImGui::BeginChild("##anim_list", ImVec2(200.0f * em, listH), ImGuiChildFlags_AlwaysUseWindowPadding);
 		if (shown.empty())
 		{
 			ImGui::TextDisabled("%s", L("nothing matches").c_str());
@@ -1986,54 +2551,81 @@ namespace
 		}
 		ImGui::EndChild();
 
-		ImGui::SameLine();
-		ImGui::BeginChild("##anim_details", ImVec2(0.0f, 260.0f), true);
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * em, 8.0f * em));
+		ImGui::BeginChild("##anim_details", ImVec2(0.0f, listH), ImGuiChildFlags_AlwaysUseWindowPadding);
 		scrState* selected = (g_animSelected >= 0 && g_animSelected < static_cast<int>(states.size()))
 			? states[g_animSelected] : nullptr;
 		DrawStateDetails(selected);
 		ImGui::EndChild();
+		ImGui::PopStyleVar(4);
+		ImGui::PopStyleColor();
 
+		ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
+		BeginSection("##anim_options");
+		DrawActionDelayField();
 		// Lives here because it is what makes some of Naoto's own script states reachable at
 		// all, so it is part of choosing an animation rather than a setting of its own.
-		ImGui::Checkbox(L("Naoto: enable EN specials").c_str(), &action.naotoEnSpecials);
-		ImGui::SameLine();
-		ImGui::ShowHelpMarker(L("Holds the flag Naoto's EN specials need while this action is armed. Does nothing for any other character.").c_str());
+		LabUi::OptionSwitch("##naoto_en", &action.naotoEnSpecials, L("Naoto: enable EN specials").c_str(),
+			L("Naoto only").c_str(),
+			L("Holds the flag Naoto's EN specials need while this action is armed. Does nothing for any other character.").c_str());
+		EndSection();
 
-		DrawActionDelayField();
-
-		ImGui::VerticalSpacing(4);
+		EndModalBodyAndSeparate();
 
 		// Trying a move is how you find out it was the wrong one. Without this, seeing a move meant
 		// assigning it to a trigger, closing the window, and arranging for that trigger to fire -
 		// so the picker is where the button belongs, next to the move you are looking at.
 		const bool canPlayNow = selected != nullptr && !TrainingSide::Dummy().IsCharDataNullPtr();
-		if (!canPlayNow) { ImGui::BeginDisabled(); }
-		if (ImGui::Button(L("Play now").c_str()) && canPlayNow)
+		if (LabUi::IconTextButton("##anim_play_now", LabUi::Icon_Play, L("Play now").c_str(), false, !canPlayNow) && canPlayNow)
 		{
 			UnlimitedPlaybackManager::Instance().PlayAnimationNow(selected);
 		}
-		if (!canPlayNow) { ImGui::EndDisabled(); }
-		ImGui::SameLine();
-		ImGui::HoverTooltipEvenDisabled(selected
+		LabUi::ItemTip(selected
 			? L("Plays the highlighted move on the dummy right now. Nothing is assigned or saved - the delay above is ignored too, so this is just a look at the move.").c_str()
 			: L("Pick a move on the left to play it.").c_str());
+		ImGui::SameLine();
 
-		EndModalBodyAndSeparate();
-		ImGui::VerticalSpacing(4);
 		// The highlighted move is the action; there is nothing to add it to first.
 		const bool haveMove = selected != nullptr;
-		if (!haveMove) { ImGui::BeginDisabled(); }
-		if (ImGui::Button(L("Done").c_str()) && haveMove)
+		const int answer = DialogFooter(L("Done").c_str(), !haveMove);
+		if (answer > 0 && haveMove)
 		{
 			action.animations.assign(1, selected);
 			CommitModal();
 		}
-		if (!haveMove) { ImGui::EndDisabled(); }
-		ImGui::SameLine();
-		if (ImGui::Button(L("Cancel").c_str()))
+		else if (answer < 0)
 		{
 			CancelModal();
 		}
+		return answer;
+	}
+
+	LabUi::Icon SourceIcon(Source source)
+	{
+		switch (source)
+		{
+		case Manager::Source_Notation:  return LabUi::Icon_Keyboard;
+		case Manager::Source_Animation: return LabUi::Icon_Person;
+		case Manager::Source_CfSlot:
+		case Manager::Source_Recording: return LabUi::Icon_Record;
+		default: break;
+		}
+		return LabUi::Icon_Plus;
+	}
+
+	const char* SourceTitle(Source source)
+	{
+		switch (source)
+		{
+		case Manager::Source_Notation:  return "Input Notation";
+		case Manager::Source_File:      return "From File";
+		case Manager::Source_Animation: return "Animation";
+		case Manager::Source_CfSlot:
+		case Manager::Source_Recording: return "CF Recording Slot";
+		default: break;
+		}
+		return "";
 	}
 
 	void DrawOpenModal()
@@ -2051,9 +2643,11 @@ namespace
 			ImGui::OpenPopup(title);
 			g_modalNeedsOpen = false;
 		}
+		const float em = LabUi::Em();
 		const ImVec2 startSize = ModalStartSizeFor(g_modalSource);
-		BeginCenteredModalLayout(title, startSize.x, startSize.y);
-		if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoScrollbar))
+		BeginCenteredModalLayout(title, startSize.x * em, startSize.y * em);
+		DialogLook look;
+		if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoScrollbar | kDialogFlags))
 		{
 			// Dismissed by clicking away rather than through a button. That is a cancel,
 			// and it has to clear the state, or the row could never be reconfigured: the
@@ -2064,18 +2658,29 @@ namespace
 
 		RememberModalSize(title);
 
-		ContextMenuHeader(FormatText(L("%s - %s").c_str(),
+		// The header: what is being chosen, for which trigger, and whether it is a new action.
+		const float headerTop = ImGui::GetCursorPosY();
+		const std::string note = FormatText(L("%s - %s").c_str(),
 			L(Manager::TriggerLabel(trigger)).c_str(),
-			L(Manager::SourceLabel(g_modalSource)).c_str()).c_str());
-		ImGui::VerticalSpacing(4);
+			g_modalActionIndex >= 0 ? L("editing this action").c_str() : L("a new action").c_str());
+		const ImU32 iconColour = (g_modalSource == Manager::Source_CfSlot || g_modalSource == Manager::Source_Recording)
+			? LabUi::Bad() : LabUi::Accent();
+		const bool closePressed = DialogHeader(SourceIcon(g_modalSource), iconColour,
+			L(SourceTitle(g_modalSource)).c_str(), note.c_str());
+		g_modalHeaderHeight = ImGui::GetCursorPosY() - headerTop;
 
+		int answer = 0;
 		switch (g_modalSource)
 		{
-		case Manager::Source_Notation:  DrawNotationModal(trigger); break;
-		case Manager::Source_Animation: DrawAnimationModal(trigger); break;
+		case Manager::Source_Notation:  answer = DrawNotationModal(trigger); break;
+		case Manager::Source_Animation: answer = DrawAnimationModal(trigger); break;
 		case Manager::Source_CfSlot:
-		case Manager::Source_Recording: DrawCfSlotModal(trigger); break;
+		case Manager::Source_Recording: answer = DrawCfSlotModal(trigger); break;
 		default: CancelModal(); break;
+		}
+		if (closePressed && answer == 0)
+		{
+			CancelModal();
 		}
 
 		ImGui::EndPopup();
@@ -2225,8 +2830,71 @@ void DummyActionsPanel::OnDummyScriptReloaded()
 	Manager::Instance().InvalidateAnimations();
 }
 
+namespace
+{
+	void RegisterDevCommands()
+	{
+#ifdef BBCF_DEV_TOOLS
+		static bool s_registered = false;
+		if (s_registered || !TestLink::Active())
+			return;
+		s_registered = true;
+		TestLink::RegisterCommand("dummy.ui", [](const std::string& args) {
+			char what[32] = {};
+			int trigger = -1, index = 0;
+			sscanf_s(args.c_str(), "%31s %d %d", what, (unsigned)sizeof(what), &trigger, &index);
+			g_devOpen = what;
+			g_devTrigger = trigger;
+		});
+#endif
+	}
+
+	// The dialogs that open from a function rather than from a button press in a draw pass.
+	void RunDevOpen()
+	{
+		if (g_devOpen.empty())
+			return;
+		int trigger = g_devTrigger;
+		if (trigger < 0)
+		{
+			for (TriggerType t : Manager::TriggerOrder())
+				if (!Manager::Instance().Get(t).actions.empty()) { trigger = t; break; }
+		}
+		if (trigger < 0 || trigger >= UnlimitedPlaybackManager::Trigger_Count)
+			return;
+		const TriggerType t = static_cast<TriggerType>(trigger);
+		const std::string what = g_devOpen;
+		bool taken = true;
+		if (what == "send") OpenRowModal(t, 0, RowModal_Send);
+		else if (what == "rename") OpenRowModal(t, 0, RowModal_Rename);
+		else if (what == "setindex") OpenRowModal(t, 0, RowModal_SetIndex);
+		else if (what == "setdelay") { g_rowModalDelayGroup = { 0 }; OpenRowModal(t, 0, RowModal_SetDelay); }
+		else if (what == "removeactions") { g_rowModalRemove = { 0, 1 }; OpenRowModal(t, 0, RowModal_ConfirmRemove); }
+		else if (what == "notation") OpenModal(t, Manager::Source_Notation, -1);
+		else if (what == "animation") OpenModal(t, Manager::Source_Animation, -1);
+		else if (what == "cfslot") OpenModal(t, Manager::Source_CfSlot, -1);
+		else if (what == "editrec")
+		{
+			const Manager::Trigger& slot = Manager::Instance().Get(t);
+			for (size_t i = 0; i < slot.actions.size(); ++i)
+				if (slot.actions[i].source == Manager::Source_Recording || slot.actions[i].source == Manager::Source_CfSlot)
+				{
+					OpenRecordingEditor(t, static_cast<int>(i));
+					break;
+				}
+		}
+		else taken = false;
+		if (taken)
+			g_devOpen.clear();
+		else
+			g_devTrigger = trigger;   // the draw passes take the rest
+	}
+}
+
 void DummyActionsPanel::Draw()
 {
+	RegisterDevCommands();
+	RunDevOpen();
 	PumpFileDialog();
 	PumpSaveDialog();
 
@@ -2237,10 +2905,6 @@ void DummyActionsPanel::Draw()
 		(*g_gameVals.pGameState == GameState_InMatch) &&
 		(GetGameSceneStatus() >= GameSceneStatus_Running) &&
 		!TrainingSide::Dummy().IsCharDataNullPtr();
-
-	// Above the rows: it is the thing you reach for on an empty list, and it should not walk
-	// down the page as rows are added.
-	DrawAddActionButton();
 
 	if (manager.AssignedCount() == 0)
 	{
@@ -2255,7 +2919,11 @@ void DummyActionsPanel::Draw()
 		DrawTriggerBlock(trigger, inTrainingMatch);
 	}
 
+	// Under the rows, as in the Training page's design (2026-12-13).
+	DrawAddActionButton();
+
 	DrawOpenModal();
 	DrawTriggerSettingsModal();
 	DrawRowModals();
+	DrawRecordingEditorWindow();
 }

@@ -13,6 +13,8 @@
 //   - An empty or failing device reports disconnected, never "connected with no buttons".
 //   - Keyboards only count while the game window has focus, and every key is released the
 //     moment focus goes, so nothing stays held across an alt-tab.
+//   - Injected keys (SendInput: AutoHotkey, remappers) belong to the player's own keyboard,
+//     as they do in vanilla's single DirectInput keyboard. See OnRawInput.
 
 #include "InputBackend.h"
 #include "DeviceModels.h"
@@ -426,6 +428,17 @@ namespace LocalInput
 			bool SteamInputLikely() const override
 			{
 				return m_steamInput;
+			}
+
+			void SetKeyboardRouting(bool injectedSeparate, const std::vector<std::string>& hiddenKeyboards) override
+			{
+				std::lock_guard<std::mutex> lock(m_keyboardMutex);
+				if (m_injectedSeparate != injectedSeparate)
+					LOG(1, "[LocalInput] injected keys (SendInput, AutoHotkey) %s\n", injectedSeparate
+						? "go to KB:virtual only: it was moved to Player 2"
+						: "count as the keyboard being played on, like vanilla");
+				m_injectedSeparate = injectedSeparate;
+				m_hiddenKeyboards = hiddenKeyboards;
 			}
 
 			void OnFocusChanged(bool focused) override
@@ -1109,7 +1122,7 @@ namespace LocalInput
 				const bool down = (k.Flags & RI_KEY_BREAK) == 0;
 				const int vk = FixVirtualKey(k);
 				std::lock_guard<std::mutex> lock(m_keyboardMutex);
-				Keyboard& kb = KeyboardFor(raw.header.hDevice);
+				Keyboard& kb = TargetKeyboard(raw.header.hDevice, vk, down);
 				kb.connected = true;
 				if (!m_focused && down)
 					return;
@@ -1122,6 +1135,46 @@ namespace LocalInput
 					kb.keys[VK_CONTROL] = kb.keys[VK_LCONTROL] || kb.keys[VK_RCONTROL];
 				if (vk == VK_LMENU || vk == VK_RMENU)
 					kb.keys[VK_MENU] = kb.keys[VK_LMENU] || kb.keys[VK_RMENU];
+			}
+
+			// Which keyboard a key event belongs to. A real keyboard's own events are its own.
+			// Injected ones (hDevice null: SendInput, AutoHotkey, remappers) are not a second
+			// player: vanilla reads one DirectInput keyboard, where an injected key is just a key,
+			// and an AutoHotkey SOCD script lives on that: it holds back the real S and sends
+			// "S up, W down" in its place. Kept on a separate KB:virtual, that injected release
+			// never reached the real keyboard, whose S stayed held (down+up on Player 1) until
+			// DropMissedReleases noticed 200 ms later (Uxie, 9.0 test build). So an injected
+			// press goes to the keyboard last typed on, and an injected release to whichever
+			// keyboard it releases: the one its press went to, else the one last typed on.
+			// KB:virtual only gets them while no real keyboard has been typed on (automated
+			// runs), or when the player moved it to Player 2 to use it as the other player.
+			// A hidden keyboard (a mouse receiver's media keys...) never becomes "last typed on":
+			// its keys never reach the game, so injected ones sent there would be lost.
+			Keyboard& TargetKeyboard(HANDLE handle, int vk, bool down)
+			{
+				if (handle != nullptr)
+				{
+					Keyboard& kb = KeyboardFor(handle);
+					if (std::find(m_hiddenKeyboards.begin(), m_hiddenKeyboards.end(), kb.id) == m_hiddenKeyboards.end())
+						m_lastTypedKeyboard = handle;
+					return kb;
+				}
+				HANDLE target = nullptr;
+				if (!down && m_injectedOwnerSet[vk] && m_keyboards.find(m_injectedOwner[vk]) != m_keyboards.end())
+					target = m_injectedOwner[vk]; // released where it was pressed
+				else if (!m_injectedSeparate && m_lastTypedKeyboard != nullptr &&
+					m_keyboards.find(m_lastTypedKeyboard) != m_keyboards.end())
+					target = m_lastTypedKeyboard;
+				m_injectedOwner[vk] = target;
+				m_injectedOwnerSet[vk] = down;
+				Keyboard& kb = KeyboardFor(target);
+				if (target != nullptr && !m_loggedInjectedMerge)
+				{
+					m_loggedInjectedMerge = true;
+					LOG(1, "[LocalInput] injected keys (SendInput, AutoHotkey...) seen: they count as %s's keys, like vanilla\n",
+						kb.id.c_str());
+				}
+				return kb;
 			}
 
 			// A release that never arrives as WM_INPUT leaves the key held here for good. Steam's
@@ -1207,6 +1260,12 @@ namespace LocalInput
 			std::mutex m_keyboardMutex;
 			std::unordered_map<HANDLE, Keyboard> m_keyboards;
 			HWND m_rawHwnd = nullptr;
+			HANDLE m_lastTypedKeyboard = nullptr;   // the real keyboard with the latest event
+			HANDLE m_injectedOwner[256] = {};       // where each injected press went
+			bool m_injectedOwnerSet[256] = {};
+			bool m_loggedInjectedMerge = false;
+			bool m_injectedSeparate = false;                // under m_keyboardMutex
+			std::vector<std::string> m_hiddenKeyboards;    // under m_keyboardMutex
 			std::atomic<bool> m_focused{ true };
 			std::atomic<bool> m_autoDetect{ true };
 			std::atomic<bool> m_steamInput{ false };

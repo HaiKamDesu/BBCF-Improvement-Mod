@@ -94,7 +94,7 @@ namespace LaaStress
 		SYSTEM_INFO si{};
 		GetSystemInfo(&si);
 		g_maxAppAddress = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
-		g_exeIsLaa = LargeAddressAware::IsProcessLargeAddressAware();
+		g_exeIsLaa = LargeAddressAware::HasLargeAddressSpace();
 
 		// Without the flag the process has nothing above 2 GB, and plugging the low half would
 		// leave the game no memory at all.

@@ -26,6 +26,11 @@ namespace PaletteThumbnails
 	// True when this build has a sprite for the character.
 	bool IsAvailable(int charIndex);
 
+	// Where the top of the character's head is on its thumbnail, as fractions of the
+	// thumbnail's width and height, and how wide the inked part is up there. For the seasonal
+	// hats (Overlay/Seasonal.h). False when this build has no sprite for the character.
+	bool HeadTop(int charIndex, float* outX, float* outY, float* outWidth);
+
 	// Texture for `charIndex` drawn in `paletteData` (IMPL_PALETTE_DATALEN bytes of
 	// BGRA, i.e. a palette's file0), sized via outWidth/outHeight. `key` identifies the
 	// palette for caching and must be unique per character+palette - the palette's file
@@ -45,6 +50,19 @@ namespace PaletteThumbnails
 	// A texture for ready-made 0xAARRGGBB pixels, cached under `key` like the thumbnails
 	// (same size cap, same rules on when to call).
 	ImTextureID GetFromPixels(const std::string& key, const unsigned int* pixels, int width, int height);
+	// The texture GetFromPixels made for `key`, if it is still cached (it counts as used this
+	// frame); 0 otherwise. Lets a caller skip building pixels it already uploaded.
+	ImTextureID FindCached(const std::string& key);
+	// The same picture as Get(), from the character's full-size idle sprite, for drawing it
+	// well past the thumbnail's 160x200 (the bot cards). `uv0`/`uv1` name the part of the
+	// thumbnail wanted and come back as the same part of the returned texture
+	// (IdleArtFraming). 0 while the sprite loads (EffectSheets::GetIdle) or when there is
+	// none: draw the thumbnail then.
+	ImTextureID GetLarge(int charIndex, const std::string& key, const char* paletteData, ImVec2& uv0, ImVec2& uv1);
+	// A point of the thumbnail (u, v as fractions of it) on the full-size sprite GetLarge
+	// draws, in its texture's uv; outVScale is how much of that texture's height the
+	// thumbnail's height spans. False when the full-size sprite is not there.
+	bool ThumbToLarge(int charIndex, float u, float v, float* outU, float* outV, float* outVScale);
 
 	// The full reference sheet for a palette, as a texture, for the detail panel. Only
 	// one is ever held: it is ~4.8 MB as RGBA, so selecting another palette releases the

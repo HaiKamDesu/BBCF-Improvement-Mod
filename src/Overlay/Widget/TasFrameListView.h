@@ -1,7 +1,10 @@
 #pragma once
 
+#include "imgui.h"
+
 #include <cfloat>
 #include <cstddef>
+#include <cstdint>
 #include <set>
 #include <string>
 
@@ -29,7 +32,20 @@ public:
 	void Draw(ITasDocument& doc, bool showFollowToggle = true);
 
 	void ClearSelection();
+	// The frames copied last (Ctrl+C), kept while the game runs so they can be pasted into
+	// another recording (Ctrl+V): "copy slot 2, paste in slot 1".
+	static size_t ClipboardFrames();
+	static const std::string& ClipboardSource();
+	void Copy(const ITasDocument& doc);
+	void Paste(ITasDocument& doc);
 	bool HasSelection() const { return !m_selection.empty(); }
+
+	// One frame's input drawn the way the list reads it: a direction arrow (a dot for
+	// neutral), then the notation - the digit soft, the buttons in gold. Shared with the TAS
+	// editor's frame strip so both read the same. withDigit = false leaves the digit out
+	// where a cell is narrow. Returns the width drawn.
+	static float DrawInput(ImDrawList* draw, const ImVec2& pos, float height, uint16_t packed,
+		float alpha = 1.0f, bool withDigit = true);
 
 	// Off while a playback is running and the user is reading, on by default.
 	bool FollowPlayhead() const { return m_followPlayhead; }

@@ -14,5 +14,5 @@ namespace RankedUi
 		RankedMainMenuAction_OpenRankHistory = 1u << 4,
 	};
 
-	uint32_t DrawMainMenuSection();
+	void DrawMainMenuToggles();
 }

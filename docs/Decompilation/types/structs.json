@@ -523,7 +523,7 @@
      "type": "int32_t",
      "pointers": 0,
      "span": 4,
-     "comment": ""
+     "comment": "NOT its real offset in this layout (static_assert fails, 2026-11-24): read +0x1C0 raw (BotRecorder)"
     },
     {
      "offset": 444,

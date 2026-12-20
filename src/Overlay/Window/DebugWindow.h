@@ -12,10 +12,12 @@ public:
 	~DebugWindow() override = default;
 
 protected:
+	void BeforeDraw() override { ImGui::SetNextWindowBgAlpha(0.97f); }
 	void Draw() override;
 
 private:
 	void DrawImGuiSection();
+	void DrawResearchSection();
 	void DrawGameValuesSection();
 	void DrawRoomSection();
 	void DrawEntityTreeSection();

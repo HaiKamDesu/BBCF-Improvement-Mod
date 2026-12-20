@@ -447,6 +447,48 @@ void LobbyAvatarManager::OnUserEdited()
 	m_hasPendingSave = true;
 }
 
+LobbyAvatarManager::AvatarValues LobbyAvatarManager::Shown() const
+{
+	if (BlobReady())
+	{
+		return ReadBlob();
+	}
+	const AvatarValues remembered = LoadRemembered();
+	return IsComplete(remembered) ? remembered : AvatarValues{ 0, 0, 0, 0 };
+}
+
+void LobbyAvatarManager::Choose(const AvatarValues& values)
+{
+	if (!IsComplete(values))
+	{
+		return;
+	}
+
+	if (BlobReady())
+	{
+		// The edit the Online page's sliders used to make, through the same two steps: the
+		// blob (WriteBlob reseals it on this frame), then OnUserEdited, which adopts what moved
+		// and writes it through to the source and the remembered set.
+		if (ReadBlob() == values || !WriteBlob(values))
+		{
+			return;
+		}
+		LOG(2, "LobbyAvatarManager: avatar maker picked %d/%d/%d/%d\n",
+			values.icon, values.color, values.accessory1, values.accessory2);
+		OnUserEdited();
+		return;
+	}
+
+	// Not in network mode: the game has no avatar fields yet. Remember the set; the apply
+	// phase writes it to the source on the next connect and the blob once that is quiet.
+	m_target = values;
+	m_hasTarget = true;
+	if (values != LoadRemembered())
+	{
+		SaveRemembered(values);
+	}
+}
+
 void LobbyAvatarManager::Tick()
 {
 	if (!Settings::settingsIni.rememberLobbyAvatar)

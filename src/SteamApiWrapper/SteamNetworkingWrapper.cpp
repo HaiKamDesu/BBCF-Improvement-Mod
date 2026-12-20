@@ -1,6 +1,7 @@
 #include "SteamNetworkingWrapper.h"
 #include "Network/LobbyFixes.h"
 #include "Network/LobbyTrace.h"
+#include "Network/TestLink.h"
 
 #include <intrin.h>
 
@@ -33,6 +34,9 @@ bool SteamNetworkingWrapper::SendP2PPacket(CSteamID steamIDRemote, const void *p
 	// Log outgoing data:
 	// LOG(2, "\t- %s\n", RawMemoryArrayToString((unsigned char*)pubData, cubData));
 
+	// A test peer (TestLink, developer builds): another copy of the game on this PC.
+	if (TestLink::IsPeer(steamIDRemote.ConvertToUint64()))
+		return TestLink::Send(steamIDRemote.ConvertToUint64(), pubData, cubData, nChannel);
 	const bool ok = m_SteamNetworking->SendP2PPacket(steamIDRemote, pubData, cubData, eP2PSendType, nChannel);
 	LobbyTrace::OnSendP2P(steamIDRemote.ConvertToUint64(), pubData, cubData, static_cast<int>(eP2PSendType), nChannel, ok);
 	return ok;
@@ -42,6 +46,8 @@ bool SteamNetworkingWrapper::IsP2PPacketAvailable(uint32 *pcubMsgSize, int nChan
 { 
 	LOG(7, "SteamNetworkingWrapper IsP2PPacketAvailable\n"); 
 	if (LobbyFixes::PeekInjected(pcubMsgSize, nChannel))
+		return true;
+	if (TestLink::Available(pcubMsgSize, nChannel))
 		return true;
 	return m_SteamNetworking->IsP2PPacketAvailable(pcubMsgSize, nChannel);
 }
@@ -55,6 +61,14 @@ bool SteamNetworkingWrapper::ReadP2PPacket(void *pubDest, uint32 cubDest, uint32
 	{
 		if (psteamIDRemote)
 			psteamIDRemote->SetFromUint64(injectedFrom);
+		return true;
+	}
+
+	uint64_t testFrom = 0;
+	if (TestLink::Read(pubDest, cubDest, pcubMsgSize, &testFrom, nChannel))
+	{
+		if (psteamIDRemote)
+			psteamIDRemote->SetFromUint64(testFrom);
 		return true;
 	}
 
@@ -103,6 +117,16 @@ bool SteamNetworkingWrapper::CloseP2PChannelWithUser(CSteamID steamIDRemote, int
 bool SteamNetworkingWrapper::GetP2PSessionState(CSteamID steamIDRemote, P2PSessionState_t *pConnectionState)
 {
 	LOG(7, "SteamNetworkingWrapper GetP2PSessionState\n");
+	if (TestLink::IsPeer(steamIDRemote.ConvertToUint64()))
+	{
+		if (pConnectionState)
+		{
+			memset(pConnectionState, 0, sizeof(*pConnectionState));
+			pConnectionState->m_bConnectionActive = 1;
+			pConnectionState->m_nBytesQueuedForSend = TestLink::QueuedBytes(steamIDRemote.ConvertToUint64());
+		}
+		return true;
+	}
 	return m_SteamNetworking->GetP2PSessionState(steamIDRemote, pConnectionState);
 }
 

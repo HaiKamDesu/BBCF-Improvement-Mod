@@ -319,6 +319,19 @@ void LogSystemSpecs(IDirect3DDevice9* device)
 	LogOsVersion(onWine);
 	LogCpuAndRam();
 	LogGpu(device);
-	LogDisk();
-	LogSecuritySoftware();
+	// These two ask the disk driver and the service manager, ~50 ms together, and only log:
+	// done on their own thread so the overlay's start (game thread, at the title) does not wait.
+	if (HANDLE worker = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+			LogDisk();
+			LogSecuritySoftware();
+			return 0;
+		}, nullptr, 0, nullptr))
+	{
+		CloseHandle(worker);
+	}
+	else
+	{
+		LogDisk();
+		LogSecuritySoftware();
+	}
 }

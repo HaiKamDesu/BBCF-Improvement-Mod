@@ -38,17 +38,25 @@ How to install
 
 Linux / Steam Deck (Proton)
 ==========================
-Add this to the game's Steam launch options, or the mod may not load at all:
+Proton 11 or newer: nothing to add, the mod loads by itself.
+
+Proton 9 or older: add this to the game's Steam launch options once, or the mod does
+not load at all:
 
     WINEDLLOVERRIDES="dinput8=n,b" %command%
 
+After the first start with it the mod remembers this inside the game's Proton prefix,
+so it keeps loading even if the option is removed. Keeping it is harmless.
+PROTON_FORCE_LARGE_ADDRESS_AWARE=1 is not needed: Proton already gives the game 4 GB.
+
 Known limits under Proton:
-- Controller features (assignment, keyboard separation, pad hotkeys, TAS mode) are
-  disabled. Set ForceEnableControllerSettingHooks = 1 in settings.ini to override,
-  at your own risk.
+- Controller features work as on Windows. Every pad shows up as an Xbox-style
+  controller under Proton.
+- Automatic updates work as on Windows.
 - Custom music works, but converted tracks are stored uncompressed and are about
   ten times larger than on Windows. This is automatic.
-- .opus / .m4a / .aac / .wma may not import. Use .mp3, .wav, .flac or .ogg.
+- .m4a and .opus import under Proton (tested on Proton 11). .aac and .wma may
+  not; .mp3, .wav, .flac and .ogg always work.
 
 That is the whole install. settings.ini, palettes.ini and every folder the mod uses are
 created for you on first launch, and the mod updates itself from then on. You can change
@@ -59,11 +67,13 @@ Uninstall
 Press F1, then Settings (bottom of the menu), then "Uninstall...". It removes the mod and
 restarts the game without it. By default it keeps your settings, palettes, music and
 recordings in the game folder, so installing again picks them up; untick that option to
-remove everything the mod ever made. It also undoes what 4 GB mode set up: its copy of
-the game (BBCF_IM_4GB.exe) and the Windows and NVIDIA settings it copied from BBCF.exe.
+remove everything the mod ever made. It also undoes 4 GB mode: BBCF.exe goes back to exactly
+the file Steam installed.
 
 If the game will not start at all, deleting dinput8.dll stops the mod from loading. That
-leaves the mod's files and settings in place.
+leaves the mod's files and settings in place. If 4 GB mode was on, BBCF.exe keeps its 4 GB
+flag; the game runs normally with it, and Steam's "Verify integrity of game files" puts the
+original file back.
 
 How to use the mod's overlay
 ==========================

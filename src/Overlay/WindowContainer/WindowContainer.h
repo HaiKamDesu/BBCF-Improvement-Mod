@@ -56,9 +56,11 @@ public:
 	bool ShouldDeferExclusivePopup(WindowType_ self)
 	{
 		static const WindowType_ kExclusiveOrder[] = {
+			WindowType_SetupWizard,   // a new player's questions, all in one (instead of the popups)
 			WindowType_ReplayDBPopup,
 			WindowType_WinePopup,
 			WindowType_PaletteSharePopup,
+			WindowType_MusicSharePopup,
 			WindowType_LargeAddressPopup,
 			WindowType_UpdateNotifier,
 		};

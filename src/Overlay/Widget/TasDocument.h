@@ -41,6 +41,11 @@ public:
 	virtual bool DeleteFrames(size_t index, size_t count) = 0;
 	virtual bool DuplicateFrames(size_t index, size_t count) = 0;
 	virtual bool MoveFrames(size_t from, size_t count, size_t to, size_t* outNewIndex) = 0;
+	// Copy and paste (between recordings too): the frames inserted at `index` as one edit.
+	// False where a document cannot take pasted frames (the live TAS movie).
+	virtual bool InsertFrames(size_t index, const std::vector<TasFrameInput>& frames) { (void)index; (void)frames; return false; }
+	// A name for where copied frames came from ("slot 2"); empty when not worth saying.
+	virtual std::string ClipboardSourceName() const { return std::string(); }
 
 	virtual bool CanUndo() const = 0;
 	virtual bool Undo() = 0;
@@ -109,6 +114,10 @@ public:
 	bool Save();
 	// Drops trailing neutral frames. Undoable like any other edit.
 	void Trim();
+	// Puts back the frames and facing this was opened with (OpenCfSlot / OpenBuffer), however
+	// many saves happened since - which a live editor does on every edit. Undoable itself.
+	void RestoreOriginal();
+	bool DiffersFromOriginal() const;
 
 	Source GetSource() const { return m_source; }
 	int GetCfSlot() const { return m_cfSlot; }
@@ -132,6 +141,8 @@ public:
 	TasFrameInput GetFrame(size_t index) const override;
 	bool SetFrame(size_t index, TasFrameInput input) override;
 	bool InsertNeutral(size_t index, size_t count) override;
+	bool InsertFrames(size_t index, const std::vector<TasFrameInput>& frames) override;
+	std::string ClipboardSourceName() const override;
 	bool DeleteFrames(size_t index, size_t count) override;
 	bool DuplicateFrames(size_t index, size_t count) override;
 	bool MoveFrames(size_t from, size_t count, size_t to, size_t* outNewIndex) override;
@@ -162,6 +173,9 @@ private:
 
 	std::vector<uint16_t> m_frames;
 	std::vector<uint16_t> m_savedFrames;
+	// As opened; never touched by Save.
+	std::vector<uint16_t> m_originalFrames;
+	bool m_originalFacingLeft = false;
 	bool m_facingLeft = false;
 	bool m_savedFacingLeft = false;
 

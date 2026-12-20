@@ -34,6 +34,9 @@ public:
 	void ClearSavedPalettePacketQueues();
 	void OnMatchInit();
 	void OnUpdate();
+	// A player found to run the mod only now (RoomManager): when our palettes already went out for this
+	// match and they are one of its two players, they are sent again so this player gets them too.
+	void OnLateIMPlayer(uint64_t steamId);
 	bool CanDownloadPalette(uint16_t matchPlayerIndex) const;
 	PaletteDownloadPermission GetDownloadPermission(uint16_t matchPlayerIndex) const;
 
@@ -89,6 +92,7 @@ private:
 	PaletteManager* m_pPaletteManager;
 	RoomManager* m_pRoomManager;
 	bool m_matchInitPending = false;
+	bool m_sentThisMatch = false;   // the match-init palette send went out
 	bool m_loggedMatchInitWait = false;
 	PaletteDownloadPermission m_playerPaletteDownloadPermissions[2] = {};
 

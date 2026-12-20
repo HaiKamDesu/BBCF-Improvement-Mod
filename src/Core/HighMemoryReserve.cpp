@@ -83,9 +83,22 @@ namespace HighMemoryReserve
 {
 	void OnProcessAttach()
 	{
-		if (!LargeAddressAware::IsProcessLargeAddressAware())
+		if (!LargeAddressAware::HasLargeAddressSpace())
 		{
 			g_skipReason = "BBCF.exe is not large-address-aware";
+			return;
+		}
+		// ntdll's export only: this runs in DllMain, where IsWineOrProton()'s registry read is unwelcome.
+		const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		if (ntdll && GetProcAddress(ntdll, "wine_get_version"))
+		{
+			// Under Wine the 4 GB are shared with the Linux side of the process: with Proton's
+			// 32-bit Unix libraries (the default on 8, 9 and 11) the Vulkan/OpenGL driver, LLVM and
+			// the audio client are mapped into this same address space. Holding the upper half from
+			// DllMain left them no room: on Proton 8 lavapipe could not create its device
+			// ("Failed to enumerate physical devices", res=-3) and the game quit at boot. The D3DX
+			// and particle fixes still apply; only the hold is skipped.
+			g_skipReason = "Wine/Proton: the upper 2 GB also hold the Linux-side libraries";
 			return;
 		}
 		if (LaaStress::PlugsLowHalfAtBoot())

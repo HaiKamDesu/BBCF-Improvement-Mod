@@ -43,6 +43,9 @@ public:
 
         static void applySettingsIni(D3DPRESENT_PARAMETERS* pPresentationParameters);
         static void applyRuntimeSettings();
+        // MenuSize as used (1 small .. 4 very large): the setting, or with it on Automatic (0)
+        // the size that suits the resolution the menus are drawn at.
+        static int EffectiveMenuSize();
         static bool loadSettingsFile();
         static void initSavedSettings();
         //static void setViewportSize(D3DVIEWPORT9 Viewport);

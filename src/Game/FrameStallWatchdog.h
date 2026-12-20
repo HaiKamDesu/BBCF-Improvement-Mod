@@ -37,4 +37,8 @@ namespace FrameStallWatchdog
 	// any other mod work. Identifies the calling thread as the one to sample
 	// (first call only) and marks the frame as having advanced.
 	void Heartbeat();
+
+	// While a bot build fast-forwards replays (ReplaySim::SetLeanTicks), long frames are the work
+	// itself: no sampling (it suspends the game thread).
+	void SetQuiet(bool quiet);
 }

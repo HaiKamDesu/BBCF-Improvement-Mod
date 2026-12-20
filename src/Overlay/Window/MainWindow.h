@@ -53,4 +53,5 @@ private:
 	// Height the footer actually took last frame; it rewraps with the window, so the panes
 	// above it reserve the measured value rather than a guess. Seeded for the first frame.
 	float m_lastFooterHeight = 58.0f;
+	float m_lastPinnedHeight = 0.0f;   // the pinned Now playing card, last frame
 };

@@ -1,5 +1,6 @@
 #include "url_downloader.h"
 
+#include "Core/info.h"
 #include "Core/utils.h"
 #include "Overlay/Logger/ImGuiLogger.h"
 
@@ -180,7 +181,21 @@ int UploadReplayBinary() {
         return error_num;
     }
 
-
+    // The mod version that recorded this replay, for the database's "replays per mod version"
+    // statistic. It is a header so the 64 KiB body stays byte-identical: every server reads only
+    // the body and ignores headers it does not know. This is the one upload path and it sends the
+    // replay the game has just recorded (the save hook right after the match), so the running
+    // version IS the recording version. An upload of an older file from disk must not send it.
+    // Never fails the upload: without the header the server just stores no version.
+    static const std::wstring versionHeader = []() {
+        std::string version = MOD_VERSION;
+        if (!version.empty() && (version[0] == 'v' || version[0] == 'V'))
+            version.erase(0, 1);
+        return L"X-BBCF-IM-Version: " + std::wstring(version.begin(), version.end()) + L"\r\n";
+    }();
+    if (!HttpAddRequestHeaders(hRequest, versionHeader.c_str(), (DWORD)versionHeader.size(), HTTP_ADDREQ_FLAG_ADD)) {
+        g_imGuiLogger->Log("[Upload] version header not added (%lu); uploading without it\n", GetLastError());
+    }
 
      //Get replay file data adress from memory
     int bbcf_base_adress = (int)GetBbcfBaseAdress();

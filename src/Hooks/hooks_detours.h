@@ -1,4 +1,5 @@
 #pragma once
+#include <Windows.h>
 
 bool placeHooks_detours();
 
@@ -12,9 +13,16 @@ bool placeD3D9FactoryHooks_detours();
 // detours because those go in before settings.ini is read. Call once settings are loaded;
 // idempotent.
 bool applyD3D9IatFallbackPolicy_detours();
+// Lets other copies of the game read the data files this one has open. Idempotent; false until
+// the game's import table can be patched.
+bool InstallSharedFileReadHook();
 
 // SteamAPI_Init on its own, installed as early as the D3D factory hooks and
 // idempotent. Missing this one call leaves every Steam interface pointer null for
 // the life of the process, which stops WindowManager::Render before it draws
 // anything. See the definition in hooks_detours.cpp for the measurement.
 bool placeSteamInitHook_detours();
+
+// automation.flag "nofocus=1": hand the focus back to the user's window while the game boots
+void NoFocusArm();
+void NoFocusOnGameWindow(HWND hWnd);

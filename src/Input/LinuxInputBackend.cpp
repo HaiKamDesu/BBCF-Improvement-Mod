@@ -31,6 +31,7 @@ namespace LocalInput
 			void SetAutoDetect(bool) override {}
 			void Refresh() override {}
 			bool SteamInputLikely() const override { return false; }
+			void SetKeyboardRouting(bool, const std::vector<std::string>&) override {}
 		};
 	}
 

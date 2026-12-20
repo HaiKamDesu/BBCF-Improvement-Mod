@@ -1,4 +1,6 @@
 #include "PaletteThumbnails.h"
+#include "EffectSheets.h"
+#include "IdleArtFraming.h"
 
 #include "impl_format.h"
 
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <list>
 #include <map>
+#include <algorithm>
 #include <vector>
 
 #include "stb_image.h"
@@ -404,6 +407,62 @@ namespace PaletteThumbnails
 		return GetSprite(charIndex) != NULL;
 	}
 
+	bool HeadTop(int charIndex, float* outX, float* outY, float* outWidth)
+	{
+		// Measured once per character from the sprite's own pixels: the first row with
+		// anything in it is the top of the head (or hair), and the middle of what is inked a
+		// little below that is where a hat sits. Index 0 is the transparent slot.
+		struct Head { bool done = false, found = false; float x = 0, y = 0, width = 0; };
+		static std::map<int, Head> cache;
+		Head& head = cache[charIndex];
+		if (!head.done)
+		{
+			head.done = true;
+			if (const Sprite* sprite = GetSprite(charIndex))
+			{
+				const int w = sprite->width, h = sprite->height;
+				int top = -1;
+				for (int y = 0; y < h && top < 0; ++y)
+				{
+					int inked = 0;
+					for (int x = 0; x < w; ++x)
+						inked += sprite->indices[(size_t)y * w + x] != 0;
+					if (inked >= 2)
+						top = y;
+				}
+				if (top >= 0)
+				{
+					// Where the head is: the inked span over the next 6% of the height.
+					const int rows = (std::max)(2, h * 6 / 100);
+					double sum = 0;
+					int count = 0, minX = w, maxX = -1;
+					for (int y = top; y < (std::min)(h, top + rows); ++y)
+						for (int x = 0; x < w; ++x)
+							if (sprite->indices[(size_t)y * w + x] != 0)
+							{
+								sum += x;
+								++count;
+								minX = (std::min)(minX, x);
+								maxX = (std::max)(maxX, x);
+							}
+					if (count > 0)
+					{
+						head.found = true;
+						head.x = (float)(sum / count + 0.5) / w;
+						head.y = (float)top / h;
+						head.width = (float)(maxX - minX + 1) / w;
+					}
+				}
+			}
+		}
+		if (!head.found)
+			return false;
+		if (outX) *outX = head.x;
+		if (outY) *outY = head.y;
+		if (outWidth) *outWidth = head.width;
+		return true;
+	}
+
 	ImTextureID Get(int charIndex, const std::string& key, const char* paletteData,
 		int* outWidth, int* outHeight)
 	{
@@ -482,6 +541,64 @@ namespace PaletteThumbnails
 		if (outWidth) *outWidth = sprite->width;
 		if (outHeight) *outHeight = sprite->height;
 		return true;
+	}
+
+	ImTextureID GetLarge(int charIndex, const std::string& key, const char* paletteData, ImVec2& uv0, ImVec2& uv1)
+	{
+		const unsigned char* indices = nullptr;
+		int w = 0, h = 0;
+		if (!paletteData || charIndex < 0 || charIndex >= (int)(sizeof(IdleArtFraming::kCanvas) / sizeof(IdleArtFraming::kCanvas[0])) ||
+			!EffectSheets::GetIdle(charIndex, &indices, &w, &h))
+			return 0;
+		const std::string bigKey = "idle|" + std::to_string(charIndex) + "|" + key;
+		ImTextureID tex = FindCached(bigKey);
+		if (!tex)
+		{
+			// Index 0 is transparent; palette entries are BGRA, the pixels 0xAARRGGBB.
+			std::vector<unsigned int> px((size_t)w * h, 0);
+			const unsigned char* pal = (const unsigned char*)paletteData;
+			for (size_t i = 0; i < px.size(); ++i)
+				if (const unsigned char k = indices[i])
+					px[i] = 0xFF000000u | ((unsigned)pal[k * 4 + 2] << 16) | ((unsigned)pal[k * 4 + 1] << 8) | pal[k * 4];
+			tex = GetFromPixels(bigKey, px.data(), w, h);
+		}
+		if (!tex)
+			return 0;
+		const float* r = IdleArtFraming::kCanvas[charIndex];
+		auto u = [&](float t) { return (std::min)(1.0f, (std::max)(0.0f, (r[0] + t * (r[2] - r[0])) / w)); };
+		auto v = [&](float t) { return (std::min)(1.0f, (std::max)(0.0f, (r[1] + t * (r[3] - r[1])) / h)); };
+		uv0 = ImVec2(u(uv0.x), v(uv0.y));
+		uv1 = ImVec2(u(uv1.x), v(uv1.y));
+		return tex;
+	}
+
+	bool ThumbToLarge(int charIndex, float u, float v, float* outU, float* outV, float* outVScale)
+	{
+		const unsigned char* indices = nullptr;
+		int w = 0, h = 0;
+		if (charIndex < 0 || charIndex >= (int)(sizeof(IdleArtFraming::kCanvas) / sizeof(IdleArtFraming::kCanvas[0])) ||
+			!EffectSheets::GetIdle(charIndex, &indices, &w, &h) || w <= 0 || h <= 0)
+			return false;
+		// GetLarge's mapping, without its clamp: the same point, wherever it lands.
+		const float* r = IdleArtFraming::kCanvas[charIndex];
+		*outU = (r[0] + u * (r[2] - r[0])) / w;
+		*outV = (r[1] + v * (r[3] - r[1])) / h;
+		*outVScale = (r[3] - r[1]) / h;
+		return true;
+	}
+
+	ImTextureID FindCached(const std::string& key)
+	{
+		CacheKey cacheKey;
+		cacheKey.charIndex = -2;   // GetFromPixels' keys
+		cacheKey.key = key;
+		std::map<CacheKey, Entry>::iterator hit = g_cache.find(cacheKey);
+		if (hit == g_cache.end())
+			return 0;
+		g_recency.splice(g_recency.begin(), g_recency, hit->second.recency);
+		hit->second.recency = g_recency.begin();
+		hit->second.lastUsedFrame = ImGui::GetFrameCount();
+		return (ImTextureID)(uintptr_t)hit->second.texture;
 	}
 
 	ImTextureID GetFromPixels(const std::string& key, const unsigned int* pixels, int width, int height)

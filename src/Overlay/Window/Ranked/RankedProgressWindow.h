@@ -51,7 +51,11 @@ struct RankedProgressOverlaySnapshot
 	float progress = 0.0f;
 };
 
-void DrawRankedMatchesMainMenuSection();
+// The Online page's ranked tiles: opens what the RankedUi::RankedMainMenuAction bits name.
+void OpenRankedFromMainMenu(uint32_t actions);
+bool IsRankedLadderWindowOpen();
+void CloseRankedLadderWindow();
+bool IsRankedRulesPickerOpen();
 bool CaptureRankedProgressOverlaySnapshot(RankedProgressOverlaySnapshot* outSnapshot);
 void DrawRankedProgressOverlayStandalone();
 

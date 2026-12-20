@@ -1,9 +1,15 @@
 #include "MainWindow.h"
 
+#include <memory>
+
 #include "MainMenu/MainMenuPages.h"
 
 #include "Overlay/Branding.h"
 #include "Overlay/BrandingLayout.h"
+#include "Overlay/Seasonal.h"
+#include "Overlay/Widget/LabUi.h"
+#include "Overlay/Widget/JukeboxNowPlaying.h"
+#include "Audio/JukeboxLibrary.h"
 
 #include "Core/HotkeyManager.h"
 #include "Core/Settings.h"
@@ -59,7 +65,7 @@ void MainWindow::BeforeDraw()
 	// The menu is a two-pane layout now, so it needs a real size instead of auto-fitting to
 	// whichever section happened to be expanded. 'menusize' still picks how roomy it starts.
 	ImVec2 defaultSize;
-	switch (Settings::settingsIni.menusize)
+	switch (Settings::EffectiveMenuSize())
 	{
 	case 1:
 		defaultSize = ImVec2(580, 420);
@@ -98,6 +104,7 @@ void MainWindow::Draw()
 
 	// Watermark first so the title bar's text and wordmarks stay crisp on top of it.
 	DrawWatermark();
+	Seasonal::MainWindowBack();   // New Year: fireworks behind the contents
 	DrawTitleBar();
 
 	DrawSearchBox();
@@ -110,7 +117,10 @@ void MainWindow::Draw()
 	// Measured from the previous frame rather than computed: the footer row rewraps when the
 	// menu is narrowed, so its height is not something this can work out up front. One frame
 	// of lag while dragging the window edge is invisible.
-	const float footerHeight = m_lastFooterHeight;
+	// Now playing, pinned to the bottom (the pin on Look & Sound's Music card): between the
+	// pages and the footer, on every page. Measured like the footer.
+	const bool pinned = JukeboxLibrary::IsInitialized() && JukeboxLibrary::Ui().pinned;
+	const float footerHeight = m_lastFooterHeight + (pinned ? m_lastPinnedHeight : 0.0f);
 
 	DrawNav(kNavWidth, -footerHeight);
 	ImGui::SameLine();
@@ -137,6 +147,16 @@ void MainWindow::Draw()
 		}
 	}
 	ImGui::EndChild();
+
+	if (pinned)
+	{
+		const float top = ImGui::GetCursorPosY();
+		LabUi::Scope look;
+		LabUi::BeginCard("##pinned_now");
+		JukeboxUi::NowPlaying("pinned_now", true, 0.0f, true);
+		LabUi::EndCard();
+		m_lastPinnedHeight = ImGui::GetCursorPosY() - top;
+	}
 
 	DrawFooter();
 }
@@ -276,7 +296,27 @@ void MainWindow::DrawNav(float width, float height)
 		// Pages are never dimmed. A page is a place, not a feature: greying one out because
 		// you happen to be in the wrong game mode only hides where things live. Whatever
 		// inside it cannot be used right now says so for itself.
-		if (ImGui::Selectable(L(MainMenu::GetPage(page).label).c_str(), MainMenu::CurrentPage() == page))
+		// A rounded row; the current page gets the accent edge on its left.
+		const bool current = MainMenu::CurrentPage() == page;
+		const std::string& label = L(MainMenu::GetPage(page).label);
+		const float em = LabUi::Em();
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		const float w = ImGui::GetContentRegionAvail().x;
+		const float h = ImGui::GetTextLineHeight() + 7.0f * em;
+		ImGui::PushID(i);
+		const bool clicked = ImGui::InvisibleButton("##page", ImVec2(w, h));
+		const bool hovered = ImGui::IsItemHovered();
+		ImGui::PopID();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		if (current || hovered)
+			draw->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), LabUi::RowHover(current ? 1.0f : 0.7f), 4.0f * em);
+		if (current)
+			draw->AddRectFilled(pos, ImVec2(pos.x + 2.0f * em, pos.y + h), LabUi::Accent(), 1.0f);
+		draw->AddText(ImVec2(pos.x + 8.0f * em, pos.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
+			current ? LabUi::Text() : LabUi::Soft(), label.c_str());
+		ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + h + 1.0f * em));
+		ImGui::Dummy(ImVec2(0.0f, 0.0f));
+		if (clicked)
 		{
 			MainMenu::GoToPage(page);
 			m_featureFilter.Clear();
@@ -285,6 +325,7 @@ void MainWindow::DrawNav(float width, float height)
 
 	ImGui::VerticalSpacing(6);
 	DrawNavHotkeyHints();
+	Seasonal::NavDecoration();   // Christmas / New Year: a tree (and the year) in the space under the list
 
 	ImGui::EndChild();
 }
@@ -294,7 +335,7 @@ void MainWindow::DrawNavHotkeyHints() const
 	struct Hint { HotkeyManager::Action action; const char* what; };
 	static const Hint kHints[] = {
 		{ HotkeyManager::Hotkey_ToggleMainWindow,   "this menu" },
-		{ HotkeyManager::Hotkey_ToggleOnlineWindow, "online info" },
+		{ HotkeyManager::Hotkey_ToggleOnlineWindow, "in-game window" },
 		{ HotkeyManager::Hotkey_ToggleOnlinePerformance, "PC & connection stats" },
 		{ HotkeyManager::Hotkey_ToggleHud,          "hide the HUD" },
 	};
@@ -303,10 +344,17 @@ void MainWindow::DrawNavHotkeyHints() const
 
 	for (const Hint& hint : kHints)
 	{
-		// Wrapped, not plain: the nav column is narrow and a rebound key can be "Ctrl+Shift+F1".
-		ImGui::TextDisabledWrapped("%s",
-			(HotkeyManager::DisplayString(HotkeyManager::GetBinding(hint.action))
-				+ "  " + L(hint.what)).c_str());
+		// The key as a small keycap, then what it does (wrapped: the nav column is narrow and a
+		// rebound key can be "Ctrl+Shift+F1").
+		const std::string key = HotkeyManager::DisplayString(HotkeyManager::GetBinding(hint.action));
+		const float y = ImGui::GetCursorPosY();
+		LabUi::KeyTag(key.c_str());
+		ImGui::SameLine(0.0f, 6.0f * LabUi::Em());
+		ImGui::SetCursorPosY(y + (ImGui::GetFrameHeight() - ImGui::GetTextLineHeight()) * 0.5f);
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Faint()));
+		ImGui::TextWrapped("%s", L(hint.what).c_str());
+		ImGui::PopStyleColor();
+		ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 4.0f * LabUi::Em());
 	}
 }
 
@@ -321,12 +369,30 @@ void MainWindow::DrawFooter()
 	// newer release.
 	Updater::UpdateCoordinator::GetInstance().DrawMainMenuUpdateReminder();
 
-	ImGui::TextUnformatted(Messages.Current_online_players());
-	ImGui::SameLineOrWrap(ImGui::CalcTextSize("00000").x);
-	const std::string playerCount = g_interfaces.pSteamApiHelper
-		? g_interfaces.pSteamApiHelper->GetCurrentPlayersCountString()
-		: Messages.No_data();
-	ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "%s", playerCount.c_str());
+	// The footer in the pages' look: a pill with the player count, then one row of buttons.
+	// Ends before the Settings modal below, which keeps its own look.
+	std::unique_ptr<LabUi::Scope> look(new LabUi::Scope());
+	{
+		const float em = LabUi::Em();
+		const std::string playerCount = g_interfaces.pSteamApiHelper
+			? g_interfaces.pSteamApiHelper->GetCurrentPlayersCountString()
+			: Messages.No_data();
+		const std::string text = FormatText(L("%s online").c_str(), playerCount.c_str());
+		const float h = ImGui::GetFrameHeight() - 2.0f * em;
+		const float w = 9.0f * em + 7.0f * em + 6.0f * em + ImGui::CalcTextSize(text.c_str()).x + 9.0f * em;
+		if (ImGui::GetCursorPosX() > ImGui::GetStyle().WindowPadding.x + 1.0f)
+			ImGui::SameLineOrWrap(w);
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		const float y = pos.y + 1.0f * em;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		draw->AddRectFilled(ImVec2(pos.x, y), ImVec2(pos.x + w, y + h), LabUi::Field(), h * 0.5f);
+		draw->AddCircleFilled(ImVec2(pos.x + 9.0f * em + 3.5f * em, y + h * 0.5f), 3.5f * em, LabUi::Good(), 12);
+		draw->AddText(ImVec2(pos.x + 9.0f * em + 7.0f * em + 6.0f * em, y + (h - ImGui::GetTextLineHeight()) * 0.5f), LabUi::Soft(), text.c_str());
+		ImGui::Dummy(ImVec2(w, ImGui::GetFrameHeight()));
+		// Steam's own count for the game (GetNumberOfCurrentPlayers), not mod users (Kam 2026-12-16).
+		LabUi::ItemTip(L("Everyone playing BlazBlue Centralfiction on Steam right now, as Steam itself counts them - not only people who use this mod.").c_str());
+		ImGui::SameLine();
+	}
 
 	// Three groups, separated by a bar: the settings door, the diagnostic windows, then the
 	// community links. These sit below the paging rather than on a page because they are the
@@ -336,12 +402,6 @@ void MainWindow::DrawFooter()
 	// clipping whatever did not fit.
 	const bool showDebugButton = ShouldShowDebugButton();
 
-	const std::string releasesLabelStr = L("Releases");
-	const char* releasesLabel = releasesLabelStr.c_str();
-	const char* logLabel = Messages.Log();
-	const char* discordLabel = Messages.Discord();
-	const char* forumLabel = Messages.Forum();
-	const char* githubLabel = Messages.GitHub();
 
 	if (m_openSettingsRequested)
 	{
@@ -352,37 +412,51 @@ void MainWindow::DrawFooter()
 		m_pendingSettingsFilter.clear();
 	}
 
-	// No (?) markers down here: the buttons say what they are, so the explanation goes on the
-	// button itself and the row stays a clean line of buttons.
-	m_settingsIniWindow.DrawOpenButton();
-	ImGui::HoverTooltip(L("Everything the mod can be configured to do, hotkeys and language included, in one searchable list.").c_str());
-
-	DrawFooterDivider(ImGui::ButtonWidth(releasesLabel));
-
-	if (ImGui::Button(releasesLabel))
-		m_pWindowContainer->GetWindow(WindowType_ReleaseChecker)->ToggleOpen();
-	ImGui::HoverTooltip(Messages.Releases_checker_tooltip());
-
-	ImGui::SameLineOrWrap(ImGui::ButtonWidth(logLabel));
-	if (ImGui::Button(logLabel))
-		m_pWindowContainer->GetWindow(WindowType_Log)->ToggleOpen();
-	ImGui::HoverTooltip(Messages.Log_window_tooltip());
-
-	if (showDebugButton)
+	// Icons, each named in its tooltip (Kam 2026-12-15): the settings cog; the updates, log and
+	// debug windows; then the sites' own logos.
 	{
-		ImGui::SameLineOrWrap(ImGui::ButtonWidth("DEBUG"));
-		if (ImGui::Button("DEBUG"))
-			m_pWindowContainer->GetWindow(WindowType_Debug)->ToggleOpen();
-		ImGui::HoverTooltip(Messages.Debug_window_tooltip());
+		const float em = LabUi::Em();
+		const float side = ImGui::GetFrameHeight();
+		const float gap = 4.0f * em;
+		auto next = [&](float width) { ImGui::SameLineOrWrap(width); };
+		auto divider = [&]() {
+			next(10.0f * em + side);
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x + 4.0f * em, p.y + side * 0.2f), ImVec2(p.x + 4.0f * em, p.y + side * 0.8f), LabUi::Line());
+			ImGui::Dummy(ImVec2(8.0f * em, side));
+			ImGui::SameLine(0.0f, 0.0f);
+		};
+		next(side);
+		if (LabUi::IconButton("##ft_settings", LabUi::Icon_Gear, side, LabUi::Soft(),
+				(L("Settings") + "\n" + L("Everything the mod can be configured to do, hotkeys and language included, in one searchable list.")).c_str(), true))
+			m_settingsIniWindow.Open();
+		divider();
+		if (LabUi::IconButton("##ft_releases", LabUi::Icon_Download, side, LabUi::Soft(),
+				(L("Releases") + "\n" + Messages.Releases_checker_tooltip()).c_str(), true))
+			m_pWindowContainer->GetWindow(WindowType_ReleaseChecker)->ToggleOpen();
+		ImGui::SameLine(0.0f, gap);
+		if (LabUi::IconButton("##ft_log", LabUi::Icon_List, side, LabUi::Soft(),
+				(std::string(Messages.Log()) + "\n" + Messages.Log_window_tooltip()).c_str(), true))
+			m_pWindowContainer->GetWindow(WindowType_Log)->ToggleOpen();
+		if (showDebugButton)
+		{
+			ImGui::SameLine(0.0f, gap);
+			if (LabUi::IconButton("##ft_debug", LabUi::Icon_Bug, side, LabUi::Soft(),
+					(std::string("DEBUG\n") + Messages.Debug_window_tooltip()).c_str(), true))
+				m_pWindowContainer->GetWindow(WindowType_Debug)->ToggleOpen();
+		}
+		divider();
+		if (LabUi::BrandButton("##ft_discord", LabUi::Brand_Discord, side, (L("Discord") + "\n" + L("The mod's Discord server: news, help, bug reports.")).c_str()))
+			ShellExecuteW(nullptr, L"open", MOD_LINK_DISCORD, nullptr, nullptr, SW_SHOWNORMAL);
+		ImGui::SameLine(0.0f, gap);
+		if (LabUi::BrandButton("##ft_forum", LabUi::Brand_Steam, side, (L("Steam forum") + "\n" + L("The mod's thread on the Steam community forum.")).c_str()))
+			ShellExecuteW(nullptr, L"open", MOD_LINK_FORUM, nullptr, nullptr, SW_SHOWNORMAL);
+		ImGui::SameLine(0.0f, gap);
+		if (LabUi::BrandButton("##ft_github", LabUi::Brand_GitHub, side, (L("GitHub") + "\n" + L("The mod's source code, releases and issues.")).c_str()))
+			ShellExecuteW(nullptr, L"open", MOD_LINK_GITHUB, nullptr, nullptr, SW_SHOWNORMAL);
 	}
 
-	DrawFooterDivider(ImGui::ButtonWidth(discordLabel));
-
-	ImGui::ButtonUrl(discordLabel, MOD_LINK_DISCORD);
-	ImGui::SameLineOrWrap(ImGui::ButtonWidth(forumLabel));
-	ImGui::ButtonUrl(forumLabel, MOD_LINK_FORUM);
-	ImGui::SameLineOrWrap(ImGui::ButtonWidth(githubLabel));
-	ImGui::ButtonUrl(githubLabel, MOD_LINK_GITHUB);
+	look.reset();
 
 	// Last, and in the same window the button that opens it lives in.
 	m_settingsIniWindow.DrawModal();
@@ -495,6 +569,7 @@ void MainWindow::DrawSearchResults()
 		const MainMenu::EntryId entry = static_cast<MainMenu::EntryId>(i);
 		const MainMenu::EntryInfo& info = MainMenu::GetEntry(entry);
 		const MainMenu::PageInfo& page = MainMenu::GetPage(info.page);
+		if (!info.label || !*info.label) continue;   // not in this build (a developer-only control)
 
 		// Matched against the English source text, its translation, and a keyword list that
 		// deliberately includes the pre-8.5 names ("states", "framedata", "scr") so muscle

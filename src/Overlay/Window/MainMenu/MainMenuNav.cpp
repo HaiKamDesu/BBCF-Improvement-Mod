@@ -13,7 +13,7 @@ namespace MainMenu
 	{
 		const PageInfo kPages[Page_Count] = {
 			{ "Game",         "The match you are in, and the game's own values.",             "match versus stage hud money" },
-			{ "Training",     "Lab tools: what the dummy does, recordings, and save states.",  "training lab dummy practice" },
+			{ "Training",     "Lab tools: what the dummy does, recordings, and save states.",  "training lab dummy practice tools switch on off pause" },
 			{ "Overlays",     "Extra information drawn on top of the game while you play.",    "overlay hud display boxes frames" },
 			{ "Online",       "Rooms, ranked, and everything that only matters with people.",  "netplay lobby room ranked online" },
 			{ "Replays",      "Watching, rewinding, taking over and sharing replays.",         "replay theater rewind takeover" },
@@ -25,7 +25,7 @@ namespace MainMenu
 			{ Page_Game, Item_Loose,   "Player money (P$)",     "money cash p$ unlock gallery shop buy" },
 			{ Page_Game, Item_Group,   "Current match",         "match round versus" },
 			{ Page_Game, Item_Loose,   "Game mode",             "versus training switch change gameplay settings" },
-			{ Page_Game, Item_Loose,   "Stage",                 "background level stage select" },
+			{ Page_Game, Item_Loose,   "Stage",                 "background level stage select music bgm song track default star preview listen" },
 			{ Page_Game, Item_Loose,   "Hide the game HUD",     "hud health bar timer meter clean screenshot recording" },
 
 			{ Page_Training, Item_Group,   "Dummy actions",       "states scr script reversal wakeup gap on hit throw tech ai action notation playback slot library loop hotkey animation" },
@@ -37,11 +37,15 @@ namespace MainMenu
 
 			{ Page_Overlays, Item_Section, "Hitboxes",            "hitbox hurtbox collision throw range origin box overlay" },
 			{ Page_Overlays, Item_Group,   "Freeze & frame step", "freeze pause frame step advance counter slow motion" },
-			{ Page_Overlays, Item_Group,   "Frame advantage",     "framedata frame advantage plus minus stagger" },
+			{ Page_Overlays, Item_Group,   "Frame advantage",     "framedata frame advantage plus minus stagger gap adv frame history" },
 			{ Page_Overlays, Item_Group,   "Frame history",       "framehistory startup active recovery timeline bar" },
 			{ Page_Overlays, Item_Group,   "HP numbers",          "hp number health bar damage abyss figure training" },
+#ifdef BBCF_DEV_TOOLS
 			{ Page_Overlays, Item_Loose,   "Input display",       "input buffer p1 p2 inputs notation display" },
-			{ Page_Overlays, Item_Loose,   "Combo data",          "combo damage proration counter hits" },
+#else
+			{ Page_Overlays, Item_Loose,   "",                    "" },   // developer builds only
+#endif
+			{ Page_Overlays, Item_Loose,   "Combo data",          "combo damage proration counter hits hitstun decay combo time heat starter lab" },
 
 			{ Page_Online, Item_Loose,   "Open the online window",              "room window who is in the room players list spectator" },
 			{ Page_Online, Item_Section, "Ranked",                              "ranked lp rank ladder leaderboard prediction square color progress" },
@@ -49,14 +53,15 @@ namespace MainMenu
 			{ Page_Online, Item_Group,   "Room settings",                       "rematch ft2 ft3 ft5 ft10 room host" },
 			{ Page_Online, Item_Group,   "Lobby avatar",                        "avatar icon color accessory lobby" },
 			{ Page_Online, Item_Loose,   "Load other players' custom palettes", "foreign palettes crash ranked stability stopgap" },
+			{ Page_Online, Item_Loose,   "Show connection as ms",               "ping ms milliseconds connection bars badge delay 0 1 2 3 4 antenna signal ranked lobby room list" },
 			{ Page_Online, Item_Loose,   "Online input delay",                  "delay frames netcode rollback ggpo lag ping input" },
 			{ Page_Online, Item_Loose,   "Show PC & connection stats",          "pc performance fps resim rollback lag ping jitter connection slow computer opponent tournament game draw version icons wifi cable hud" },
 
 			{ Page_Replays, Item_Section, "Rewind",           "rewind replay theater scrub back extras window" },
-			{ Page_Replays, Item_Section, "Replay files",     "local replays load archive replay theater database download" },
 			{ Page_Replays, Item_Section, "Capture playback", "capture playback from replay export file record inputs p1 p2" },
 			{ Page_Replays, Item_Section, "Replay takeover",  "takeover urt unlimited replay state p1 p2" },
-			{ Page_Replays, Item_Loose,   "Replay database",  "upload replay db website share" },
+			{ Page_Replays, Item_Loose,   "Ghost Bots",       "ai bot cpu learn train player ghost imitate copy replay database kding replay ai" },
+			{ Page_Replays, Item_Loose,   "Replay Database Browser",  "upload replay db website share browser files local archive favourites favorites watch download search filter" },
 
 			{ Page_LookAndSound, Item_Group, "Palettes", "palette colour color custom editor import share hpl" },
 			{ Page_LookAndSound, Item_Group, "Music",    "music bgm jukebox song track replace playlist astral" },

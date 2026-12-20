@@ -16,6 +16,9 @@ void DrawSaveStateSetupDelayStandalone();
 class ScrWindow : public IWindow
 {
 public:
+    // Recording slots: the character each was recorded on (-1: not known), noted as slots change.
+    int SlotCharacter(int slot);
+    void TrackSlotCharacters();
 	ScrWindow(const std::string& windowTitle, bool windowClosable,
 		WindowContainer& windowContainer, ImGuiWindowFlags windowFlags = 0)
 		: IWindow(windowTitle, windowClosable,windowFlags), m_pWindowContainer(&windowContainer) {}
@@ -72,10 +75,6 @@ public:
 
 	// Section bodies drawn by the mod menu's Training, Replays and Online pages. Each of
 	// these renders the CONTENT only - the page owns the header and the layout around it.
-	void DrawPositionsBody();
-	void DrawWakeupBody();
-	void DrawSaveStatesBody();
-	void DrawLocalReplaysBody();
 	// idScope keeps this body's modal unique when more than one host draws it in the same
 	// frame (the Replay Extras window and the mod menu's Replays page both do). compact
 	// drops the asides that only earn their space with the mod menu's width behind them.
@@ -100,43 +99,74 @@ public:
 	void DrawRoomSettingsBody();
 	void DrawInputBufferButton();
 	void DrawComboDataButton();
-	void DrawTasComboToolButton();
 	// Everything the "Positions & timings" section holds, as one value, so the training
 	// file can carry it. The wake-up types are the six toggles of the wake-up override, in
-	// the order the control lists them (disabled, neutral, forward, backward, quick, random).
+	// the order the control lists them (disabled, neutral, forward, backward, quick, random,
+	// emergency). Emergency was added last so files saved with six toggles still line up.
+	static constexpr int kWakeupTypeCount = 7;
+	static constexpr int kWakeupTypeEmergency = 6;
 	struct TrainingSetup
 	{
 		bool swapSidesOnReset = false;
 		bool wakeupOverride = false;
 		int wakeupDelay = 0;
 		int wakeupSkew = 0;
-		bool wakeupTypes[6] = {};
+		bool wakeupTypes[kWakeupTypeCount] = {};
 	};
 	void GetTrainingSetup(TrainingSetup* out) const;
 	void ApplyTrainingSetup(const TrainingSetup& setup);
+	// The training setup remembered across sessions (TrainingTools.h), as the training file's
+	// key/value pairs; unknown keys are ignored.
+	void ApplySavedTrainingState(const std::vector<std::pair<std::string, std::string>>& saved);
 
 	// Import a playback file into one of the game's four recording slots, or write a slot
 	// back out to a file. The pair that lets everything else here exchange playbacks: a
 	// file exported from a replay capture or a library can be loaded straight into a slot.
-	void DrawPlaybackTransferButtons();
+
+	// The Training page's own controls (MainMenu/PageTraining.cpp): the same actions the old
+	// buttons ran, for the page to draw in its own look.
+	void SwapSidesNow() { swap_character_coordinates(); }
+	static bool SwapSidesOnReset() { return s_swapCoordsToggle; }
+	static void SetSwapSidesOnReset(bool on) { s_swapCoordsToggle = on; }
+	void SaveSnapshot() { SaveTrainingState(); }
+	void LoadSnapshot() { LoadTrainingState(); }
+	bool HasSnapshot() const { return HasTrainingSnapshot(); }
+	// Empty when save states can be used here; otherwise why not (searching ranked, no match).
+	std::string SnapshotUnavailableReason() const;
+	float& SnapshotSetupSeconds() { return wait_before_exec_s; }
+	// Playback slots: start one of the three flows (the slot question and the file dialogs follow
+	// in DrawPlaybackTransferPopups, which the page draws every frame). 0 import, 1 export, 2 edit.
+	static void RequestPlaybackTransfer(int which);
+	void DrawPlaybackTransferPopups();
+	static const std::string& PlaybackTransferStatus();
+	// The TAS combo tool: on/off, and its last error.
+	static bool TasToolActive();
+	void ToggleTasTool();
+	static std::string TasToolError();
 
 protected:
 	void Draw() override;
 
 	static void swap_character_coordinates();
 	void check_wakeup_delay();
+	// Picks wakeup_type from the ticked toggles. Once per knockdown, not per drawn frame.
+	void RollWakeupType();
+	// Puts back the training menu's own Emergency Technical value once the override stops
+	// owning it.
+	static void RestoreEmergencyTech();
 
 private:
 	static void TickLocalReplayRedirect();
 
 	static bool s_swapCoordsToggle;
 	static bool s_wakeupOverrideEnabled;
+	static bool s_emergencyTechOverridden;
+	static int32_t s_savedEmergencyTech;
 	static bool s_localReplayLoaded;
 	static std::string s_localReplayLoadedName;
 	void draw_playback_slot_section(int slot);
 	void DrawReplayRewind();
 	void DrawReplayRewind_old();
-	void DrawWakeupDelayControl();
 	PlaybackManager playback_manager;
 	bool m_showDemoWindow = false;
 	void* p2_old_char_data = NULL;
@@ -199,10 +229,12 @@ private:
 	bool dummy_naoto_en_specials_old = false;
 
 	int32_t wakeup_type = 0;
-	// The wake-up override's six toggles; wakeup_type is picked from the ticked ones each
-	// frame the control draws. A member rather than a draw-body static so a training file
+	// The wake-up override's toggles; wakeup_type is picked from the ticked ones once per
+	// knockdown (RollWakeupType). A member rather than a draw-body static so a training file
 	// can save and restore them.
-	bool wakeup_types_selected[6] = {};
+	bool wakeup_types_selected[kWakeupTypeCount] = {};
+	bool wakeup_needs_roll = true;
+	bool wakeup_in_ukemi_last = false;
 	int wakeup_delay_skew = 0;
 	bool wakeup_delay_skew_change_flag = false;
 	int wakeup_delay = 0;

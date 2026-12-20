@@ -2,11 +2,11 @@
 
 #include <string>
 
-// Settings > Uninstall. The game has dinput8.dll loaded (and in 4 GB mode BBCF_IM_4GB.exe is the
-// running exe), so the files can only go once it has closed: this extracts the updater embedded
-// in the DLL to %TEMP%, starts it with --uninstall, and closes the game. The updater waits for
-// both processes, removes the files, the mirrored registry values and (with one admin prompt)
-// the copied firewall rules, shows what it did, and deletes its own temp folder.
+// Settings > Uninstall. The game has dinput8.dll loaded, so the files can only go once it has
+// closed: this extracts the updater embedded in the DLL to %TEMP%, starts it with --uninstall,
+// and closes the game. The updater waits for it, clears 4 GB mode's flag in BBCF.exe (LaaExe.h),
+// removes the files, what versions before 9.0 made for their 4 GB copy (registry values and,
+// with one admin prompt, firewall rules), shows what it did, and deletes its own temp folder.
 // See BBCFIMUpdater.cpp, RunUninstall.
 namespace ModUninstall
 {

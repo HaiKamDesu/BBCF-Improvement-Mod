@@ -1,4 +1,5 @@
 #include "MatchState.h"
+#include "Game/ReplayAi/BotBuilder.h"
 
 #include "Audio/MusicManager.h"
 #include "Core/interfaces.h"
@@ -107,6 +108,12 @@ void MatchState::OnMatchInit()
 	// Send our custom palette and show the ones already received. Still checked separately from
 	// the room: this one additionally needs pPaletteManager, so an InitManagers pass that ran
 	// before dllmain finished builds the room manager without it.
+	if (roomFunctional)
+	{
+		// An opponent not yet known as a mod user gets an announce now; if they answer after our
+		// palettes went out, OnLateIMPlayer sends them again.
+		g_interfaces.pRoomManager->ReannounceToUnknownOpponents();
+	}
 	if (roomFunctional && ManagerReady(g_interfaces.pOnlinePaletteManager, "pOnlinePaletteManager",
 		g_loggedMissingOnlinePaletteManager))
 	{
@@ -263,11 +270,18 @@ void MatchState::OnUpdate()
 			g_interfaces.player2
 		);
 	}
+	if (g_interfaces.pRoomManager != nullptr)
+	{
+		g_interfaces.pRoomManager->OnUpdate();   // re-announces to members we have no mod reply from
+	}
 	if (g_interfaces.pOnlinePaletteManager != nullptr)
 	{
 		g_interfaces.pOnlinePaletteManager->OnUpdate();
 	}
-	if (g_interfaces.pReplayRewindManager != nullptr)
+	// Not during a Replay AI build: those replays run at ~60x through chained battles, nobody
+	// rewinds them, and a snapshot every few frames is wasted work on memory the next battle
+	// is about to reuse.
+	if (g_interfaces.pReplayRewindManager != nullptr && !BotBuilder::Busy())
 	{
 		g_interfaces.pReplayRewindManager->OnUpdate();
 	}
