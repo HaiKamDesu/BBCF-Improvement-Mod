@@ -1,11 +1,11 @@
-# URT Reverse Engineering Execution Plan (Agent-led, Human-operated)
+# URT Reverse Engineering Execution Plan (Developer-led, Tester-operated)
 
 Last updated: 2026-03-05
 Primary objective: make persisted replay-captured situation restore safely in training mode (or decisively prove no-go under current architecture).
 
 ## 0) Collaboration model
-- You (human) are the runtime operator: launch game/debugger, perform exact in-game steps, provide produced artifacts.
-- I (agent) own backend interpretation: define probes, generate patches, analyze traces/dumps, update hypotheses, and decide next experiment.
+- The tester is the runtime operator: launch game/debugger, perform exact in-game steps, provide produced artifacts.
+- The developer owns backend interpretation: define probes, generate patches, analyze traces/dumps, update hypotheses, and decide next experiment.
 - Rule: each experiment has one hypothesis, one instrumentation delta, one reproducible script, one pass/fail gate.
 
 ## 1) Online-backed workflow choices (speed-optimized)

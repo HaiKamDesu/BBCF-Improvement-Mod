@@ -1,4 +1,5 @@
 #include "hooks_bbcf.h"
+#include "Network/ResultUpload.h"
 #include "Game/ReplayPauseHud.h"
 #include "Game/DesyncChecksumFix.h"
 
@@ -18,6 +19,9 @@
 #include "Game/BgmPanelOffsetGuard.h"
 #include "Game/HatRenderer.h"
 #include "Game/GlyphAtlasGuard.h"
+#include "Game/NetColourBadgeGuard.h"
+#include "Game/CaretTextGuard.h"
+#include "Game/LongNameCopyGuard.h"
 #include "Game/NetplayArenaKeeper.h"
 #include "Core/TestProbes.h"
 #include "Game/DesyncDiagnostics.h"
@@ -31,6 +35,7 @@
 #include "Network/SignInRetry.h"
 #include "Input/LocalInputManager.h"
 #include "Network/RankedListConnectionFilter.h"
+#include "Network/RoomCreationMemory.h"
 #include "Network/RoomManager.h"
 #include "Overlay/WindowManager.h"
 #include "SteamApiWrapper/steamApiWrappers.h"
@@ -41,6 +46,7 @@
 #include "Web/update_check.h"
 #include "Game/ReplayFiles/ReplayFileManager.h"
 #include "Audio/MusicManager.h"
+#include "Audio/AudioTimingDiag.h"
 #include "Game/Playbacks/UnlimitedPlaybackManager.h"
 #include "Game/TasManager.h"
 #include "Game/ReplayTakeover/ReplayTakeoverFeatureFlags.h"
@@ -8546,6 +8552,14 @@ unsigned int g_overlayKeyMsgs = 0;
 
 LRESULT ImGuiWndProcCounted(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	// Alt+F4, the X and SC_CLOSE all arrive here as WM_CLOSE (the game's handler at 0x0044F350
+	// answers it with DestroyWindow). While a match result is still on its way to the profile
+	// server the close is held - "handled" skips the DestroyWindow - and ResultUpload sends it
+	// again once the result lands, after 10 s, or on "Quit anyway".
+	if (msg == WM_CLOSE && ResultUpload::InterceptClose())
+	{
+		return 1;
+	}
 	switch (msg)
 	{
 	case WM_MOUSEMOVE: case WM_NCMOUSEMOVE:
@@ -9307,6 +9321,7 @@ void __declspec(naked)GetFrameCounter()
 	RankedProbeTickFrameState();
 	RankedAutomationHarness::Tick();
 	GetMusicManager().Update();
+	AudioTimingDiag::OnGameTick();
 	DesyncDiagnostics::Tick();
 	TestProbes::OnGameFrame();
 #if BBCF_ENABLE_UNLIMITED_REPLAY_TAKEOVER
@@ -10051,11 +10066,15 @@ bool placeHooks_bbcf()
 	// address space from boot and gives it to them only when they would otherwise throw.
 	InstallNetplayArenaKeeper();
 	InstallGlyphAtlasGuard();
+	InstallNetColourBadgeGuard();   // a room with a colour above 8 crashed every room list showing it
+	InstallCaretTextGuard();        // a name with a 0x5E byte (U+5Exx, U+xx5E, caret) hit BB_Assert line 995 and quit
+	InstallLongNameCopyGuard();     // a Steam name of 32+ UTF-8 bytes fast-failed the game when a lobby peer appeared
 	InstallBgmPanelOffsetGuard();
 	TrainingDummyGuard::InstallGamePatches(); // proximity block / wake-up crouch for the training dummy
 	HatRenderer::InstallGamePatches();   // the hats on the characters, drawn by the sprite pass
 	LobbyTrace::InstallGameHooks();
 	LobbyFixes::InstallGamePatches();
+	RoomCreationMemory::InstallGamePatches();   // Create room menu starts with the last room's options
 	ConnectionBadgeMs::InstallGamePatches();
 	Automation::InstallGamePatches();
 	ReplaySim::InstallGamePatches();

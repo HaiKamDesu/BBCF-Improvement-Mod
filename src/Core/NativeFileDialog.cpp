@@ -214,6 +214,16 @@ bool NativeFileDialog::Open(const char* ownerToken, const Request& request)
 			accepted = GetOpenFileNameW(&ofn) == TRUE;
 		}
 
+		// Cancel is error 0. Anything else is the dialog refusing to open at all - an invalid
+		// file name in initialPath (FNERR_INVALIDFILENAME 0x3002) was a Ghost Bot export that
+		// showed nothing (2026-12-21) - and the user only sees that nothing happened.
+		if (!accepted)
+		{
+			const DWORD error = CommDlgExtendedError();
+			if (error != 0)
+				LOG(1, "[FileDialog] '%s' did not open: CommDlgExtendedError 0x%04lX\n", request.title.c_str(), (unsigned long)error);
+		}
+
 		// Belt and braces: OFN_NOCHANGEDIR covers the documented path, but some shell
 		// extensions loaded into the dialog change it anyway.
 		if (originalWorkingDirectory[0] != L'\0')

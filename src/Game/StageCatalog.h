@@ -29,8 +29,9 @@ namespace StageCatalog
 		const char* image;  // file inside fhd_hds.pac
 		// Stages the game's stage select never offers (story/boss stages, variants): their
 		// stage id, picked by writing it into an unused row of the stage table (row 47, past
-		// the last real one) and putting the cursor there. 0 for every normal stage.
-		int hiddenStageId = 0;
+		// the last real one) and putting the cursor there. -1 for every normal stage: 0 is a real
+		// stage id (Base), and the hidden row tells "empty" by its cells' used flags, not by id 0.
+		int hiddenStageId = -1;
 		const char* code = nullptr;   // settings key when the picture file is shared
 		// A picture shipped in the DLL (resource/stages/, an RCDATA name) for a stage the game
 		// has no picture of: taken in game with the characters and the HUD hidden.

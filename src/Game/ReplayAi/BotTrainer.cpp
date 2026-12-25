@@ -10,6 +10,10 @@
 
 #include <Windows.h>
 #include <WinInet.h>
+#pragma warning(push)
+#pragma warning(disable : 4005)   // the old DirectX SDK headers redefine DXGI_ERROR_* from winerror.h
+#include <dxgi.h>
+#pragma warning(pop)
 #include <atomic>
 #include <cstdio>
 #include <functional>
@@ -444,11 +448,10 @@ namespace
 				else if (line.find("Installing collected packages") != std::string::npos)
 					what.clear();
 			}
-			char text[200];
-			if (what.empty())
-				sprintf_s(text, "%s", L("Installing (this takes a few minutes, the bar stays here)...").c_str());
-			else
-				sprintf_s(text, L("Downloading %s: %.0f of %.0f MB").c_str(), what.c_str(),
+			// `what` is cut out of pip's own output, so its length is pip's: sized to fit.
+			const std::string text = what.empty()
+				? L("Installing (this takes a few minutes, the bar stays here)...")
+				: FormatText(L("Downloading %s: %.0f of %.0f MB").c_str(), what.c_str(),
 					(finished + current) / 1048576.0, (std::max)(expected, finished + currentTotal) / 1048576.0);
 			Set((std::min)(0.97f, 0.06f + 0.9f * (float)((finished + current) / (std::max)(expected, finished + currentTotal))), text);
 		};
@@ -561,11 +564,43 @@ bool Busy()
 
 bool HasNvidiaCard()
 {
-	DISPLAY_DEVICEW device = { sizeof(device) };
-	for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); ++i)
-		if (wcsstr(device.DeviceString, L"NVIDIA"))
-			return true;
-	return false;
+	// Every graphics adapter (DXGI), not only the ones driving a screen: a laptop's NVIDIA
+	// card (Optimus) or a desktop with its monitor on the processor's graphics has no display
+	// of its own, so EnumDisplayDevices alone said "no NVIDIA card" on PCs where the training
+	// then ran on it fine (MorphRed 2026-12-21). dxgi.dll is loaded here, not linked: nothing
+	// else of the mod needs it. Asked once; the answer does not change while the game runs.
+	static const bool found = []
+	{
+		bool nvidia = false;
+		if (HMODULE dxgi = LoadLibraryW(L"dxgi.dll"))
+		{
+			using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+			if (auto create = reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1")))
+			{
+				IDXGIFactory1* factory = nullptr;
+				if (SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory)
+				{
+					IDXGIAdapter1* adapter = nullptr;
+					for (UINT i = 0; !nvidia && SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
+					{
+						DXGI_ADAPTER_DESC1 desc = {};
+						if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10DE)   // NVIDIA's PCI vendor id
+							nvidia = true;
+						adapter->Release();
+					}
+					factory->Release();
+				}
+			}
+			FreeLibrary(dxgi);
+		}
+		DISPLAY_DEVICEW device = { sizeof(device) };
+		for (DWORD i = 0; !nvidia && EnumDisplayDevicesW(nullptr, i, &device, 0); ++i)
+			if (wcsstr(device.DeviceString, L"NVIDIA"))
+				nvidia = true;
+		LOG(1, "[BotTrainer] NVIDIA graphics card: %s\n", nvidia ? "found" : "not found");
+		return nvidia;
+	}();
+	return found;
 }
 
 uint64_t FreeDiskMb()

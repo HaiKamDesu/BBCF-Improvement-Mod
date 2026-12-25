@@ -200,5 +200,5 @@ private:
 	void InitCustomPaletteVector();
 	void InitPaletteSlotsVector();
 	void InitOnlinePalsIndexVector();
-	void ApplyDefaultCustomPalette(CharIndex charIndex, CharPaletteHandle& charPalHandle);
+	void ApplyDefaultCustomPalette(CharIndex charIndex, CharPaletteHandle& charPalHandle, int side);
 };

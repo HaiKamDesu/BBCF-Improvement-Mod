@@ -9,7 +9,7 @@
 // reads at all - verified by disassembly, and the reason an earlier attempt at this by
 // substituting that file did nothing.)
 //
-// Character select bakes every character's 24 colours once, on entry, copying each
+// Character select bakes every character's colours (24, or PaletteSlots::Count()) once, on entry, copying each
 // palette out of the archive into its own buffers. So the substitution happens on that
 // read: the hook below hands the baker our bytes instead of the game's.
 namespace CharSelectPalettes

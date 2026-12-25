@@ -269,7 +269,8 @@ The VS screen starts the loader `0x555A20`: file slot 0x3F = `[0x9DC650 + engine
 from 0x40-0x43, then (offline) `Bgm_PlayIndex(&0, .., 0, 100)`; online the same call waits for the
 netplay sync in `SCENE_CBattle::OnlineSyncStep`. Astral/Bang music plays from slot 5 via
 Slot5_PlayIndex. Replays use the same path; the id comes from the replay header through
-Engine_SetBgm (old replays get ids > 0x22 bumped).
+Engine_SetBgm (old replays get ids > 0x22 bumped). The mod hooks the table read at 0x5566E4 to
+load the match's first Jukebox song there (MusicSelect.md, option A2).
 
 ### Bang's theme and the Astrals: who starts them (M, 2026-12-20)
 

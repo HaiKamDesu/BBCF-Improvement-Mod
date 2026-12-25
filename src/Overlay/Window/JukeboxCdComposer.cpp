@@ -1559,7 +1559,10 @@ namespace
 			if (bar == std::string::npos) return;
 			if (args.size() == bar + 1) { JukeboxLibrary::ClearPicture(args.substr(0, bar)); return; }
 			if (Design::Parse(args.substr(bar + 1), d))
-				LOG(1, "[TestLink] CD picture %s: %s\n", args.substr(0, bar).c_str(), JukeboxLibrary::SetArt(args.substr(0, bar), d) ? "set" : "refused");
+			{
+				const bool set = JukeboxLibrary::SetArt(args.substr(0, bar), d);
+				LOG(1, "[TestLink] CD picture %s: %s\n", args.substr(0, bar).c_str(), set ? "set" : "refused");
+			}
 		});
 	}
 

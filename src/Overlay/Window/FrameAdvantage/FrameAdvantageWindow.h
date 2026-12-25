@@ -30,5 +30,7 @@ protected:
 
 private:
 	static bool HasMatchToReportOn();
+	// Advantage or gaps on and the frame bar off (Frame data section).
+	static bool Wanted();
 
 };

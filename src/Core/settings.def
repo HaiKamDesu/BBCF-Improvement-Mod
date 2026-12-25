@@ -205,6 +205,23 @@ SETTING(bool, profileBackup, "ProfileBackup", "1");
 // A forced failure can never trigger the backup restore; only a real "no data" answer from
 // the server can, or this switch would be a way to roll a profile back.
 SETTING(int, profileSyncTestFailures, "ProfileSyncTestFailures", "0");
+// After an online match the Rematch / result window no longer waits for ArcSys's (often slow)
+// profile server: the game's upload still runs, but from a private snapshot, with retries, and
+// the result is kept on disk (BBCF_IM\ProfileBackup\pending_<id>.dat) until the server
+// confirms it, so quitting or a dead server cannot lose it. 1 = the window opens after
+// ResultUploadGraceFrames even if the server has not answered; 0 = the window waits for the
+// server's answer as in the vanilla game (snapshot, retries and the pending file stay).
+// Needs ProfileSyncRewrite. See src/Network/ResultUpload.h.
+SETTING(int, asyncResultUpload, "AsyncResultUpload", "1");
+// How long (frames) the result window still waits for the server's answer before it opens
+// anyway with AsyncResultUpload=1. 150 = 2.5 s: a healthy server answers well inside it.
+SETTING(int, resultUploadGraceFrames, "ResultUploadGraceFrames", "150");
+// TEST ONLY: the next N result uploads fail without being sent (nothing reaches the server),
+// to exercise the retries, the notices, the quit prompt and the recovery at the next launch.
+SETTING(int, resultUploadTestFailJobs, "ResultUploadTestFailJobs", "0");
+// TEST ONLY: hold every result upload this many ms before it is handed to the game's
+// transport, to look like a slow profile server (the window opens after the grace).
+SETTING(int, resultUploadTestDelayMs, "ResultUploadTestDelayMs", "0");
 // TEST ONLY: treat the first N successful sign-ins at network entry as failed (the game is
 // signed out again first), to show the Retry / Continue question of src/Network/SignInRetry.cpp.
 SETTING(int, signInTestFailures, "SignInTestFailures", "0");
@@ -233,7 +250,18 @@ SETTING(bool, spectatorSyncHooksEnabled, "SpectatorSyncHooksEnabled", "1");
 // (base game/driver/OS) to DEBUG.txt and BBCF_IM\FrameStallIncidents.log.
 // See src/Game/FrameStallDiagnostics.h.
 SETTING(bool, logFrameStalls, "LogFrameStalls", "0");
+// Logs every change of the input the game takes for each player in a match ([BattleInput] in
+// DEBUG.txt): direction as a numpad number plus buttons, the battle tick and the time. For
+// "the game ate my input" reports: compare it with a clip frame by frame. Works with either
+// controller system (NewControllerSystem 0 or 1), so the mod's input can be checked against the
+// game's own. Off by default (a line per change).
+SETTING(bool, logBattleInputs, "LogBattleInputs", "0");
 SETTING(int, frameStallThresholdMs, "FrameStallThresholdMs", "33");
+// Opt-in audio timing log for "the sound gets delayed" reports: every 2 s (and at once on an
+// anomaly) DEBUG.txt gets the game's XAudio2 engine health (latency, glitches, voices, processing
+// passes vs the wall clock), frame pacing and game ticks/s. Takes effect at once; needs
+// GenerateDebugLogs. See src/Audio/AudioTimingDiag.h.
+SETTING(bool, logAudioTiming, "LogAudioTiming", "0");
 // How often the "load-replay" Steam launch parameter is polled, in milliseconds.
 // This used to run on every rendered frame (~60 ISteamApps IPC calls/second) to read a
 // value that only ever changes when the game is launched from a replay link, so it was
@@ -348,6 +376,12 @@ SETTING(int, playerRoomListSortMode, "PlayerRoomListSortMode", "0");
 SETTING(int, playerRoomListNetworkFilter, "PlayerRoomListNetworkFilter", "0");
 SETTING(int, playerRoomListMaxPingMs, "PlayerRoomListMaxPingMs", "0");
 SETTING(bool, playerRoomListHideUnmetRequirement, "PlayerRoomListHideUnmetRequirement", "0");
+// Player Match > Create room opens with the options of the last room the player created
+// (Network/RoomCreationMemory.cpp). It only pre-fills the menu, so it is tournament-legal; ranked
+// never uses that menu. RoomSettingsLast is what it remembers ("type=0,members=6,..."): option
+// indices per row, written on every Create. Empty = nothing remembered yet.
+SETTING(bool, rememberRoomSettings, "RememberRoomSettings", "1");
+SETTING(std::string, roomSettingsLast, "RoomSettingsLast", "");
 SETTING(bool, loadforeignpalettes, "LoadForeignPalettesToggleDefault", "1");
 // -1 = unset (the mod asks once via an in-game popup), 0 = deny, 1 = allow.
 // Frames of GGPO input delay in online matches. The game hardcodes 2 regardless of ping.
@@ -359,10 +393,11 @@ SETTING(bool, loadforeignpalettes, "LoadForeignPalettesToggleDefault", "1");
 // Applied to the next session, not the one in progress. See src/Game/OnlineInputDelay.h.
 SETTING(int, onlineInputDelay, "OnlineInputDelay", "2");
 SETTING(int, allowPaletteDownloads, "AllowPaletteDownloads", "-1");
-// Run the game as BBCF_IM_4GB.exe, a copy of BBCF.exe with the large-address-aware flag (4 GB of
-// address space instead of 2), started by the mod in place of the stock exe (src/Core/LaaRedirect.h).
-// enum: -1 = ask in-game, 0 = off, 1 = on. Read straight from settings.ini in DllMain, before the
-// rest of the settings load. The mod sets it to 0 itself if the copy dies while starting.
+// 4 GB mode: the large-address-aware flag in BBCF.exe (4 GB of address space instead of 2,
+// src/Core/LaaExe.h). enum: -1 = not chosen, 0 = off, 1 = on. Read straight from settings.ini in
+// DllMain, before the rest of the settings load. On by default since 9.0.1: DllMain turns -1 into 1
+// (except under Wine/Proton, where -1 still means ask). The mod sets it to 0 itself if a 4 GB start
+// dies before showing its window.
 SETTING(int, largeAddressSpace, "LargeAddressSpace", "-1");
 SETTING(bool, customPalettesInCharSelect, "CustomPalettesInCharSelect", "1");
 // Fallback to the pre-8.9.1 way of making a palette change show on screen: flip the game's live
@@ -375,6 +410,12 @@ SETTING(bool, paletteLegacyIndexToggle, "PaletteLegacyIndexToggle", "0");
 // on colours 12-24 stays off default. Only has an effect when this client is the room host, and
 // every member (spectators too) receives the host's result, so it cannot desync anyone.
 SETTING(bool, fixOnlineMirrorColour, "FixOnlineMirrorColour", "1");
+// Colour slots per character. enum: 24 = the game's own, 48, 100 (anything else reads as 24). Above
+// 24 the mod writes Geo's "Increase Palette Limit" immediates into memory at boot (byte-checked,
+// the exe is untouched) and fills the extra colours of each battle's palette containers with
+// colour 1, which palettes.ini can then replace. Online and in replays the game itself plays any
+// colour past 24 as colour 1 for everyone. Read at boot: restart required. src/Palette/PaletteSlots.h
+SETTING(int, paletteSlotCount, "PaletteSlotCount", "24");
 // The game crashes a few seconds after its audio output device disappears (headphones or a USB/
 // Bluetooth headset unplugged with nothing to fall back to, every output disabled): XAudio2 2.7,
 // which the game's XACT engine uses, runs a stale commit marker with a NULL target once its
@@ -424,12 +465,28 @@ SETTING(bool, autoArchive, "autoArchive", "0");
 SETTING(float, FrameHistoryWidth, "FrameHistoryWidth", "12.0");
 SETTING(float, FrameHistoryHeight, "FrameHistoryHeight", "20.0");
 SETTING(float, FrameHistorySpacing, "FrameHistorySpacing", "6.0");
+// When the frame history bar stops. A frame is idle when neither player is doing anything
+// (idle state, no invul, no trigger marker) - walking, jumping and falling count as idle.
+// FrameHistoryAutoReset ("Stop when idle"): 1 = the bar stops after
+// FrameHistoryIdleFramesToStop idle frames in a row and starts over at the next thing that
+// happens; 0 = one continuous bar that never clears. FrameHistoryIdleFramesToStop defaults
+// to 1, which is how the bar always behaved; raise it to keep sequences with short idle
+// gaps (a jump, a fall into a refloat) in one bar.
 SETTING(bool, frameHistoryAutoReset, "FrameHistoryAutoReset", "1");
+SETTING(int, frameHistoryIdleFramesToStop, "FrameHistoryIdleFramesToStop", "1");
 SETTING(bool, frameHistoryEnabled, "FrameHistoryEnabled", "0");
+// "Show idle frames": idle frames get a blank column, so the gaps inside a sequence (and the
+// whole timeline, with a continuous bar) are drawn at their real length. 0 = left out.
 SETTING(bool, frameHistoryCountEmptyFrames, "FrameHistoryCountEmptyFrames", "0");
-// Frame history also shows frame advantage and the gaps in blockstrings (what the old Frame
-// advantage window showed), as a narrow column at its right end: the bar never gets taller.
-SETTING(bool, frameHistoryShowAdvantage, "FrameHistoryShowAdvantage", "1");
+// The F1 "Frame data" section: three independent parts of one on-screen readout.
+// FrameHistoryEnabled (above) is "Show frame bar". FrameDataShowAdvantage = frame advantage
+// after each exchange, FrameDataShowGaps = the gaps in blockstrings. With the bar on they are
+// a narrow column at its right end; with the bar off they are the compact Frame advantage
+// window. Before 9.0.1 advantage rode on the bar (FrameHistoryShowAdvantage, default 1): an
+// ini without FrameDataShowAdvantage takes FrameHistoryEnabled && FrameHistoryShowAdvantage
+// (Settings::loadSettingsFile), so whatever showed before still shows.
+SETTING(bool, frameDataShowAdvantage, "FrameDataShowAdvantage", "0");
+SETTING(bool, frameDataShowGaps, "FrameDataShowGaps", "0");
 // Which way time runs in the frame history bar. enum: 0 = newest frame on the left, older
 // ones shift right as they arrive (how it has always been); 1 = oldest on the left, newest
 // pinned to the right edge. Same order as SettingsIniWindow.cpp's kFrameHistoryDirectionOptions.
@@ -454,9 +511,25 @@ SETTING(int, unlimitedPlaybackLoopRestartMode, "UnlimitedPlaybackLoopRestartMode
 // practised at the delay online actually runs at. BBCF's netcode adds a hardcoded 2 frames
 // of input delay regardless of ping (docs/Research/OnlineSimulationTrainingFeasibility.md),
 // which is why 2 is the number most people want here. 0 is off; the reader clamps to 10.
-// It delays the 1P side only: the dummy stays instant, so recording a playback (which is
-// driven from the 2P side) is never captured through the delay.
+// It delays the side you play only: the dummy stays instant, so recording a playback is never
+// captured through the delay. Applies only while the Training page's master switch is on,
+// unless InputDelayAllOfflineModes below is.
 SETTING(int, trainingInputDelay, "TrainingInputDelay", "0");
+// Applies the delay above in every offline battle mode - Arcade, Score Attack, Speed Star,
+// Story, Abyss, offline Versus (people, the CPU, Ghost Bots) and Training - whether the
+// Training tools switch is on or not, so all offline play can be practised at online timing.
+// Only human sides are delayed, never the CPU, the dummy or a Ghost Bot. Never online,
+// spectating or replays: online battles go through a different input writer that this does
+// not touch (src/Hooks/hooks_battle_input.cpp). On by default (Kam, 2026-12-24): the frames are
+// set on the Training page and default to 0, so it does nothing until someone picks a delay.
+// Set from the Settings window only; the Training page's tile stays as it was in 9.0.
+SETTING(bool, inputDelayAllOfflineModes, "InputDelayAllOfflineModes", "1");
+// The Training page's master switch starts off every time training mode is entered (a clean
+// slate, TrainingTools.h). With this on, it starts as you last left it instead; the state
+// itself is kept in TrainingToolsSwitchLastOn. On by default (Kam, 2026-12-24); off is the clean
+// slate. TrainingToolsSwitchLastOn starts at 0, so the first visit still starts with it off.
+SETTING(bool, trainingToolsRememberSwitch, "TrainingToolsRememberSwitch", "1");
+SETTING(bool, trainingToolsSwitchLastOn, "TrainingToolsSwitchLastOn", "0");
 // How many action rows a dummy-action trigger shows before the rest scroll. Some people
 // put a great many actions on one trigger, and the training page has to stay a page.
 SETTING(int, dummyActionMaxRows, "DummyActionMaxRows", "6");

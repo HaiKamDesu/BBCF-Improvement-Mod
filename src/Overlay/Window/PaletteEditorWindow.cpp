@@ -968,7 +968,7 @@ void PaletteEditorWindow::SavePaletteToFile()
 	if (strncmp(palNameBuf, "", IMPL_PALNAME_LENGTH) == 0)
 	{
 		std::string errorMsg = Messages.Error_no_filename_given();
-		memcpy_s(message, sizeof(message), errorMsg.c_str(), errorMsg.length());
+		strncpy_s(message, errorMsg.c_str(), _TRUNCATE); // memcpy_s ended the process on a long translation and left no terminator
 		g_imGuiLogger->Log("[error] Could not save custom palette, no filename was given\n");
 		return;
 	}
@@ -976,7 +976,7 @@ void PaletteEditorWindow::SavePaletteToFile()
 	if (strncmp(palNameBuf, "Default", IMPL_PALNAME_LENGTH) == 0 || strncmp(palNameBuf, "Random", IMPL_PALNAME_LENGTH) == 0)
 	{
 		std::string errorMsg = Messages.Error_not_a_valid_filename();
-		memcpy_s(message, sizeof(message), errorMsg.c_str(), errorMsg.length());
+		strncpy_s(message, errorMsg.c_str(), _TRUNCATE); // memcpy_s ended the process on a long translation and left no terminator
 		g_imGuiLogger->Log("[error] Could not save custom palette: not a valid filename\n");
 		return;
 	}
@@ -1684,7 +1684,7 @@ void PaletteEditorWindow::HandleHoveredPaletteSelection(CharPaletteHandle* charP
 		prevPalIndex = palIndex;
 		prevCharHndl = charPalHandle;
 		paletteSwitched = true;
-		strcpy(popupIDbkp, popupID);
+		strncpy_s(popupIDbkp, popupID, _TRUNCATE);
 	}
 }
 

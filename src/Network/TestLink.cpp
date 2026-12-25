@@ -38,6 +38,9 @@ namespace
 		std::map<uint64_t, int> peerPorts;
 		bool decides = false;
 		double latencyMs = 0.0, jitterMs = 0.0, lossPct = 0.0, rateKBps = 0.0;
+		// HideQueue=1: QueuedBytes says 0, as Steam does for bytes stuck on a slow player's path
+		// (a sender then goes as fast as its own budget and the bytes wait in the link instead).
+		bool hideQueue = false;
 		std::string name;
 	};
 
@@ -79,6 +82,13 @@ namespace
 	std::map<uint64_t, double> g_lastDue;      // in order per peer, as Steam's reliable channel
 	double g_rateFree = 0.0;
 	std::mt19937 g_rng(12345);
+	// Test room: channel 0 kept for it; a blackout drops this copy's channel-0 messages (out: the
+	// ones it sends, in: the ones it receives) until the time, as a Steam session that never came
+	// up loses what was queued for it.
+	bool g_roomChannel = false;
+	double g_blackoutOutUntil = 0.0, g_blackoutInUntil = 0.0;
+	double g_sessionDownUntil = 0.0;   // a "silent" blackout leaves the session reading as up
+	int g_blackoutDroppedOut = 0, g_blackoutDroppedIn = 0;
 
 	double NowMs()
 	{
@@ -122,6 +132,7 @@ namespace
 			else if (k == "JitterMs") g_cfg.jitterMs = std::atof(v.c_str());
 			else if (k == "LossPct") g_cfg.lossPct = std::atof(v.c_str());
 			else if (k == "RateKBps") g_cfg.rateKBps = std::atof(v.c_str());
+			else if (k == "HideQueue") g_cfg.hideQueue = v == "1";
 			else if (k == "Peer")
 			{
 				// id|name|port|seat[|match|host]
@@ -170,9 +181,10 @@ namespace
 			return;
 		}
 		g_active = true;
-		LOG(1, "[TestLink] ACTIVE: this is \"%s\" (seat %d%s) on port %d, %d peer(s); latency %.0f ms, jitter %.0f ms, loss %.1f%%, rate %s\n",
+		LOG(1, "[TestLink] ACTIVE: this is \"%s\" (seat %d%s) on port %d, %d peer(s); latency %.0f ms, jitter %.0f ms, loss %.1f%%, rate %s%s\n",
 			g_cfg.self.name.c_str(), selfSeat, g_cfg.decides ? ", decides" : "", g_cfg.port, (int)g_cfg.peers.size(),
-			g_cfg.latencyMs, g_cfg.jitterMs, g_cfg.lossPct, g_cfg.rateKBps > 0 ? (std::to_string((int)g_cfg.rateKBps) + " KB/s").c_str() : "unlimited");
+			g_cfg.latencyMs, g_cfg.jitterMs, g_cfg.lossPct, g_cfg.rateKBps > 0 ? (std::to_string((int)g_cfg.rateKBps) + " KB/s").c_str() : "unlimited",
+			g_cfg.hideQueue ? ", queue hidden" : "");
 	}
 
 	void Ensure() { if (!g_tried) Load(); }
@@ -206,6 +218,7 @@ namespace
 			Head h;
 			memcpy(&h, buf.data(), sizeof(h));
 			if (h.magic != kMagic || !g_cfg.peerPorts.count(h.from)) continue;
+			if (h.channel == 0 && now < g_blackoutInUntil) { ++g_blackoutDroppedIn; continue; }
 			g_in[h.channel].push_back({ h.from, std::vector<uint8_t>(buf.begin() + sizeof(Head), buf.begin() + n) });
 		}
 	}
@@ -230,6 +243,11 @@ bool Send(uint64_t to, const void* data, uint32_t size, int channel)
 {
 	if (!Active() || !g_cfg.peerPorts.count(to) || size > 60000) return false;
 	std::lock_guard<std::mutex> g(g_lock);
+	if (channel == 0 && NowMs() < g_blackoutOutUntil)
+	{
+		++g_blackoutDroppedOut;
+		return true;   // Steam takes a reliable send while the session connects; it is lost later
+	}
 	Out o;
 	o.to = to;
 	o.bytes.resize(sizeof(Head) + size);
@@ -260,7 +278,7 @@ bool Send(uint64_t to, const void* data, uint32_t size, int channel)
 
 bool Available(uint32_t* size, int channel)
 {
-	if (!Active()) return false;
+	if (!Active() || (channel == 0 && g_roomChannel)) return false;
 	std::lock_guard<std::mutex> g(g_lock);
 	PumpLocked();
 	auto it = g_in.find(channel);
@@ -271,7 +289,7 @@ bool Available(uint32_t* size, int channel)
 
 bool Read(void* dest, uint32_t capacity, uint32_t* size, uint64_t* from, int channel)
 {
-	if (!Active()) return false;
+	if (!Active() || (channel == 0 && g_roomChannel)) return false;
 	std::lock_guard<std::mutex> g(g_lock);
 	PumpLocked();
 	auto it = g_in.find(channel);
@@ -285,9 +303,32 @@ bool Read(void* dest, uint32_t capacity, uint32_t* size, uint64_t* from, int cha
 	return true;
 }
 
+void SetRoomChannel(bool on) { g_roomChannel = on; }
+
+bool ReadRoom(void* dest, uint32_t capacity, uint32_t* size, uint64_t* from)
+{
+	if (!Active() || !g_roomChannel) return false;
+	std::lock_guard<std::mutex> g(g_lock);
+	PumpLocked();
+	auto it = g_in.find(0);
+	if (it == g_in.end() || it->second.empty()) return false;
+	In p = std::move(it->second.front());
+	it->second.pop_front();
+	const uint32_t n = (uint32_t)(std::min)((size_t)capacity, p.bytes.size());
+	memcpy(dest, p.bytes.data(), n);
+	if (size) *size = n;
+	if (from) *from = p.from;
+	return true;
+}
+
+bool SessionUp(uint64_t)
+{
+	return NowMs() >= g_sessionDownUntil;
+}
+
 int QueuedBytes(uint64_t to)
 {
-	if (!Active()) return 0;
+	if (!Active() || g_cfg.hideQueue) return 0;
 	std::lock_guard<std::mutex> g(g_lock);
 	// What waits to be sent now (the delay a real queue would cause), not what is "in flight".
 	const double now = NowMs();
@@ -308,6 +349,47 @@ void Pump()
 		const Player self = Self();
 		const std::string role = ThisSeat() < 0 ? "spectating" : Decides() ? "P1, picks the music" : "P2, listens along";
 		SetWindowTextW(g_gameProc.hWndGameWindow, utf8_to_utf16("BBCF test copy " + self.name + " (" + role + ")").c_str());
+	}
+	// "link.set <latency ms> <rate KB/s> [jitter ms] [loss %]": this copy's sending link changed
+	// without a restart (2026-12-22, fast music sync measurements: one boot, many links).
+	static bool s_linkCmd = false;
+	if (!s_linkCmd)
+	{
+		s_linkCmd = true;
+		g_commands["link.set"] = [](const std::string& args) {
+			double v[4] = { -1, -1, -1, -1 };
+			sscanf_s(args.c_str(), "%lf %lf %lf %lf", &v[0], &v[1], &v[2], &v[3]);
+			std::lock_guard<std::mutex> g(g_lock);
+			if (v[0] >= 0) g_cfg.latencyMs = v[0];
+			if (v[1] >= 0) g_cfg.rateKBps = v[1];
+			if (v[2] >= 0) g_cfg.jitterMs = v[2];
+			if (v[3] >= 0) g_cfg.lossPct = v[3];
+			LOG(1, "[TestLink] link now: latency %.0f ms, jitter %.0f ms, loss %.1f%%, rate %.0f KB/s (0: unlimited)\n",
+				g_cfg.latencyMs, g_cfg.jitterMs, g_cfg.lossPct, g_cfg.rateKBps);
+		};
+	}
+	// "room.blackout <ms> [out|in|both] [silent]": this copy's channel-0 messages are dropped for
+	// that long (default both ways); its session to every peer reads as still connecting meanwhile,
+	// or as up with "silent" (messages lost on a link that looks fine).
+	static bool s_blackoutCmd = false;
+	if (!s_blackoutCmd)
+	{
+		s_blackoutCmd = true;
+		g_commands["room.blackout"] = [](const std::string& args) {
+			double ms = 0.0;
+			char way[8] = "both", mode[8] = "";
+			sscanf_s(args.c_str(), "%lf %7s %7s", &ms, way, (unsigned)sizeof(way), mode, (unsigned)sizeof(mode));
+			const bool silent = strcmp(mode, "silent") == 0;
+			std::lock_guard<std::mutex> g(g_lock);
+			const double until = NowMs() + ms;
+			const bool out = strcmp(way, "in") != 0, in = strcmp(way, "out") != 0;
+			if (out) g_blackoutOutUntil = until;
+			if (in) g_blackoutInUntil = until;
+			if (!silent) g_sessionDownUntil = until;
+			LOG(1, "[TestLink] blackout %.0f ms (%s%s%s%s); dropped so far: %d out, %d in\n", ms,
+				out ? "out" : "", out && in ? "+" : "", in ? "in" : "", silent ? ", session reads as up" : "",
+				g_blackoutDroppedOut, g_blackoutDroppedIn);
+		};
 	}
 	{
 		std::lock_guard<std::mutex> g(g_lock);
@@ -338,6 +420,9 @@ namespace TestLink
 	bool Available(uint32_t*, int) { return false; }
 	bool Read(void*, uint32_t, uint32_t*, uint64_t*, int) { return false; }
 	int QueuedBytes(uint64_t) { return 0; }
+	void SetRoomChannel(bool) {}
+	bool ReadRoom(void*, uint32_t, uint32_t*, uint64_t*) { return false; }
+	bool SessionUp(uint64_t) { return true; }
 	void Pump() {}
 	void RegisterCommand(const std::string&, std::function<void(const std::string&)>) {}
 	std::string InstanceName() { return ""; }

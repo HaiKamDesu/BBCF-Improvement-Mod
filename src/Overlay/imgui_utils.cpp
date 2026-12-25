@@ -1,5 +1,6 @@
 #include "imgui_utils.h"
 #include <cstdarg>
+#include <cstring>
 
 #include "imgui_internal.h"
 
@@ -510,4 +511,21 @@ void ImGui::ShowHelpMarker(const char* desc)
 		ImGui::PopTextWrapPos();
 		ImGui::EndTooltip();
 	}
+}
+
+bool ImGui::PassFilterLoose(const ImGuiTextFilter& filter, const char* text)
+{
+	if (filter.PassFilter(text))
+		return true;
+	if (!text || !filter.IsActive() || strchr(filter.InputBuf, ',') || filter.InputBuf[0] == '-')
+		return false;
+	auto squash = [](const char* s) {
+		std::string out;
+		for (; *s; ++s)
+			if (*s != ' ' && *s != '\t')
+				out += (char)((*s >= 'A' && *s <= 'Z') ? *s - 'A' + 'a' : *s);
+		return out;
+	};
+	const std::string needle = squash(filter.InputBuf);
+	return !needle.empty() && squash(text).find(needle) != std::string::npos;
 }

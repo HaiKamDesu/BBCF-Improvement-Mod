@@ -102,7 +102,8 @@ namespace
 		// Overlay songs (Bang's theme, the Astrals) fetched beside the match's song, on a lane of
 		// their own (see "Overlay songs" below); only with peers whose Hello has kHelloOverlay.
 		Msg_OvWant = 20, Msg_OvCancel = 21, Msg_OvChunk = 22,
-		Msg_Loudness = 40 };   // a shared song's loudness beyond its file (see "Loudness beyond the file"); only with kHelloLoudness
+		Msg_Loudness = 40,   // a shared song's loudness beyond its file (see "Loudness beyond the file"); only with kHelloLoudness
+		Msg_Caps = 41 };     // what else the sender's build does (CapsMsg), beside its Hello
 	// NowMsg flags: the song is not playing yet, both sides get ready and start it together.
 	constexpr uint8_t kNowPending = 1;
 	// NowMsg flags: the decider paused it (Kam 2026-12-15: pausing is shared too). Part of the
@@ -112,6 +113,28 @@ namespace
 	// song). Each side's game starts its own at the same moment; a listener does not play it
 	// itself (it would play twice) - it hears the decider's through the decider's scene songs.
 	constexpr uint8_t kNowOverlay = 4;
+	// NowMsg flags, bits 3-5 (2026-12-24): the screen the decider's song belongs to (Screen). Both
+	// sides change screens on their own, each when its own load is done, and the decider says its
+	// new screen's song half a second after it starts plus a one-way trip. Until then a listener
+	// that got there first still held the old screen's song as the decider's, and played it over
+	// its own new screen: the character select song on the versus screen, the versus jingle or the
+	// victory song in the match (EdgeLink 12-23, a streamer in Kam's room 12-23). A build without
+	// these bits sends 0 and ignores them (bit tests only), so no protocol change is needed.
+	constexpr uint8_t kNowScreenShift = 3, kNowScreenMask = 0x38;
+	enum Screen : uint8_t
+	{
+		Screen_Unknown = 0,       // a build that does not say (9.0)
+		Screen_Changing = 1,      // its screen changed and the song is still the last screen's
+		Screen_Other = 2,         // menus, the room
+		Screen_Css = 3,
+		Screen_Versus = 4,
+		Screen_MatchLoading = 5,  // never followed (the match's first song comes with the opener)
+		Screen_Match = 6,
+		Screen_Results = 7,       // the victory screen, in the match scene or after it
+	};
+	// The longest a listener keeps its own screen's song for a decider whose build does not say
+	// its screen, when the decider's song was heard of before this side's screen changed.
+	constexpr uint32_t kOldScreenHoldFrames = 60 * 5;
 	// The longest a song waits for the listeners before the decider starts it anyway.
 	constexpr uint32_t kSyncTimeoutFrames = 60 * 10;
 	enum Kind : uint8_t { Kind_None = 0, Kind_Game = 1, Kind_Shared = 2, Kind_Preparing = 3 };
@@ -133,7 +156,7 @@ namespace
 		{ Msg_Reply, FourCC("MSRp") }, { Msg_Scene, FourCC("MSSc") }, { Msg_Astral, FourCC("MSAs") },
 		{ Msg_ArtList, FourCC("MSAl") }, { Msg_ArtWant, FourCC("MSAw") }, { Msg_ArtChunk, FourCC("MSAc") },
 		{ Msg_OvWant, FourCC("MSOw") }, { Msg_OvCancel, FourCC("MSOx") }, { Msg_OvChunk, FourCC("MSOc") },
-		{ Msg_Loudness, FourCC("MSLo") },
+		{ Msg_Loudness, FourCC("MSLo") }, { Msg_Caps, FourCC("MSFe") },
 	};
 	uint32_t WireTagOf(uint8_t type)
 	{
@@ -246,6 +269,30 @@ namespace
 	// BGM option): 0 = 603-605, 1 = 600-602, 2 = 606-608, 0xFF = unknown.
 	struct AstralMsg { uint8_t set; uint8_t reserved[3]; };
 	struct ReadyMsg { uint32_t seq; };
+	// Msg_CannotPlay with a reason (2026-12-24). A bare ReadyMsg (9.0, and still for a file that
+	// differs) means "my file of that game song differs"; this longer one is sent only to owners
+	// whose build reads it (kCapRoomReady: 9.0 takes Msg_CannotPlay only at exactly 4 bytes and
+	// drops it), so an owner stops waiting for a listener that will not say ready for another reason.
+	struct CannotPlayMsg { uint32_t seq; uint8_t reason; uint8_t reserved[3]; };
+	constexpr uint8_t kCannotFileDiffers = 0;   // its file of the game song differs (send ours)
+	constexpr uint8_t kCannotOwnSong = 1;       // it plays a song of its own (chose something else)
+	constexpr uint8_t kCannotOtherScreen = 2;   // it is on another screen than the song was picked for
+	// Capabilities (2026-12-22). The Hello's flags byte is full and older builds take a Hello only
+	// at its exact size, so the new ones travel in a message of their own; older builds drop its
+	// unknown tag and are treated as before. Read at any length >= 4 (later builds may add).
+	struct CapsMsg { uint32_t caps; uint32_t reserved; };
+	// Says "ready" for a song the owner waits on in a room too, not only as a match's opponent
+	// (the owner waits there only for players with this).
+	constexpr uint32_t kCapRoomReady = 1;
+	// Asks for a song where it is needed first (the header, then the decider's position on); any
+	// build's sender serves that, this only says so in DEBUG.txt.
+	constexpr uint32_t kCapRanges = 2;
+	// Its game loads the match's first song itself (MusicManager's match loader hook), so that song
+	// starts with the round intro rather than after it. A listener loads the decider's opening song
+	// the same way only for a decider with this; an older decider starts its own after the intro,
+	// over its game's song, and the listener then follows it as before.
+	constexpr uint32_t kCapNativeOpener = 4;
+	constexpr uint32_t kCapsMine = kCapRoomReady | kCapRanges | kCapNativeOpener;
 	struct PingMsg { uint32_t ms; };
 #pragma pack(pop)
 
@@ -526,6 +573,8 @@ namespace
 	std::string g_selfTestPlay;   // the self test's song, played once the library has it
 	std::shared_ptr<std::vector<uint8_t>> g_selfFeed;   // the self test's song arriving
 	bool g_selfFeedPlayed = false;
+	size_t g_selfFeedAt = 0;          // where its next piece comes from
+	double g_selfJoinAt = -1.0;       // where it plays from (as if the decider were that far in)
 
 	void SaveSettings()
 	{
@@ -782,10 +831,12 @@ namespace
 	{
 		WIN32_FILE_ATTRIBUTE_DATA fa = {};
 		GetFileAttributesExW(utf8_to_utf16(path).c_str(), GetFileExInfoStandard, &fa);
-		char head[256];
-		sprintf_s(head, "%s|%lu|%lu|%lu|%.2f|", key.c_str(), fa.nFileSizeLow, fa.ftLastWriteTime.dwLowDateTime,
+		// The key is not in the fixed buffer: a "file:" key is a whole path, and a long one (Japanese
+		// names are 3 bytes a character) overflowed 256 bytes, which sprintf_s ends with a fast fail.
+		char stamp[96];
+		_snprintf_s(stamp, _TRUNCATE, "|%lu|%lu|%lu|%.2f|", fa.nFileSizeLow, fa.ftLastWriteTime.dwLowDateTime,
 			fa.ftLastWriteTime.dwHighDateTime, gainDb);
-		std::string sig = head;
+		std::string sig = key + stamp;
 		if (art.has)
 		{
 			sig += art.design.Serialize();
@@ -1155,9 +1206,134 @@ namespace
 		Sending send;
 		Sending sendOv;             // an overlay song they asked for (Msg_OvWant), beside `send`
 		bool ovUrgent = false;      // ...to go before `send` (they said so)
-		double credit = 0.0;        // in a match: bytes this player may still be sent (kMatchSendRate), both lanes
+		double credit = 0.0;        // in a match: bytes this player may still be sent (matchRate), both lanes
+		double inRate = 0.0;        // bytes a second the last song from them arrived at (measured)
+		uint32_t caps = 0;          // their Msg_Caps (0: an older build)
+		// In a match, how fast their song goes (2026-12-22): from kMatchSendRate up while Steam's
+		// queue to them stays empty and the round trip stays flat, down at once when either grows.
+		double matchRate = 0.0;
+		double rateWinMs = 0.0;     // the current half-second judged
+		int queueMax = 0;           // the most queued to them in it
+		bool sendLimited = false;   // it had more to send than its rate allowed
+		double rateLogMs = 0.0;
+		std::deque<double> rttRecent;   // the last round trips, newest last
+		// How long their pings took to get here (2026-12-24), as GetTickCount here minus theirs in
+		// the ping (NowMs, that difference). The two clocks differ by a constant, so the least of
+		// the last kTripWindowMs is that constant plus the quickest trip, and the newest above it is how
+		// long what they send waits on the way now: behind the song pieces they send this side
+		// (see TheirQueueMs).
+		std::deque<std::pair<double, uint32_t>> pingClocks;
+		std::deque<std::pair<double, double>> rttWindow;   // (NowMs, round trip) of the last kTripWindowMs
+		// What has surely reached them (2026-12-24). Toward a slow player Steam's queue reads near
+		// empty while megabytes wait on the way, so out of a match the bytes on the way are counted
+		// here instead: a ping goes in order behind every piece sent before it, so its pong says
+		// all of those arrived (see OnTheWayCap).
+		uint64_t sentTotal = 0;     // song bytes sent to them, both lanes
+		uint64_t delivered = 0;     // sentTotal when the last answered ping went: arrived
+		bool pongSeen = false;      // they answer pings (every build that shares music does)
+		std::deque<std::pair<uint32_t, uint64_t>> pingsOut;   // unanswered pings (GetTickCount, sentTotal then), oldest first
+		double lastPongMs = 0.0;
+		uint64_t lastPongDelivered = 0;
+		std::deque<std::pair<double, double>> arriveRates;   // (NowMs, B/s arriving there between two pongs)
+		double capNow = 1e18;       // OnTheWayCap, worked out once a Pump
+		bool capLimited = false;    // out of a match: held back by OnTheWayCap since the last log
+		double capLogMs = 0.0;
+		std::string lastSentHex;    // the last song sent whole to them, and when (NowMs)
+		double lastSentMs = 0.0;
 	};
 	std::map<uint64_t, Peer> g_peers;
+
+	// Out of a match, how much may be on the way to a player at once (2026-12-24). Steam's queue
+	// to a slow player can read near empty while everything sent waits on the way: a song went
+	// out at 1.5 MB/s to a player whose link took ~150 KB/s (round trip 3-4 s), so any song asked
+	// for next arrived behind a minute of the last one. A 9.0 listener gives up on a song after
+	// 20 s with nothing new and asks for it again, which sent all of it again behind the rest:
+	// Kam's room 12-23 sent one song to one player every 20 s for 7 minutes. The pongs say what
+	// arrived (each ping goes behind what was sent before it), and from them how fast it arrives
+	// there; on the way stays under kOnTheWaySeconds of that (the most it arrived at in the last
+	// 3 s), never under kOnTheWayMin (a fast link starts at full speed at once: as it arrives
+	// faster the cap grows with it) nor over kOnTheWayMax. A round trip is not used: toward a
+	// player already behind there is no clean one to measure from.
+	constexpr double kOnTheWaySeconds = 1.0;
+	constexpr double kOnTheWayMin = 256.0 * 1024;
+	constexpr double kOnTheWayMax = 8.0 * 1024 * 1024;
+
+	uint64_t OnTheWay(const Peer& p) { return p.sentTotal - p.delivered; }
+
+	// How fast what is sent to them arrives there: the most of the last 3 s (B/s, 0 = not known).
+	double ArriveRate(const Peer& p, double nowMs)
+	{
+		double rate = 0.0;
+		for (const auto& r : p.arriveRates) if (nowMs - r.first < 3000.0) rate = (std::max)(rate, r.second);
+		return rate;
+	}
+
+	// ---- Trip times for timing a song (review 12-24) ---------------------------------------------
+	// rttMs (the median of the last pings) paces sending; it is no good for timing a song while
+	// one arrives: the pongs then wait behind the song's pieces, and so does the decider's "now".
+	// A message from them takes the link's own one-way trip (half the quickest round trip lately)
+	// plus however long it waits behind what they send this side (TheirQueueMs); one to them, the
+	// trip plus what this side has on the way to them.
+	// Long enough to hold a moment with nothing on the way (a song takes a minute or two to arrive
+	// on a slow link); short enough that two PCs' clocks do not drift apart in it (tens of ppm).
+	constexpr double kTripWindowMs = 150000.0;
+	double LinkOneWayMs(const Peer& p)
+	{
+		if (p.rttWindow.empty()) return p.rttMs * 0.5;
+		double least = p.rttWindow.front().second;
+		for (const auto& r : p.rttWindow) least = (std::min)(least, r.second);
+		return least * 0.5;
+	}
+	double TheirQueueMs(const Peer& p)
+	{
+		if (p.pingClocks.empty()) return 0.0;
+		const uint32_t newest = p.pingClocks.back().second;
+		// How much later than the quickest the newest came (differences between the clock values
+		// only, so a GetTickCount wrap or two clocks far apart do not matter).
+		int32_t most = 0;
+		for (const auto& c : p.pingClocks)
+			most = (std::max)(most, (int32_t)(newest - c.second));
+		return (std::min)(5000.0, (double)most);
+	}
+	double OneWayToThemMs(const Peer& p, double nowMs)
+	{
+		double ms = LinkOneWayMs(p);
+		const double rate = ArriveRate(p, nowMs);
+		if (OnTheWay(p) > 0 && rate > 0.0) ms += (std::min)(5000.0, OnTheWay(p) * 1000.0 / rate);
+		return ms;
+	}
+
+	double OnTheWayCap(const Peer& p, double nowMs)
+	{
+		if (!p.pongSeen) return 1e18;   // never answered a ping: as before (Steam's queue alone)
+		return (std::min)(kOnTheWayMax, (std::max)(kOnTheWayMin, ArriveRate(p, nowMs) * kOnTheWaySeconds));
+	}
+
+	// A pong: everything sent before its ping has arrived; how fast it arrived since the last one.
+	void NotePong(Peer& p, uint32_t pingMs)
+	{
+		const double nowMs = NowMs();
+		bool found = false;
+		while (!p.pingsOut.empty())
+		{
+			const std::pair<uint32_t, uint64_t> e = p.pingsOut.front();
+			if ((int32_t)(e.first - pingMs) > 0) break;   // a later ping: still on the way
+			p.pingsOut.pop_front();
+			if (e.first == pingMs) { if (e.second > p.delivered) p.delivered = e.second; found = true; break; }
+		}
+		if (!found) return;
+		p.pongSeen = true;
+		if (p.lastPongMs > 0.0 && nowMs - p.lastPongMs >= 50.0 && p.delivered > p.lastPongDelivered)
+		{
+			p.arriveRates.emplace_back(nowMs, (p.delivered - p.lastPongDelivered) * 1000.0 / (nowMs - p.lastPongMs));
+			while (!p.arriveRates.empty() && nowMs - p.arriveRates.front().first > 3000.0) p.arriveRates.pop_front();
+		}
+		if (p.lastPongMs == 0.0 || nowMs - p.lastPongMs >= 50.0)
+		{
+			p.lastPongMs = nowMs;
+			p.lastPongDelivered = p.delivered;
+		}
+	}
 	uint64_t g_me = 0;
 
 	bool AnyoneListening()
@@ -1399,6 +1575,8 @@ namespace
 		return true;
 	}
 
+	uint8_t SongScreen(const std::string& key);
+
 	void FillNow(NowMsg& m, const std::string& key)
 	{
 		const bool wanted = AnyoneListening();
@@ -1460,6 +1638,8 @@ namespace
 						PutString(m.nextTitle, sizeof(m.nextTitle), next->title);
 					}
 		}
+		// Which screen this song is the decider's for (listeners hold a song of another screen).
+		m.flags |= (uint8_t)(SongScreen(key) << kNowScreenShift);
 	}
 
 	int Mode();
@@ -1474,10 +1654,16 @@ namespace
 		std::string key, title;
 		std::function<void()> play;
 		uint32_t startFrame = 0;
+		uint32_t announceFrame = 0;   // when the listeners were told (ready here)
 		bool announced = false, forced = false;
 		int mode = -1, state = -1;
+		std::set<uint64_t> declined;   // waited-for listeners who said they cannot play it
 	};
 	Pending g_pending;
+	// Once announced, the longest a song waits for the listeners' "ready" (2026-12-22: was 10 s
+	// from the pick; a listener late for it now joins where the song is within a second or two,
+	// so the owner no longer stands still for a slow one).
+	constexpr uint32_t kSyncWaitFrames = 60 * 3;
 	std::string g_holdKey;          // just started: hold the old song's announcements a moment
 	uint32_t g_holdUntil = 0;
 
@@ -1533,6 +1719,47 @@ namespace
 		return 0;
 	}
 
+	bool MatchContext();
+
+	// Whose "ready" starts a song the owner waits on: the opponent in a match; in a room (no
+	// opponent), every listener whose build says ready there (kCapRoomReady), the first one ready
+	// starting it (a listener starts one one-way trip after its ready, which only works if the
+	// owner starts on that ready; the others join where it is, which is quick now).
+	bool WaitedFor(uint64_t id)
+	{
+		if (const uint64_t opp = Opponent()) return id == opp;
+		if (MatchContext()) return false;
+		// Not one busy in a match: it follows its match's decider, never this song (review 12-24:
+		// the owner stood 3 s on every pick for a listener off in a match).
+		auto p = g_peers.find(id);
+		return p != g_peers.end() && (p->second.flags & 2) && !(p->second.flags & kHelloBusy) && (p->second.caps & kCapRoomReady) && !IsBlocked(id);
+	}
+	// A listener in the room whose build (9.0) does not say ready there the way this one waits for:
+	// told a song is on hold, it says ready and starts it on its own one one-way trip later, while
+	// this side goes on waiting for the others (review 12-24: up to 3 s ahead of everyone).
+	bool OldListenerInRoom()
+	{
+		if (MatchContext()) return false;
+		for (const auto& kv : g_peers)
+			if ((kv.second.flags & 2) && !(kv.second.flags & kHelloBusy) && kv.second.caps == 0 && !IsBlocked(kv.first)) return true;
+		return false;
+	}
+	std::vector<uint64_t> Waited()
+	{
+		std::vector<uint64_t> out;
+		for (const auto& kv : g_peers) if (WaitedFor(kv.first)) out.push_back(kv.first);
+		return out;
+	}
+
+	// Every listener waited for said it cannot play the pending song: nobody left to wait for.
+	bool AllWaitedDeclined()
+	{
+		const std::vector<uint64_t> waited = Waited();
+		if (waited.empty()) return false;
+		for (uint64_t id : waited) if (!g_pending.declined.count(id)) return false;
+		return true;
+	}
+
 	void StartPending(const char* why)
 	{
 		if (!g_pending.active) return;
@@ -1575,16 +1802,25 @@ namespace
 			JukeboxPlayer::CancelPreload();
 			return;
 		}
-		if (!Opponent()) { StartPending("nobody to wait for"); return; }
+		if (Waited().empty()) { StartPending("nobody to wait for"); return; }
+		// A 9.0 listener here: started at once, as a 9.0 owner does in a room (everyone joins it
+		// where it is), so nobody runs ahead of the rest.
+		if (OldListenerInRoom()) { StartPending("a 9.0 listener is in the room"); return; }
+		if (AllWaitedDeclined()) { StartPending("every listener waited for said it cannot play it"); return; }
 		if (g_pending.forced) { StartPending("started by hand"); return; }
 		if (g_frame - g_pending.startFrame > kSyncTimeoutFrames) { StartPending("10 s passed"); return; }
+		if (g_pending.announced && g_frame - g_pending.announceFrame > kSyncWaitFrames) { StartPending("3 s passed since it was announced"); return; }
 		NowMsg m;
 		FillNow(m, g_pending.key);
 		const bool ownReady = ((m.kind == Kind_Game && Known(m.gameHash)) || m.kind == Kind_Shared) && ReadyToStart(g_pending.key);
 		if (!ownReady)
 			return;   // not announced before this side can start it at once
 		if (!g_pending.announced)
-			LOG(1, "[MusicShare] %s ready here (%.1f s): waiting for the opponent's ready\n", g_pending.title.c_str(), (g_frame - g_pending.startFrame) / 60.0);
+		{
+			LOG(1, "[MusicShare] %s ready here (%.1f s): waiting for %d listener(s)' ready\n", g_pending.title.c_str(), (g_frame - g_pending.startFrame) / 60.0,
+				(int)Waited().size());
+			g_pending.announceFrame = g_frame;
+		}
 		g_pending.announced = true;
 		m.seq = g_pending.seq;
 		m.flags |= kNowPending;
@@ -1793,6 +2029,9 @@ namespace
 		uint32_t frame = 0;
 		uint32_t posMs = 0, lengthMs = 0;   // the last position heard, and when (NowClockMs)
 		double posClock = 0.0;
+		double posTripMs = 0.0;             // how long that "now" took to get here (estimated)
+		double heardMs = 0.0;               // when this song of theirs was first heard of (NowMs)
+		double screenSinceMs = 0.0;         // when they last said another screen (kNowScreenMask; NowMs)
 	};
 	DeciderView g_decider;
 	// The song the room's host played in the room, kept while they are off in a match: this side
@@ -1801,12 +2040,63 @@ namespace
 	bool g_haveHostRoomNow = false;
 	uint32_t g_hostRoomPlayedSeq = 0;
 
+	// Byte ranges [a, b) held, sorted and merged: a song arrives where it is needed first (the
+	// decider's position, 2026-12-22), not from its start, so what is here has holes.
+	struct Ranges
+	{
+		std::map<size_t, size_t> r;   // start -> end
+		void Add(size_t a, size_t b)
+		{
+			if (a >= b) return;
+			auto it = r.upper_bound(a);
+			if (it != r.begin())
+			{
+				auto p = std::prev(it);
+				if (p->second >= a) { a = p->first; b = (std::max)(b, p->second); it = r.erase(p); }
+			}
+			while (it != r.end() && it->first <= b) { b = (std::max)(b, it->second); it = r.erase(it); }
+			r[a] = b;
+		}
+		// The end of the run held from x (x itself when x is not held).
+		size_t RunEnd(size_t x) const
+		{
+			auto it = r.upper_bound(x);
+			if (it == r.begin()) return x;
+			--it;
+			return it->second > x ? it->second : x;
+		}
+		bool Has(size_t x) const { return RunEnd(x) > x; }
+		bool Covers(size_t a, size_t b) const { return a >= b || RunEnd(a) >= b; }
+		// The first byte not held at or after x (limit when everything up to limit is).
+		size_t GapFrom(size_t x, size_t limit) const { const size_t e = RunEnd(x); return e < limit ? e : limit; }
+		size_t Total() const { size_t n = 0; for (const auto& kv : r) n += kv.second - kv.first; return n; }
+	};
+
+	// Calls fn(a, b) for every stretch held in `have` and not in `done`.
+	template <class F> void ForEachMissing(const Ranges& have, const Ranges& done, F fn)
+	{
+		for (const auto& run : have.r)
+		{
+			size_t at = run.first;
+			while (at < run.second)
+			{
+				const size_t heldTo = done.RunEnd(at);
+				if (heldTo > at) { at = heldTo; continue; }
+				auto next = done.r.upper_bound(at);
+				const size_t to = next == done.r.end() ? run.second : (std::min)(run.second, next->first);
+				fn(at, to);
+				at = to;
+			}
+		}
+	}
+
 	struct Incoming
 	{
 		bool active = false;
 		uint64_t from = 0;
 		Hash hash{};
 		uint32_t size = 0;
+		// The whole song's size from the start; `got` says which bytes are here.
 		std::shared_ptr<std::vector<uint8_t>> data = std::make_shared<std::vector<uint8_t>>();
 		std::string title;
 		uint32_t lastFrame = 0;
@@ -1815,8 +2105,15 @@ namespace
 		// soon as it is whole, and playback started once enough is buffered.
 		bool headerOk = false;
 		BlobHeader header{};
-		size_t sanitized = sizeof(BlobHeader);   // blob offset: whole blocks checked up to here
-		uint32_t rateFrame = 0;
+		Ranges got;                             // blob bytes here
+		Ranges clean;                           // whole ADPCM blocks here and checked (blob offsets)
+		std::vector<std::pair<size_t, size_t>> fresh;   // arrived since the blocks were last looked at
+		// Where the sender's pieces go on from (the range it is working through), the last ask.
+		size_t cursor = 0, wantAt = 0;
+		double wantMs = 0.0;
+		bool arrivedSinceWant = false;
+		double askedMs = 0.0;                   // when this fetch began
+		double rateMs = 0.0;
 		size_t rateBytes = 0;
 		double rate = 0.0;                      // bytes a second arriving
 		uint32_t gen = 0;                       // which fetch this is (a worker's answer for an older one is stale)
@@ -1832,12 +2129,12 @@ namespace
 		bool active = false;
 		std::string key, hex;
 		std::shared_ptr<std::vector<uint8_t>> data;
-		size_t ready = 0;          // audio bytes checked and ready to copy
+		Ranges ready;              // blob bytes checked and ready to copy (whole blocks)
 		size_t audioBytes = 0;
-		size_t provisional = 0;    // audio bytes the .pac had when it was written
+		Ranges provisional;        // what the .pac had when it was written
 		size_t pacAudioStart = 0;  // where the audio starts in the .pac
-		unsigned jbInstance = 0; size_t jbPushed = 0;
-		unsigned mmSerial = 0; size_t mmPushed = 0;
+		unsigned jbInstance = 0; Ranges jbPushed;
+		unsigned mmSerial = 0; Ranges mmPushed;
 		uint32_t endFrame = 0;     // after the last byte: give up pushing after a while
 	};
 	Stream g_stream;
@@ -1850,7 +2147,7 @@ namespace
 	std::set<std::string> g_finishing;   // songs whole and being checked and stored (by hash)
 
 	// A song starting to play while it arrives, its provisional .pac written on the worker.
-	struct Started { std::string hex; uint32_t gen = 0; size_t have = 0; size_t pacSize = 0; bool ok = false; std::string err; };
+	struct Started { std::string hex; uint32_t gen = 0; Ranges have; size_t pacSize = 0; bool ok = false; std::string err; };
 	std::vector<Started> g_started;      // under g_doneLock
 	std::string g_startPending;          // the song whose provisional .pac is being written
 
@@ -1899,6 +2196,7 @@ namespace
 	uint32_t g_startSeq = 0;          // ...and starts at g_startAt (one one-way trip after saying so)
 	double g_startAt = 0.0;           // ms (QueryPerformanceCounter): frames would round it up
 	std::string g_startTarget;
+	uint8_t g_startScreen = 0;        // this side's screen when it said ready (the start needs it still)
 	uint32_t g_appliedSeq = 0;
 	uint32_t g_lastTry = 0;
 	int g_tries = 0;
@@ -1912,9 +2210,119 @@ namespace
 	int Mode() { return g_gameVals.pGameMode ? *g_gameVals.pGameMode : -1; }
 	int State() { return g_gameVals.pGameState ? *g_gameVals.pGameState : -1; }
 
+	// ---- Which screen a song belongs to (see kNowScreenMask) -------------------------------------
+	uint8_t ScreenHere()
+	{
+		const int st = State();
+		if (st == GameState_CharacterSelectionScreen) return Screen_Css;
+		if (st == GameState_VersusScreen) return Screen_Versus;
+		if (st == GameState_InMatch)
+		{
+			if (g_gameVals.pMatchState && *g_gameVals.pMatchState == MatchState_VictoryScreen) return Screen_Results;
+			return GetMusicManager().MatchStarted() ? Screen_Match : Screen_MatchLoading;
+		}
+		if (st == GameState_VictoryScreen || st == GameState_VictoryScreen1 || st == GameState_VictoryScreen2) return Screen_Results;
+		return Screen_Other;
+	}
+
+	const char* ScreenName(uint8_t s)
+	{
+		static const char* const names[8] = { "unknown", "changing screens", "menus", "character select", "versus screen", "match loading", "match", "victory screen" };
+		return names[s & 7];
+	}
+
+	uint8_t g_screen = Screen_Unknown;   // this side's screen, as of the last NoteScreen
+	uint32_t g_screenFrame = 0;          // when it changed to it
+	double g_screenMs = 0.0;             // the same, NowMs
+	double g_screenLeftMs[8] = {};       // when this side last left each screen (NowMs)
+	std::string g_screenKey;             // the song playing here...
+	uint32_t g_screenKeyFrame = 0;       // ...since
+
+	// Each update (before the decider's and the listener's ticks).
+	void NoteScreen()
+	{
+		const uint8_t s = ScreenHere();
+		if (s != g_screen)
+		{
+			g_screenLeftMs[g_screen & 7] = NowMs();
+			g_screen = s;
+			g_screenFrame = g_frame;
+			g_screenMs = NowMs();
+		}
+		const std::string key = JukeboxUi::NowPlayingState().key;
+		if (key != g_screenKey)
+		{
+			g_screenKey = key;
+			g_screenKeyFrame = g_frame;
+		}
+	}
+
+	// The decider's side: the screen `key` is this side's song for. A song still playing from the
+	// screen before says "changing screens" until this screen starts its own (or keeps it 10 s).
+	uint8_t SongScreen(const std::string& key)
+	{
+		const uint8_t here = ScreenHere();
+		if (here != g_screen || here == Screen_MatchLoading) return here == Screen_MatchLoading ? here : (uint8_t)Screen_Changing;
+		if (key.empty() || key != g_screenKey) return here;   // not what plays here: picked on this screen (a pending pick)
+		if (g_screenKeyFrame >= g_screenFrame) return here;   // started on this screen
+		const uint32_t onScreen = g_frame - g_screenFrame;
+		const JukeboxUi::NowState st = JukeboxUi::NowPlayingState();
+		if (st.key == key && st.length > 0.0 && st.played >= 0.0 && st.played * 60.0 <= onScreen + 15.0)
+			return here;                                       // the same song, started again by this screen
+		if (onScreen >= 600) return here;                      // this screen kept it
+		return Screen_Changing;
+	}
+
+	// The listener's side: whether the decider's "now" is a song of the screen this side is on.
+	bool NowForThisScreen(const NowMsg& m, std::string* why)
+	{
+		const uint8_t theirs = (uint8_t)((m.flags & kNowScreenMask) >> kNowScreenShift);
+		const uint8_t here = g_screen;
+		// This side's song just stopped by itself: the game tears a screen down (and stops its
+		// song) a few frames before it says the next one (TestLink 12-24: the menu song ended,
+		// the decider's menu song was played again at once, then the versus screen came).
+		if (g_screenKey.empty() && g_frame - g_screenKeyFrame < 45)
+		{
+			if (why) *why = "this side's song just stopped (a screen may be loading)";
+			return false;
+		}
+		if (theirs != Screen_Unknown)
+		{
+			// The same screen, but the one this side already left: their last match while this
+			// side is in the rematch (TestLink 12-24: the rematch joined the last match's song
+			// 63 s in). The room is one screen for as long as it lasts.
+			if (theirs == here && here != Screen_Other && g_decider.screenSinceMs < g_screenLeftMs[here])
+			{
+				if (why) *why = FormatText("theirs is the %s this side already left", ScreenName(theirs));
+				return false;
+			}
+			if (theirs == here) return true;
+			if (why) *why = FormatText("theirs is for the %s, this side is on the %s", ScreenName(theirs), ScreenName(here));
+			return false;
+		}
+		// A build that does not say its screen (9.0): what it does say of the match, ...
+		if (here == Screen_Match && m.matchMs < 2)
+		{
+			if (why) *why = "this side's match has started, theirs has not";
+			return false;
+		}
+		if ((here == Screen_Other || here == Screen_Css || here == Screen_Versus) && m.matchMs >= 1)
+		{
+			if (why) *why = "they are still in the match";
+			return false;
+		}
+		// ... and a song heard of before this side's screen changed is the last screen's, for a while.
+		if (g_decider.heardMs < g_screenMs && g_frame - g_screenFrame < kOldScreenHoldFrames)
+		{
+			if (why) *why = FormatText("heard of before this side reached the %s", ScreenName(here));
+			return false;
+		}
+		return true;
+	}
+
 	void RemoveProvisional(const std::string& hex);
 
-	struct Partial { std::shared_ptr<std::vector<uint8_t>> data; uint32_t size = 0; uint64_t from = 0; };
+	struct Partial { std::shared_ptr<std::vector<uint8_t>> data; uint32_t size = 0; uint64_t from = 0; Ranges got; };
 	std::map<std::string, Partial> g_partials;   // fetches set aside for a song needed now, by hash
 
 	void CancelIncoming()
@@ -1927,59 +2335,112 @@ namespace
 			g_stream = Stream();
 			RemoveProvisional(hex);
 		}
-		CancelMsg c;
-		memcpy(c.hash, g_in.hash.data(), 32);
-		Send(g_in.from, Msg_Cancel, &c, sizeof(c));
+		if (g_in.from)
+		{
+			CancelMsg c;
+			memcpy(c.hash, g_in.hash.data(), 32);
+			Send(g_in.from, Msg_Cancel, &c, sizeof(c));
+		}
 		g_in = Incoming();
+	}
+
+	// Asks the sender for the song from `offset` on. Every build's sender takes a Want for the
+	// song it is sending as "go on from there" (to the song's end), so the listener steers what
+	// comes next with it, old senders included (SteerIncoming).
+	void SendWant(size_t offset)
+	{
+		WantMsg w;
+		memcpy(w.hash, g_in.hash.data(), 32);
+		w.size = g_in.size;
+		w.offset = (uint32_t)offset;
+		g_in.cursor = g_in.wantAt = offset;
+		g_in.wantMs = NowMs();
+		g_in.arrivedSinceWant = false;
+		if (g_in.from) Send(g_in.from, Msg_Want, &w, sizeof(w));
 	}
 
 	void Want(uint64_t from, const uint8_t* hash, uint32_t size, const std::string& title, bool forPlay)
 	{
 		if (size < sizeof(BlobHeader) || size > kMaxBlob) return;
+		// Whole and being checked and stored (a file job): asking for it again fetched all of it
+		// a second time, the frames between "all of it here" and "stored" (12-23 TestLink: an
+		// 11 MB song sent twice, 77 s of the link; in a match at 40 KB/s, four and a half minutes).
+		if (g_finishing.count(Hex(hash))) return;
 		if (g_in.active)
 		{
 			if (memcmp(g_in.hash.data(), hash, 32) == 0) { g_in.forPlay = g_in.forPlay || forPlay; return; }
 			if (g_in.forPlay && !forPlay) return;   // a song to play goes before one fetched ahead
-			// A song fetched ahead, set aside for one needed now: kept, to go on from where it was.
-			if (!g_in.forPlay && g_in.data->size() > sizeof(BlobHeader))
+			// Set aside, kept, to go on from what is here the next time it is wanted (a song that
+			// was to play too: nothing that came is fetched twice).
+			if (g_in.got.Total() > sizeof(BlobHeader))
 			{
-				g_partials[Hex(g_in.hash.data())] = { g_in.data, g_in.size, g_in.from };
+				g_partials[Hex(g_in.hash.data())] = { g_in.data, g_in.size, g_in.from, g_in.got };
 				while (g_partials.size() > 6) g_partials.erase(g_partials.begin());
 			}
 			CancelIncoming();
 		}
-		uint32_t resumeAt = 0;
+		Incoming in;
 		{
 			auto part = g_partials.find(Hex(hash));
 			if (part != g_partials.end())
 			{
-				if (part->second.size == size && part->second.data->size() < size)
+				if (part->second.size == size && part->second.data && part->second.data->size() == size)
 				{
-					g_in.data = part->second.data;
-					resumeAt = (uint32_t)g_in.data->size();
+					in.data = part->second.data;
+					in.got = part->second.got;
+					for (const auto& run : in.got.r) in.fresh.push_back(run);   // its blocks looked at again
 				}
 				g_partials.erase(part);
 			}
 		}
-		g_in.active = true;
-		g_in.gen = ++g_inGenNext;
-		g_in.from = from;
-		memcpy(g_in.hash.data(), hash, 32);
-		g_in.size = size;
-		g_in.title = title;
-		g_in.forPlay = forPlay;
-		g_in.lastFrame = g_frame;
-		try { g_in.data->reserve(size); }
-		catch (...) { g_in = Incoming(); return; }
-		WantMsg w;
-		memcpy(w.hash, hash, 32);
-		w.size = size;
-		w.offset = resumeAt;
-		if (resumeAt) LOG(1, "[MusicShare] %s: going on from %u KB\n", title.c_str(), resumeAt / 1024);
-		Send(from, Msg_Want, &w, sizeof(w));
+		if (in.data->size() != size)
+		{
+			try { in.data->assign(size, 0); }
+			catch (...) { return; }
+		}
+		in.active = true;
+		in.gen = ++g_inGenNext;
+		in.from = from;
+		memcpy(in.hash.data(), hash, 32);
+		in.size = size;
+		in.title = title;
+		in.forPlay = forPlay;
+		in.lastFrame = g_frame;
+		in.askedMs = NowMs();
+		g_in = std::move(in);
+		// The header first (one piece: the song's format), then where it is needed (SteerIncoming).
+		const size_t at = g_in.got.Covers(0, sizeof(BlobHeader)) ? g_in.got.GapFrom(0, size) : 0;
+		if (at) LOG(1, "[MusicShare] %s: going on from what is here (%u of %u KB)\n", title.c_str(), (unsigned)(g_in.got.Total() / 1024), size / 1024);
+		SendWant(at);
 		auto src = g_peers.find(from);
 		LOG(1, "[MusicShare] fetching %s (%u KB)%s from %s\n", title.c_str(), size / 1024, forPlay ? "" : " ahead",
 			src != g_peers.end() ? src->second.name.c_str() : "?");
+	}
+
+	void Finished();
+
+	// A piece of the song arriving (from its sender, or the self test), kept where it belongs. Only
+	// bytes not here yet are taken: a block already checked is never written again.
+	void AcceptBytes(size_t offset, const uint8_t* p, size_t n)
+	{
+		if (!g_in.active || offset >= g_in.size || n > g_in.size - offset || g_in.data->size() != g_in.size) return;
+		uint8_t* dst = g_in.data->data();
+		const size_t end = offset + n;
+		size_t at = offset;
+		while (at < end)
+		{
+			const size_t held = g_in.got.RunEnd(at);
+			if (held > at) { at = (std::min)(held, end); continue; }
+			auto next = g_in.got.r.upper_bound(at);
+			const size_t to = next == g_in.got.r.end() ? end : (std::min)(end, next->first);
+			memcpy(dst + at, p + (at - offset), to - at);
+			g_in.got.Add(at, to);
+			g_in.fresh.push_back({ at, to });
+			at = to;
+		}
+		if (offset == g_in.cursor) { g_in.cursor = end; g_in.arrivedSinceWant = true; }
+		g_in.lastFrame = g_frame;
+		if (g_in.got.Covers(0, g_in.size)) Finished();
 	}
 
 	// The header, as soon as it is here: everything Validate checks but the total hash.
@@ -2011,59 +2472,212 @@ namespace
 		Publish();
 	}
 
+	// ---- Where a song is needed (2026-12-22) ----------------------------------------------------
+	// Kam 12-22: "his plays at 10 s and theirs 20 s later". A listener joins a song where the
+	// decider is, but the song came from its start, so joining waited for everything before that
+	// point (at a match's 40 KB/s, barely faster than the song plays, a minute). Now the header
+	// comes first, then the song from where playback will start, then the rest after it, then
+	// what is before it (the loop), and playback starts once a little is ready there, as much as
+	// the measured rate needs.
+	double AudioBytesPerSecond(const BlobHeader& h)
+	{
+		return (double)Adpcm::kBlockPerChannel * h.channels * h.rate / Adpcm::SamplesPerBlock(Adpcm::kBlockPerChannel);
+	}
+	size_t BlockBytes(const BlobHeader& h) { return (size_t)Adpcm::kBlockPerChannel * h.channels; }
+
+	// The block holding that moment of the song, as a blob offset.
+	size_t ByteAt(const BlobHeader& h, double seconds)
+	{
+		const size_t block = BlockBytes(h);
+		if (seconds <= 0.0 || !h.rate || !block) return sizeof(BlobHeader);
+		const uint64_t blocks = h.audioBytes / block;
+		uint64_t n = (uint64_t)(seconds * h.rate / Adpcm::SamplesPerBlock(Adpcm::kBlockPerChannel));
+		if (n >= blocks) n = blocks ? blocks - 1 : 0;
+		return sizeof(BlobHeader) + (size_t)n * block;
+	}
+
+	// Bytes held within [a, b).
+	size_t HeldWithin(const Ranges& r, size_t a, size_t b)
+	{
+		size_t n = 0;
+		for (const auto& run : r.r)
+		{
+			const size_t x = (std::max)(a, run.first), y = (std::min)(b, run.second);
+			if (y > x) n += y - x;
+		}
+		return n;
+	}
+
+	// Seconds of the song checked and ready from that moment on without a hole (a lot when the
+	// rest of the song is here).
+	double ReadyAhead(const BlobHeader& h, const Ranges& clean, double seconds)
+	{
+		const size_t audioEnd = sizeof(BlobHeader) + (size_t)h.audioBytes;
+		const size_t at = ByteAt(h, seconds);
+		const size_t end = (std::min)(clean.RunEnd(at), audioEnd);
+		if (end <= at) return 0.0;
+		if (end >= audioEnd) return 1e9;
+		return (double)(end - sizeof(BlobHeader)) / AudioBytesPerSecond(h) - seconds;
+	}
+
+	double RttMs(uint64_t id)
+	{
+		auto p = g_peers.find(id);
+		return p != g_peers.end() ? p->second.rttMs : 0.0;
+	}
+
+	// How much must be ready ahead of where playback starts before a song still arriving plays:
+	// arriving well faster than it plays, under a second (plus the link's jitter); barely faster,
+	// a little more; slower than it plays, enough that the rest still keeps ahead of playback to
+	// the end (what the download needs beyond the music left).
+	double BufferNeeded(double rate, double need, double leftBytes, double rttMs)
+	{
+		if (rate <= 0.0 || need <= 0.0) return 1e9;
+		const double k = rate / need;
+		double base = 0.6 + (std::min)(1.0, rttMs / 1000.0 * 2.0);
+		if (k < 1.5) base += 0.5;
+		if (k < 1.15) base += 0.5;
+		const double deficit = leftBytes / rate - leftBytes / need;   // > 0 only when slower than it plays
+		return base + (std::max)(0.0, deficit);
+	}
+
+	// The rate a fetch will arrive at: measured on it, else the last measured from that player,
+	// else a guess (a match sends at least kMatchSendRate; elsewhere Steam takes far more).
+	double ExpectedRate()
+	{
+		if (g_in.rate > 0.0) return g_in.rate;
+		auto p = g_peers.find(g_in.from);
+		if (p != g_peers.end() && p->second.inRate > 0.0) return p->second.inRate;
+		return GetMusicManager().IsInMatch() ? 40000.0 : 150000.0;
+	}
+
+	// How far past the decider's position to ask from, so that by the time playback reaches it
+	// enough is ready there: the buffer at the expected rate, plus a round trip.
+	double LeadSeconds(const BlobHeader& h)
+	{
+		const double need = AudioBytesPerSecond(h), rate = ExpectedRate(), rtt = RttMs(g_in.from);
+		const double k = rate / need, buffer = BufferNeeded(rate, need, 0.0, rtt);
+		const double lead = (k > 1.05 ? buffer / k : buffer) + rtt / 1000.0 + 0.15;
+		return (std::min)(10.0, (std::max)(0.3, lead));
+	}
+
+	double DeciderPositionNow();
+
+	// Where a song arriving would start playing: where the decider is in it (joining), or its
+	// start (starting together). -1 when the decider does not play it now (fetched ahead).
+	double PlayFromSeconds(const std::string& hex)
+	{
+		if (g_selfFeed && !g_in.from) return g_selfJoinAt;   // the self test
+		if (!g_decider.have || g_decider.now.kind != Kind_Shared || Hex(g_decider.now.hash) != hex) return -1.0;
+		if (g_decider.now.flags & kNowPending) return 0.0;
+		const double pos = DeciderPositionNow();
+		return pos >= 0.0 ? pos : 0.0;
+	}
+
+	// Each frame: the sender is asked again from where the song is needed next when what it sends
+	// now is not that (it reached the end, it sends what is here, playback is further on, or a
+	// hole before it is needed sooner). Steered only after the sender answered the last ask, so
+	// pieces of the old range still on their way (kept: they are the song too) never cause another.
+	void SteerIncoming()
+	{
+		if (!g_in.active || !g_in.from || !g_in.headerOk) return;
+		const BlobHeader& h = g_in.header;
+		const std::string hex = Hex(g_in.hash.data());
+		const size_t size = g_in.size;
+		const bool streaming = g_stream.active && g_stream.hex == hex;
+		double pos = -1.0;
+		// Not while the player loads it again (a join): the cue still playing is the last start of
+		// it, whose clock said 80 s for a join at 62.7 s (12-23 TestLink), and the ask went there.
+		if (streaming && !JukeboxPlayer::IsLoading())
+		{
+			const JukeboxUi::NowState st = JukeboxUi::NowPlayingState();
+			if (st.key == g_stream.key && st.length > 0.0) pos = std::fmod((std::max)(0.0, st.played), st.length);
+		}
+		if (pos < 0.0 && g_in.forPlay) pos = PlayFromSeconds(hex);
+		const size_t from = pos > 0.0 ? ByteAt(h, streaming ? pos : pos + LeadSeconds(h)) : sizeof(BlobHeader);
+		size_t target = g_in.got.GapFrom(from, size);
+		const bool wrapped = target >= size;
+		if (wrapped) target = g_in.got.GapFrom(0, size);   // the rest is here: then what is before it
+		if (target >= size) return;
+		const double now = NowMs();
+		if (!g_in.arrivedSinceWant && now - g_in.wantMs < 3000.0) return;   // the sender has not started on the last ask
+		if (now - g_in.wantMs < 100.0) return;
+		const size_t slack = (size_t)(std::max)(32768.0, ExpectedRate() * RttMs(g_in.from) / 1000.0 * 1.5);
+		const bool stale = g_in.cursor >= size || g_in.got.Has(g_in.cursor);
+		const bool early = !wrapped && pos > 0.0 && g_in.cursor < from && from - g_in.cursor > slack;
+		const bool late = g_in.cursor > target && g_in.cursor - target > slack;
+		if (!stale && !early && !late) return;
+		LOG(1, "[MusicShare] %s: asking for it from %.1f s on (%s; playback at %.1f s%s; %u of %u KB here)\n", g_in.title.c_str(),
+			target > sizeof(BlobHeader) ? (target - sizeof(BlobHeader)) / AudioBytesPerSecond(h) : 0.0,
+			stale ? "what comes is here already" : early ? "playback is further on" : "a hole is needed sooner",
+			pos, streaming ? ", playing it" : "", (unsigned)(g_in.got.Total() / 1024), size / 1024);
+		SendWant(target);
+	}
+
 	// Copies what has arrived since into whatever plays the song now.
 	void PushStream()
 	{
 		if (!g_stream.active) return;
-		const uint8_t* audio = g_stream.data->data() + sizeof(BlobHeader);
+		const uint8_t* blob = g_stream.data->data();
+		std::vector<std::pair<size_t, size_t>> pieces;
+		auto pacAt = [](size_t blobOffset) { return g_stream.pacAudioStart + (blobOffset - sizeof(BlobHeader)); };
 		if (unsigned inst = JukeboxPlayer::StreamInstance(g_stream.key))
 		{
 			if (inst != g_stream.jbInstance) { g_stream.jbInstance = inst; g_stream.jbPushed = g_stream.provisional; }
-			if (g_stream.ready > g_stream.jbPushed &&
-					JukeboxPlayer::StreamWrite(g_stream.key, inst, g_stream.pacAudioStart + g_stream.jbPushed, audio + g_stream.jbPushed, g_stream.ready - g_stream.jbPushed))
-				g_stream.jbPushed = g_stream.ready;
+			pieces.clear();
+			ForEachMissing(g_stream.ready, g_stream.jbPushed, [&](size_t a, size_t b) { pieces.push_back({ a, b }); });
+			for (const auto& pc : pieces)
+				if (JukeboxPlayer::StreamWrite(g_stream.key, inst, pacAt(pc.first), blob + pc.first, pc.second - pc.first))
+					g_stream.jbPushed.Add(pc.first, pc.second);
 		}
 		const int id = MusicManager::RegisterSharedTrack(PacRelNoExt(g_stream.hex));
 		if (unsigned serial = MusicManager::PlayingSerial(id))
 		{
 			if (serial != g_stream.mmSerial) { g_stream.mmSerial = serial; g_stream.mmPushed = g_stream.provisional; }
-			if (g_stream.ready > g_stream.mmPushed &&
-					MusicManager::WritePlaying(id, serial, g_stream.pacAudioStart + g_stream.mmPushed, audio + g_stream.mmPushed, g_stream.ready - g_stream.mmPushed))
-				g_stream.mmPushed = g_stream.ready;
+			pieces.clear();
+			ForEachMissing(g_stream.ready, g_stream.mmPushed, [&](size_t a, size_t b) { pieces.push_back({ a, b }); });
+			for (const auto& pc : pieces)
+				if (MusicManager::WritePlaying(id, serial, pacAt(pc.first), blob + pc.first, pc.second - pc.first))
+					g_stream.mmPushed.Add(pc.first, pc.second);
 		}
 		if (g_stream.endFrame && g_frame - g_stream.endFrame > 60 * 15)
 			g_stream = Stream();
 	}
 
-	// Enough is here to start playing while the rest arrives: a provisional .pac (what is here,
-	// then silence), written on the file worker; StreamStarted then puts the song on the shelf,
-	// which listening along then plays.
-	void StartStream()
+	// Enough is ready where playback starts to play while the rest arrives: a provisional .pac
+	// (what is here, silence for the rest), written on the file worker; StreamStarted then puts
+	// the song on the shelf, which listening along then plays.
+	void StartStream(double from, double ahead, double needed)
 	{
 		const std::string hex = Hex(g_in.hash.data());
 		if (g_startPending == hex) return;   // being written already
 		const BlobHeader h = g_in.header;
-		const size_t have = g_in.sanitized - sizeof(BlobHeader);
-		std::shared_ptr<std::vector<unsigned char>> here;
-		try { here = std::make_shared<std::vector<unsigned char>>(g_in.data->begin() + sizeof(BlobHeader), g_in.data->begin() + sizeof(BlobHeader) + have); }
+		std::shared_ptr<std::vector<unsigned char>> audio;
+		try { audio = std::make_shared<std::vector<unsigned char>>(g_in.data->begin() + sizeof(BlobHeader), g_in.data->begin() + sizeof(BlobHeader) + h.audioBytes); }
 		catch (...) { return; }
+		const Ranges have = g_in.clean;
 		const uint32_t gen = g_in.gen;
 		g_startPending = hex;
-		if (!PostFileJob([h, hex, have, here, gen]() {
+		const double need = AudioBytesPerSecond(h);
+		LOG(1, "[MusicShare] %s: playable from %.1f s, %.1f s ready there (needs %.1f s at %.0f KB/s, %.2fx its rate), %.2f s after asking\n",
+			g_in.title.c_str(), from, (std::min)(ahead, 999.0), needed, g_in.rate / 1024.0, g_in.rate / need, (NowMs() - g_in.askedMs) / 1000.0);
+		if (!PostFileJob([h, hex, have, audio, gen]() {
 			Started st;
 			st.hex = hex;
 			st.gen = gen;
 			st.have = have;
 			try
 			{
-				std::vector<unsigned char> audio;
-				audio.resize(h.audioBytes);
-				memcpy(audio.data(), here->data(), have);
-				const size_t block = Adpcm::kBlockPerChannel * h.channels;
-				for (size_t o = have; o + block <= audio.size(); o += block)
-					for (int c = 0; c < h.channels; ++c) { audio[o + h.channels + c * 2] = 16; }   // silent blocks: predictor 0, step 16
+				const size_t block = BlockBytes(h);
+				// Blocks not here yet: silent (predictor 0, step 16) until they come.
+				for (size_t o = 0; o + block <= audio->size(); o += block)
+					if (!have.Covers(sizeof(BlobHeader) + o, sizeof(BlobHeader) + o + block))
+					{
+						memset(audio->data() + o, 0, block);
+						for (int c = 0; c < h.channels; ++c) (*audio)[o + h.channels + c * 2] = 16;
+					}
 				CreateDirectoryW(utf8_to_utf16(GamePath("data/Sound/BGM/BBCFIM_Shared")).c_str(), nullptr);
-				st.ok = WriteAdpcmPac(PacPath(hex), "shr_" + hex.substr(0, 24), audio, h.rate, h.channels, h.durationSamples, &st.err);
+				st.ok = WriteAdpcmPac(PacPath(hex), "shr_" + hex.substr(0, 24), *audio, h.rate, h.channels, h.durationSamples, &st.err);
 				if (st.ok)
 				{
 					WIN32_FILE_ATTRIBUTE_DATA fa = {};
@@ -2104,6 +2718,7 @@ namespace
 		}
 		const BlobHeader& h = g_in.header;
 		const std::string& hex = st.hex;
+		if (st.pacSize == (size_t)-1 || st.pacSize < h.audioBytes) { g_in.forPlay = false; return; }
 		Entry e;
 		e.hash = hex;
 		e.title = CleanTitle(h.title, sizeof(h.title));
@@ -2120,22 +2735,22 @@ namespace
 		g_stream.key = "shared:" + hex;
 		g_stream.hex = hex;
 		g_stream.data = g_in.data;
-		g_stream.ready = g_in.sanitized - sizeof(BlobHeader);   // what came while it was written is pushed next
+		g_stream.ready = g_in.clean;   // what came while it was written is pushed next
 		g_stream.audioBytes = h.audioBytes;
 		g_stream.provisional = st.have;
 		g_stream.pacAudioStart = st.pacSize - h.audioBytes;
 		g_tries = 0;
 		LOG(1, "[MusicShare] playing %s while it arrives (%u of %u KB here, %.0f KB/s)\n", e.title.c_str(),
-			(unsigned)(g_in.data->size() / 1024), g_in.size / 1024, g_in.rate / 1024.0);
+			(unsigned)(g_in.got.Total() / 1024), g_in.size / 1024, g_in.rate / 1024.0);
 	}
 
-	// Each frame while a song arrives: check what came, and start playing it when the rest will
-	// keep ahead of playback (the bytes a second it needs against the bytes a second arriving).
+	// Each frame while a song arrives: check what came, measure the rate, and start playing it
+	// once enough is ready where playback would start (BufferNeeded).
 	void IncomingTick()
 	{
 		if (!g_in.active) return;
 		std::vector<uint8_t>& buf = *g_in.data;
-		if (!g_in.headerOk && buf.size() >= sizeof(BlobHeader))
+		if (!g_in.headerOk && g_in.got.Covers(0, sizeof(BlobHeader)))
 		{
 			memcpy(&g_in.header, buf.data(), sizeof(BlobHeader));
 			if (!HeaderOk(g_in.header, g_in.size))
@@ -2148,32 +2763,48 @@ namespace
 		}
 		if (!g_in.headerOk) return;
 		const BlobHeader& h = g_in.header;
-		const size_t block = Adpcm::kBlockPerChannel * h.channels;
+		const size_t block = BlockBytes(h);
 		const size_t audioEnd = sizeof(BlobHeader) + h.audioBytes;
-		const size_t whole = (std::min)(buf.size(), audioEnd);
-		while (g_in.sanitized + block <= whole)
+		// Each block whole now is made valid, once.
+		for (const auto& f : g_in.fresh)
 		{
-			Adpcm::Sanitize(buf.data() + g_in.sanitized, block, h.channels);
-			g_in.sanitized += block;
+			const size_t a = (std::max)(f.first, sizeof(BlobHeader)), b = (std::min)(f.second, audioEnd);
+			if (a >= b) continue;
+			for (size_t blk = sizeof(BlobHeader) + (a - sizeof(BlobHeader)) / block * block; blk < b && blk + block <= audioEnd; blk += block)
+			{
+				if (g_in.clean.Has(blk) || !g_in.got.Covers(blk, blk + block)) continue;
+				Adpcm::Sanitize(buf.data() + blk, block, h.channels);
+				g_in.clean.Add(blk, blk + block);
+			}
 		}
-		if (g_frame - g_in.rateFrame >= 30)
+		g_in.fresh.clear();
+		// The rate, by the clock (a frame-rate drop does not read as a slow link).
 		{
-			const double now = (buf.size() - g_in.rateBytes) * 60.0 / (std::max)(1u, g_frame - g_in.rateFrame);
-			g_in.rate = g_in.rateFrame ? g_in.rate * 0.5 + now * 0.5 : now;
-			g_in.rateFrame = g_frame;
-			g_in.rateBytes = buf.size();
+			const double now = NowMs();
+			const size_t total = g_in.got.Total();
+			if (g_in.rateMs == 0.0) { g_in.rateMs = now; g_in.rateBytes = total; }
+			else if (now - g_in.rateMs >= 250.0)
+			{
+				const double r = (double)(total - (std::min)(total, g_in.rateBytes)) * 1000.0 / (now - g_in.rateMs);
+				g_in.rate = g_in.rate > 0.0 ? g_in.rate * 0.6 + r * 0.4 : r;
+				g_in.rateMs = now;
+				g_in.rateBytes = total;
+				auto peer = g_peers.find(g_in.from);
+				if (peer != g_peers.end() && g_in.rate > 0.0) peer->second.inRate = g_in.rate;
+			}
 		}
 		const std::string hex = Hex(g_in.hash.data());
 		if (g_stream.active && g_stream.hex == hex)
-			g_stream.ready = g_in.sanitized - sizeof(BlobHeader);
+			g_stream.ready = g_in.clean;
 		else if (g_in.forPlay && (g_listen || Deciding()) && g_in.rate > 0.0)
 		{
-			const double need = (double)block * h.rate / Adpcm::SamplesPerBlock(Adpcm::kBlockPerChannel);   // bytes a second played
-			const double buffered = (g_in.sanitized - sizeof(BlobHeader)) / need;
-			const double download = (g_in.size - buf.size()) / g_in.rate;
-			const double needed = 4.0 + (std::max)(0.0, download * (1.0 - g_in.rate / need));
-			if (buffered >= 6.0 && buffered >= needed)
-				StartStream();
+			const double from = (std::max)(0.0, PlayFromSeconds(hex));
+			const double ahead = ReadyAhead(h, g_in.clean, from);
+			const size_t at = ByteAt(h, from);
+			const double left = (double)(audioEnd - at) - (double)HeldWithin(g_in.got, at, audioEnd);
+			const double needed = BufferNeeded(g_in.rate, AudioBytesPerSecond(h), left, RttMs(g_in.from));
+			if (ahead >= needed)
+				StartStream(from, ahead, needed);
 		}
 	}
 
@@ -2186,10 +2817,21 @@ namespace
 		if (g_stream.active && g_stream.hex == hex)
 		{
 			IncomingTick();
-			g_stream.ready = g_in.sanitized - sizeof(BlobHeader);
+			if (!g_in.active) return;
+			g_stream.ready = g_in.clean;
 			g_stream.endFrame = g_frame;
 			PushStream();
 		}
+		// A sender filling the holes would go on past them to the song's end.
+		if (g_in.from)
+		{
+			CancelMsg c;
+			memcpy(c.hash, g_in.hash.data(), 32);
+			Send(g_in.from, Msg_Cancel, &c, sizeof(c));
+		}
+		const double secs = (NowMs() - g_in.askedMs) / 1000.0;
+		LOG(1, "[MusicShare] all of %s here: %u KB in %.1f s (%.0f KB/s)\n", g_in.title.c_str(), g_in.size / 1024, secs,
+			secs > 0.0 ? g_in.size / 1024.0 / secs : 0.0);
 		std::shared_ptr<const std::vector<uint8_t>> buf = g_in.data;   // read-only from here on (the stream reads it too)
 		const Hash want = g_in.hash;
 		const std::string title = g_in.title;
@@ -2506,6 +3148,23 @@ namespace
 		return track;
 	}
 
+	// Before a match (MusicManager's match loader hook): the decider's opening song, for this
+	// side's game to load in place of its own song for the match. -1: none (this side's own
+	// opening song as usual); -3: none the game can load (the game's song is pointed at the
+	// decider's already, or the decider's build starts its opening song only after the intro,
+	// over its game's song, which this side then follows as before). Nothing is used up.
+	int PeekFollowOpener()
+	{
+		if (g_listen && g_openerFile.set && !g_openerFile.used) return -3;
+		if (!g_listen || !g_decider.have || IsBlocked(g_decider.id) || !g_haveOpener || !g_opener.have) return -1;
+		if (g_opener.forGame[0]) return -3;
+		const auto p = g_peers.find(g_decider.id);
+		if (p == g_peers.end() || !(p->second.caps & kCapNativeOpener)) return -3;
+		const std::string key = TargetOf(AsNow(g_opener.e), false);
+		if (key.empty()) return -1;
+		return MatchTrackOf(key);
+	}
+
 	// Menus: the Jukebox's queue gets the decider's next songs (those here, in order).
 	void ApplyPlan()
 	{
@@ -2539,22 +3198,48 @@ namespace
 		// hears of a song as it starts, and starting it at 0:00 then is a trip late).
 		if (!g_decider.have || g_decider.lengthMs == 0 || (g_decider.now.flags & kNowPending)) return -1.0;
 		if (g_decider.now.flags & kNowPaused) return g_decider.posMs / 1000.0;   // it stands where it was paused
-		auto peer = g_peers.find(g_decider.id);
-		const double oneWayMs = peer != g_peers.end() ? peer->second.rttMs * 0.5 : 0.0;
-		double pos = (g_decider.posMs + oneWayMs + (JukeboxPlayer::NowClockMs() - g_decider.posClock)) / 1000.0;
+		double pos = (g_decider.posMs + g_decider.posTripMs + (JukeboxPlayer::NowClockMs() - g_decider.posClock)) / 1000.0;
 		if (g_decider.lengthMs > 0) pos = std::fmod(pos, g_decider.lengthMs / 1000.0);
 		return pos;
 	}
 
-	// How much of a song still arriving is here, in seconds of music (-1: all of it).
-	double ArrivedSeconds(const std::string& key)
+	// Whether a song still arriving can be joined at `seconds`: enough ready there for the rate it
+	// arrives at (what IncomingTick asks before it starts one). A song here whole always can.
+	// aheadOut: the seconds ready there (-1: all of it).
+	bool ReadyToJoin(const std::string& key, double seconds, double* aheadOut)
 	{
-		if (key.rfind("shared:", 0) != 0) return -1.0;
+		if (aheadOut) *aheadOut = -1.0;
+		if (key.rfind("shared:", 0) != 0) return true;
 		const Entry* e = FindEntry(key.substr(7));
-		if (!e || !e->streaming) return -1.0;
-		if (!g_in.active || Hex(g_in.hash.data()) != key.substr(7) || !g_in.headerOk || !g_in.header.audioBytes || !g_in.header.rate) return 0.0;
-		const double part = (double)(g_in.sanitized - sizeof(BlobHeader)) / g_in.header.audioBytes;
-		return part * g_in.header.durationSamples / g_in.header.rate;
+		if (!e || !e->streaming) return true;
+		if (!g_in.active || Hex(g_in.hash.data()) != key.substr(7)) return true;   // whole, being stored
+		if (!g_in.headerOk) return false;
+		const BlobHeader& h = g_in.header;
+		const double at = (std::max)(0.0, seconds);
+		const double ahead = ReadyAhead(h, g_in.clean, at);
+		if (aheadOut) *aheadOut = ahead;
+		const size_t from = ByteAt(h, at), end = sizeof(BlobHeader) + (size_t)h.audioBytes;
+		const double left = (double)(end - from) - (double)HeldWithin(g_in.got, from, end);
+		return ahead >= BufferNeeded(g_in.rate, AudioBytesPerSecond(h), left, RttMs(g_in.from));
+	}
+
+	// Once per song of the decider's: how late this side's first sound of it came (its position
+	// when this side started it: 0 when both started it together) and how long after this side
+	// heard of it, for DEBUG.txt (Kam 12-22: "theirs 20 s later").
+	uint32_t g_firstSoundSeq = 0;
+	void LogFirstSound(const std::string& key, double joinAt, double ahead)
+	{
+		if (!g_decider.have || g_decider.now.seq == g_firstSoundSeq) return;
+		g_firstSoundSeq = g_decider.now.seq;
+		const bool arriving = g_in.active && key == "shared:" + Hex(g_in.hash.data());
+		char extra[96] = "";
+		if (arriving && ahead >= 0.0)
+			_snprintf_s(extra, _TRUNCATE, "; arriving at %.0f KB/s, %.1f s ready ahead", g_in.rate / 1024.0, (std::min)(ahead, 999.0));
+		else if (arriving)   // started together: what was ready is in the "playable from" line
+			_snprintf_s(extra, _TRUNCATE, "; arriving at %.0f KB/s", g_in.rate / 1024.0);
+		LOG(1, "[MusicShare] first sound of %s: %.2f s into %s's song, %.2f s after hearing of it%s\n",
+			CleanTitle(g_decider.now.title, sizeof(g_decider.now.title)).c_str(), (std::max)(0.0, joinAt), g_decider.name.c_str(),
+			g_decider.heardMs > 0.0 ? (NowMs() - g_decider.heardMs) / 1000.0 : -1.0, extra);
 	}
 
 	// Plays what the decider hears. A game song in a match is played from its own file: the
@@ -2566,7 +3251,9 @@ namespace
 		if (g_joinOff || s_noJoinFile) joinAt = -1.0;
 		if (joinAt > 0.05)   // three frames: anything later is heard
 		{
-			LOG(1, "[MusicShare] joining %s %.2f s in, where %s is\n", key.c_str(), joinAt, g_decider.name.c_str());
+			auto peer = g_peers.find(g_decider.id);
+			LOG(1, "[MusicShare] joining %s %.2f s in, where %s is (its \"now\" took ~%.0f ms to get here; median round trip %.0f ms)\n", key.c_str(), joinAt,
+				g_decider.name.c_str(), g_decider.posTripMs, peer != g_peers.end() ? peer->second.rttMs : -1.0);
 			if (GetMusicManager().IsInMatch()) MusicManager::JoinNextAt(joinAt, JukeboxPlayer::NowClockMs());
 			else JukeboxPlayer::JoinAt(joinAt, JukeboxPlayer::NowClockMs());
 		}
@@ -2650,7 +3337,8 @@ namespace
 			// The opponent: once it can start at once, say ready and start it one one-way trip
 			// later, when the decider gets the ready and starts it too. Spectators follow the
 			// decider's "now playing" once it has started.
-			const bool opponent = !ThisSideSpectates();
+			// In a room (no match) every listener is waited for, by an owner whose build does so.
+			const bool opponent = !MatchContext() || !ThisSideSpectates();
 			// Its file of a game song differs: it never will be ready, so the decider need not wait.
 			if (opponent && g_syncTarget.empty() && !g_gameMismatch.empty() && g_readySeq != m.seq)
 			{
@@ -2658,15 +3346,52 @@ namespace
 				Send(g_decider.id, Msg_CannotPlay, &r, sizeof(r));
 				g_readySeq = m.seq;
 			}
-			if (opponent && g_listen && !g_override && g_readySeq != m.seq && !g_syncTarget.empty() && ReadyToStart(g_syncTarget))
+			// Playing a song of its own: it will not say ready, so the owner need not wait for it
+			// (review 12-24: the room's host stood 3 s on every pick). Only to a build that reads
+			// the reason; 9.0 would take a bare one as "its file differs" (and 9.0 owners never
+			// wait in a room).
+			if (opponent && g_listen && g_override && g_readySeq != m.seq)
+			{
+				auto owner = g_peers.find(g_decider.id);
+				if (owner != g_peers.end() && (owner->second.caps & kCapRoomReady))
+				{
+					CannotPlayMsg c{ m.seq, kCannotOwnSong, {} };
+					Send(g_decider.id, Msg_CannotPlay, &c, sizeof(c));
+				}
+				g_readySeq = m.seq;
+			}
+			// Only for a song of the screen this side is on (review 12-24: the start together path
+			// never asked, so a pick made as this side left the screen played on the next one).
+			// Surely another screen (both say which, and they differ): the owner need not wait.
+			const bool thisScreen = NowForThisScreen(m, nullptr);
+			{
+				const uint8_t theirs = (uint8_t)((m.flags & kNowScreenMask) >> kNowScreenShift);
+				const bool otherScreen = theirs != Screen_Unknown && theirs != Screen_Changing && g_screen != Screen_Unknown && g_screen != Screen_Changing && theirs != g_screen;
+				if (opponent && g_listen && !g_override && g_readySeq != m.seq && !thisScreen && otherScreen)
+				{
+					auto owner = g_peers.find(g_decider.id);
+					if (owner != g_peers.end() && (owner->second.caps & kCapRoomReady))
+					{
+						CannotPlayMsg c{ m.seq, kCannotOtherScreen, {} };
+						Send(g_decider.id, Msg_CannotPlay, &c, sizeof(c));
+					}
+					g_readySeq = m.seq;
+					LOG(1, "[MusicShare] not ready for %s's %s: it is for the %s, this side is on the %s\n", g_decider.name.c_str(),
+						CleanTitle(m.title, sizeof(m.title)).c_str(), ScreenName(theirs), ScreenName(g_screen));
+				}
+			}
+			if (opponent && g_listen && !g_override && g_readySeq != m.seq && !g_syncTarget.empty() && thisScreen && ReadyToStart(g_syncTarget))
 			{
 				ReadyMsg r{ m.seq };
 				Send(g_decider.id, Msg_Ready, &r, sizeof(r));
 				g_readySeq = m.seq;
+				// The ready reaches the decider one trip from here to there; the median round trip ran
+				// long while a song arrives (its pongs wait behind the pieces), and this side started late.
 				auto peer = g_peers.find(g_decider.id);
-				const double oneWayMs = peer != g_peers.end() ? peer->second.rttMs * 0.5 : 0.0;
+				const double oneWayMs = peer != g_peers.end() ? OneWayToThemMs(peer->second, NowMs()) : 0.0;
 				g_startSeq = m.seq;
 				g_startTarget = g_syncTarget;
+				g_startScreen = g_screen;
 				g_startAt = NowMs() + (std::min)(500.0, oneWayMs);
 				LOG(1, "[MusicShare] ready: starting %s in %.0f ms, when the decider gets this\n", g_syncTarget.c_str(), oneWayMs);
 			}
@@ -2746,9 +3471,11 @@ namespace
 			g_expectedNext = PlanFollows(m.seq) && g_plan.count > 0 ? TargetOf(AsNow(g_plan.e[0]), false) : std::string();
 			// The same song is not the same moment of it: this side may have been playing it
 			// already (its own queue, a song it had on), or drifted. Off by more than 0.3 s:
-			// joined again where the decider is (at most every 10 s).
+			// joined again where the decider is (at most every 10 s). Not while the decider's is
+			// still the last screen's: a rematch on the same song played the last match's moment
+			// of it, 168 s in (TestLink 12-24).
 			static uint32_t s_lastCheck = 0, s_lastFix = 0;
-			if (g_listen && !g_override && g_frame - s_lastCheck >= 120 && g_frame - s_lastFix >= 600)
+			if (g_listen && !g_override && g_frame - s_lastCheck >= 120 && g_frame - s_lastFix >= 600 && NowForThisScreen(m, nullptr))
 			{
 				s_lastCheck = g_frame;
 				const JukeboxUi::NowState st = JukeboxUi::NowPlayingState();
@@ -2793,18 +3520,43 @@ namespace
 		// scene's song is followed once it plays (MusicManager::PlayTrack refuses it here too).
 		if (GetMusicManager().IsInMatch() && g_gameVals.pMatchState && *g_gameVals.pMatchState == MatchState_VictoryScreen)
 			return;
+		// A song of another screen: the decider is not on this one yet (or left it first), and its
+		// song for it is said once it plays there. Until then this screen's own song plays here.
+		{
+			static uint32_t s_heldSeq = 0;
+			static uint8_t s_heldScreen = 0xFF;
+			std::string why;
+			if (!NowForThisScreen(m, &why))
+			{
+				if (s_heldSeq != m.seq || s_heldScreen != g_screen)
+				{
+					s_heldSeq = m.seq;
+					s_heldScreen = g_screen;
+					LOG(1, "[MusicShare] not following %s's %s yet: %s\n", g_decider.name.c_str(), CleanTitle(m.title, sizeof(m.title)).c_str(), why.c_str());
+				}
+				return;
+			}
+		}
 		if (g_appliedSeq != m.seq) { g_appliedSeq = m.seq; g_tries = 0; }
 		if (g_tries >= 3 || (g_tries > 0 && g_frame - g_lastTry < 180))
 			return;
-		// Joining it part way in: a song still arriving waits until what is here covers that
-		// point (and a little after), rather than play a stretch that has not come yet.
+		// Joining it part way in: a song still arriving waits until enough is ready at that
+		// point (it is asked for from there first), rather than play a stretch not here yet.
 		const double joinAt = DeciderPositionNow();
-		const double arrived = ArrivedSeconds(g_syncTarget);
-		if (joinAt > 0.5 && arrived >= 0.0 && arrived < joinAt + 8.0)
+		double ahead = -1.0;
+		if (!ReadyToJoin(g_syncTarget, joinAt, &ahead))
+			return;
+		// A song that just started playing while it arrives is in the Jukebox's list (and, in a
+		// match, has a track id) only from its next update: played now, PlayCdNow failed without a
+		// word and the next try came 3 s later (TestLink 12-23, in a match: "first sound" logged
+		// 2.4 s after hearing of it, the song heard at 5.4 s; the next song 0.1 s, heard at 3.1 s).
+		if (g_syncTarget.rfind("shared:", 0) == 0 &&
+			(!JukeboxLibrary::FindCd(g_syncTarget) || (GetMusicManager().IsInMatch() && JukeboxLibrary::TrackIdOf(g_syncTarget) < 0)))
 			return;
 		++g_tries;
 		g_lastTry = g_frame;
 		LOG(1, "[MusicShare] listening along with %s: %s\n", g_decider.name.c_str(), g_syncTarget.c_str());
+		LogFirstSound(g_syncTarget, joinAt, ahead);
 		PlayTarget(g_syncTarget, joinAt);
 	}
 
@@ -3106,7 +3858,7 @@ namespace
 		if (source.empty()) return "";
 		// Named after the CD and its volume here: a new volume is a new file, not the old one again.
 		char volume[24];
-		sprintf_s(volume, "|%.2f", JukeboxLibrary::SongVolumeDb(local));
+		_snprintf_s(volume, _TRUNCATE, "|%.2f", JukeboxLibrary::SongVolumeDb(local));
 		const std::string named = local + volume;
 		char tag[16];
 		sprintf_s(tag, "%08x", Fnv(named.data(), named.size()));
@@ -3562,7 +4314,7 @@ namespace
 			if (!cd || !cd->exists) { s.localKey = target; cd = JukeboxLibrary::FindCd(target); }
 			s.title = cd ? cd->title : s.localKey;
 			char volume[24];
-			sprintf_s(volume, "|%.2f", cd && cd->mine ? JukeboxLibrary::SongVolumeDb(s.localKey) : 0.0f);
+			_snprintf_s(volume, _TRUNCATE, "|%.2f", cd && cd->mine ? JukeboxLibrary::SongVolumeDb(s.localKey) : 0.0f);
 			s.id = "L:" + s.localKey + volume;
 		}
 		else
@@ -4483,7 +5235,7 @@ namespace
 	std::string g_acceptHash;           // a request played now, its song still arriving
 	std::vector<std::string> g_queueWait;   // "shared:<hash>" queued next, waiting for the song
 	// The asking side: this side's requests and their answers.
-	struct AskedFor { std::string key, hex, title; Asked state = Asked::Waiting; uint32_t frame = 0; };
+	struct AskedFor { std::string key, hex, title; Asked state = Asked::Waiting; uint32_t frame = 0; uint32_t clicked = 0, sent = 0; };
 	std::vector<AskedFor> g_asked;
 	std::vector<std::string> g_pendingSuggest;   // CDs of ours being made ready to request
 	uint32_t g_suggestFrame = 0;
@@ -4514,6 +5266,9 @@ namespace
 		a.key = key;
 		a.title = cd->title;
 		a.frame = g_frame;
+		a.clicked = g_frame;
+		a.sent = g_frame;
+		for (const AskedFor& o : g_asked) if (o.key == key && o.clicked) a.clicked = o.clicked;   // asked before it was ready
 		if (!Shareable(cd))
 		{
 			s.kind = Kind_Game;
@@ -4532,6 +5287,9 @@ namespace
 			a.hex = out->hex;
 		}
 		Send(to, Msg_Suggest, &s, sizeof(s));
+		// The time from the click to here is the song being made ready to send (decoded and
+		// packed the first time it is shared; read from disk after that).
+		LOG(1, "[MusicShare] asked %s to play %s (%.1f s after asking)\n", g_decider.name.c_str(), cd->title.c_str(), (g_frame - a.clicked) / 60.0);
 		g_asked.erase(std::remove_if(g_asked.begin(), g_asked.end(), [&](const AskedFor& o) { return o.key == key; }), g_asked.end());
 		g_asked.push_back(a);
 		while (g_asked.size() > 12) g_asked.erase(g_asked.begin());
@@ -4661,8 +5419,26 @@ namespace
 				peer->second.roleFromThem = ((const HelloMsg*)p)->role;
 			}
 			break;
+		case Msg_Caps:
+			if (len >= sizeof(uint32_t))
+			{
+				uint32_t caps;
+				memcpy(&caps, p, sizeof(caps));
+				if (caps != peer->second.caps)
+					LOG(1, "[MusicShare] %s's build: caps %u\n", peer->second.name.c_str(), caps);
+				peer->second.caps = caps;
+			}
+			break;
 		case Msg_Ping:
-			if (len == sizeof(PingMsg)) Send(from, Msg_Pong, p, len);
+			if (len == sizeof(PingMsg))
+			{
+				Send(from, Msg_Pong, p, len);
+				const double nowMs = NowMs();
+				auto& clocks = peer->second.pingClocks;
+				clocks.emplace_back(nowMs, GetTickCount() - ((const PingMsg*)p)->ms);
+				while (!clocks.empty() && nowMs - clocks.front().first > kTripWindowMs) clocks.pop_front();
+				while (clocks.size() > 2000) clocks.pop_front();
+			}
 			break;
 		case Msg_Pong:
 			if (len == sizeof(PingMsg))
@@ -4676,25 +5452,46 @@ namespace
 					std::vector<double> sorted = r;
 					std::sort(sorted.begin(), sorted.end());
 					peer->second.rttMs = sorted[sorted.size() / 2];
+					const double nowMs = NowMs();
+					auto& window = peer->second.rttWindow;
+					window.emplace_back(nowMs, rtt);
+					while (!window.empty() && nowMs - window.front().first > kTripWindowMs) window.pop_front();
+					while (window.size() > 2000) window.pop_front();
+					std::deque<double>& recent = peer->second.rttRecent;
+					recent.push_back(rtt);
+					while (recent.size() > 20) recent.pop_front();
 				}
+				NotePong(peer->second, ((const PingMsg*)p)->ms);
 			}
 			break;
 		case Msg_CannotPlay:
-			if (len != sizeof(ReadyMsg)) break;
-			if (g_pending.active && g_pending.announced && ((const ReadyMsg*)p)->seq == g_pending.seq && from == Opponent())
-				StartPending("the opponent cannot play the same song");
+		{
+			if (len < sizeof(ReadyMsg)) break;
+			const uint8_t reason = len >= sizeof(CannotPlayMsg) ? ((const CannotPlayMsg*)p)->reason : kCannotFileDiffers;
+			if (g_pending.active && g_pending.announced && ((const ReadyMsg*)p)->seq == g_pending.seq && WaitedFor(from))
+			{
+				g_pending.declined.insert(from);
+				if (AllWaitedDeclined())
+					StartPending(reason == kCannotOwnSong ? "the listener plays a song of its own" : reason == kCannotOtherScreen ? "the listener is on another screen"
+						: "the listener cannot play the same song");
+			}
 			// A listener's file of the game song playing differs: send ours from now on.
-			if (Deciding() && !g_lastNowKey.empty() && g_lastNowKey.rfind("ost:", 0) == 0 && !g_shareGameSongs.count(g_lastNowKey))
+			if (reason == kCannotFileDiffers && Deciding() && !g_lastNowKey.empty() && g_lastNowKey.rfind("ost:", 0) == 0 && !g_shareGameSongs.count(g_lastNowKey))
 			{
 				g_shareGameSongs.insert(g_lastNowKey);
 				g_lastNowFrame = 0;   // said again soon, as a song of ours
 				LOG(1, "[MusicShare] %s's file of %s differs: sending this side's\n", peer->second.name.c_str(), g_lastNowKey.c_str());
 			}
 			break;
+		}
 		case Msg_Ready:
-			// The opponent starts it one one-way trip after sending this, which is now.
-			if (len == sizeof(ReadyMsg) && g_pending.active && g_pending.announced && ((const ReadyMsg*)p)->seq == g_pending.seq && from == Opponent())
-				StartPending("the opponent is ready");
+			// The listener starts it one one-way trip after sending this, which is now.
+			if (len == sizeof(ReadyMsg) && g_pending.active && g_pending.announced && ((const ReadyMsg*)p)->seq == g_pending.seq && WaitedFor(from))
+			{
+				LOG(1, "[MusicShare] %s is ready for %s %.2f s after it was announced\n", peer->second.name.c_str(), g_pending.title.c_str(),
+					(g_frame - g_pending.announceFrame) / 60.0);
+				StartPending("a listener is ready");
+			}
 			break;
 		case Msg_Opener:
 		{
@@ -4741,13 +5538,17 @@ namespace
 			g_decider.posMs = m.posMs;
 			g_decider.lengthMs = m.lengthMs;
 			g_decider.posClock = JukeboxPlayer::NowClockMs();
+			g_decider.posTripMs = LinkOneWayMs(peer->second) + TheirQueueMs(peer->second);
 			if (!g_decider.have || g_decider.id != from || g_decider.now.seq != m.seq || memcmp(&g_decider.now, &m, kNowIdentity) != 0)
 			{
 				const bool newSong = !g_decider.have || g_decider.id != from || g_decider.now.seq != m.seq;
+				if (!g_decider.have || g_decider.id != from || ((g_decider.now.flags ^ m.flags) & kNowScreenMask))
+					g_decider.screenSinceMs = NowMs();
 				g_decider.id = from;
 				g_decider.name = peer->second.name;
 				g_decider.now = m;
 				g_decider.have = true;
+				if (newSong) g_decider.heardMs = NowMs();
 				if (!MatchContext() && from == RoomHostId() && m.kind != Kind_None && !(m.flags & (kNowOverlay | kNowPending)))
 				{
 					g_hostRoomNow = m;
@@ -4768,9 +5569,15 @@ namespace
 			std::shared_ptr<Out> out = OutForWant(h, w->size);
 			if (!out || (out->state == 1 && out->blob.size() != w->size)) break;
 			if (!g_share && !out->pinned) break;   // a request of ours goes to whoever needs it
+			// A build that asks once (no kCapRanges) asks again only when nothing came for 20 s:
+			// what was sent did not get there (DEBUG.txt says so, with what is still on the way).
+			const bool again = !(peer->second.caps & kCapRanges) && ((peer->second.send.out && peer->second.send.out->hex == out->hex) ||
+				(peer->second.lastSentHex == out->hex && NowMs() - peer->second.lastSentMs < 120000.0));
 			peer->second.send.out = out;
 			peer->second.send.offset = w->offset < w->size ? w->offset : 0;   // going on from there (checked again once read)
-			LOG(1, "[MusicShare] sending %s to %s\n", out->title.empty() ? out->hex.substr(0, 12).c_str() : out->title.c_str(), peer->second.name.c_str());
+			LOG(1, "[MusicShare] sending %s to %s%s (from %u KB; %u KB still on the way there)\n", out->title.empty() ? out->hex.substr(0, 12).c_str() : out->title.c_str(),
+				peer->second.name.c_str(), again ? " again: it did not arrive" : "", peer->second.send.offset / 1024,
+				peer->second.pongSeen ? (unsigned)((peer->second.sentTotal - peer->second.delivered) / 1024) : 0u);
 			break;
 		}
 		case Msg_Cancel:
@@ -4779,16 +5586,14 @@ namespace
 			break;
 		case Msg_Chunk:
 		{
-			// Only the song this side asked this player for, in order, never past its size.
+			// Only the song this side asked this player for, never past its size. Pieces come
+			// where they were asked from (SteerIncoming), not only in order.
 			if (len <= sizeof(ChunkHead) || len > sizeof(ChunkHead) + kChunkData || !g_in.active || g_in.from != from) break;
 			const ChunkHead* c = (const ChunkHead*)p;
-			std::vector<uint8_t>& buf = *g_in.data;
-			if (memcmp(c->hash, g_in.hash.data(), 32) != 0 || c->total != g_in.size || c->offset != buf.size()) break;
+			if (memcmp(c->hash, g_in.hash.data(), 32) != 0 || c->total != g_in.size) break;
 			const size_t n = len - sizeof(ChunkHead);
-			if (buf.size() + n > g_in.size) { CancelIncoming(); break; }
-			buf.insert(buf.end(), p + sizeof(ChunkHead), p + len);
-			g_in.lastFrame = g_frame;
-			if (buf.size() == g_in.size) Finished();
+			if (c->offset >= g_in.size || n > g_in.size - c->offset) { CancelIncoming(); break; }
+			AcceptBytes(c->offset, p + sizeof(ChunkHead), n);
 			break;
 		}
 		case Msg_Suggest:
@@ -4959,8 +5764,9 @@ namespace
 				else if (r->result == Reply_Declined) { a.state = Asked::Declined; AddNotice(FormatText("%s passed on \"%s\".", owner, a.title.c_str()), false); }
 				else if (r->result == Reply_Slow) { a.state = Asked::Declined; AddNotice(FormatText("Slow down: %s already has your requests waiting, or just passed on this one. Try again in a bit.", owner), false); }
 				else if (r->result == Reply_NotAllowed) { a.state = Asked::Declined; AddNotice(FormatText("%s set you to listen only: you cannot ask for songs in this party.", owner), false); }
+				LOG(1, "[MusicShare] %s answered the request for %s: %d (%.1f s after it was sent, %.1f s after asking)\n", owner, a.title.c_str(), (int)r->result,
+					a.sent ? (g_frame - a.sent) / 60.0 : -1.0, a.clicked ? (g_frame - a.clicked) / 60.0 : -1.0);
 				a.frame = g_frame;
-				LOG(1, "[MusicShare] %s answered the request for %s: %d\n", owner, a.title.c_str(), (int)r->result);
 				break;
 			}
 			break;
@@ -4994,20 +5800,77 @@ namespace
 		}
 	}
 
-	// In a match each player is sent a song only a little faster than it plays: a shared song is
-	// 32 kHz stereo ADPCM, 512-byte blocks of 500 samples, so 32,768 bytes a second of music
-	// (~546 a frame). 40,000 a second keeps a song that plays while it arrives ahead of playback
-	// (22% spare) without the upload competing with the match's own packets on a slow line.
-	// Paced by the clock, not by frames, so a PC that drops frames still keeps up.
+	// In a match each player's song goes at a rate judged every half second (2026-12-22; it was a
+	// flat 40,000 B/s). A shared song is 32 kHz stereo ADPCM, 512-byte blocks of 500 samples, so
+	// 32,768 bytes a second of music. The rate starts at kMatchSendRate (22% spare: a song playing
+	// while it arrives keeps ahead) and goes up, to kMatchSendMax, only for the song playing now
+	// and only while Steam's queue to that player stays empty and the round trip stays flat; a
+	// queue or a longer round trip and it drops at once (x0.6, never under kMatchSendFloor). The
+	// match's own packets go first: the queue to a player is kept under kMatchQueueCap. Paced by
+	// the clock, not by frames, so a PC that drops frames still keeps up.
 	constexpr double kMatchSendRate = 40000.0;
-	constexpr double kMatchSendBurst = 4000.0;   // most a player catches up after a hitch
+	constexpr double kMatchSendFloor = 36000.0;   // still ahead of a song playing (32,768 B/s)
+	constexpr double kMatchSendMax = 128000.0;
+	constexpr double kMatchSendStep = 8000.0;     // up per calm half second
+	constexpr int kMatchQueueCap = 3000;          // ~3 pieces: the most a match packet waits behind
+	constexpr int kMatchQueueCalm = 1200;         // more queued than this in a half second: too fast
+	constexpr double kMatchRttRise = 25.0;        // ms over the lowest recent round trip: too fast
+	// Out of a match (rooms, menus, character select) as fast as Steam takes it, up to
+	// kMenuSendRate in all; the queue to each player under kMenuQueueCap, so a song asked for from
+	// another point starts coming within a fraction of a second, not behind 64 KB already queued.
+	constexpr double kMenuSendRate = 1500000.0;
+	constexpr int kMenuQueueCap = 24000;
+	constexpr int kVersusQueueCap = 12000;        // the versus screen: the match is being set up
 	double g_pumpLastMs = 0.0;
 	uint64_t g_matchSent = 0;                    // bytes sent in this match (logged at its end)
 	double g_matchSentSince = 0.0;
 
-	// Pieces of the songs players asked for, paced: in a match at about the rate a song plays and
-	// only while Steam's queue to that player is nearly empty, so the match's own packets never
-	// wait; out of a match (character select) at full speed, so a song is here before it starts.
+	// The song the party plays now (the decider's, or the owner's this side relays): it goes first.
+	bool PlaysNow(const Hash& h)
+	{
+		if (Deciding() && g_lastNow.kind == Kind_Shared && memcmp(g_lastNow.hash, h.data(), 32) == 0) return true;
+		return g_decider.have && g_decider.now.kind == Kind_Shared && memcmp(g_decider.now.hash, h.data(), 32) == 0;
+	}
+
+	// A player's match rate, judged every half second (see kMatchSendRate).
+	void JudgeMatchRate(uint64_t id, Peer& p, bool urgent, double nowMs)
+	{
+		if (p.matchRate <= 0.0) p.matchRate = kMatchSendRate;
+		p.queueMax = (std::max)(p.queueMax, Queued(id));
+		if (p.rateWinMs == 0.0 || nowMs < p.rateWinMs) { p.rateWinMs = nowMs; return; }
+		if (nowMs - p.rateWinMs < 500.0) return;
+		double rttNow = 0.0, rttLow = 0.0;
+		if (p.rttRecent.size() >= 3)
+		{
+			double last[3] = { p.rttRecent[p.rttRecent.size() - 3], p.rttRecent[p.rttRecent.size() - 2], p.rttRecent.back() };
+			std::sort(last, last + 3);
+			rttNow = last[1];
+			rttLow = *std::min_element(p.rttRecent.begin(), p.rttRecent.end());
+		}
+		const bool queue = p.queueMax > kMatchQueueCalm;
+		const bool rttUp = rttNow > 0.0 && rttNow > rttLow + kMatchRttRise;
+		const double before = p.matchRate;
+		if (queue || rttUp)
+			p.matchRate = (std::max)(kMatchSendFloor, p.matchRate * 0.6);
+		else if (urgent && p.sendLimited)
+			p.matchRate = (std::min)(kMatchSendMax, p.matchRate + kMatchSendStep);
+		else if (!urgent)
+			p.matchRate = (std::min)(p.matchRate, kMatchSendRate);   // fetched ahead: no hurry
+		if ((p.matchRate < before && before > kMatchSendFloor) || (p.matchRate != before && nowMs - p.rateLogMs > 5000.0))
+		{
+			p.rateLogMs = nowMs;
+			LOG(1, "[MusicShare] match send rate to %s: %.0f KB/s (%s; queue %d B, round trip %.0f ms, lowest %.0f ms)\n", p.name.c_str(),
+				p.matchRate / 1024.0, p.matchRate < before ? (queue ? "down: a queue" : "down: the round trip grew") : urgent ? "up: the link has room" : "fetched ahead",
+				p.queueMax, rttNow, rttLow);
+		}
+		p.queueMax = 0;
+		p.sendLimited = false;
+		p.rateWinMs = nowMs;
+	}
+
+	// Pieces of the songs players asked for, paced: in a match at a judged rate and only while
+	// Steam's queue to that player is nearly empty, so the match's own packets never wait; out of
+	// a match (character select) at full speed, so a song is here before it starts.
 	void Pump()
 	{
 		const bool inMatch = GetMusicManager().IsInMatch();
@@ -5022,9 +5885,11 @@ namespace
 				LOG(1, "[MusicShare] match upload: %u KB in %.0f s (%.0f B/s, %.0f B/frame at 60 fps)\n",
 					(unsigned)(g_matchSent / 1024), secs, secs > 0 ? g_matchSent / secs : 0.0, secs > 0 ? g_matchSent / secs / 60.0 : 0.0);
 			g_matchSentSince = 0.0;
+			for (auto& kv : g_peers) { kv.second.matchRate = 0.0; kv.second.rateWinMs = 0.0; }   // each match starts from the start rate
 		}
-		size_t budget = inMatch ? (size_t)-1 : 12000;   // in a match each player's credit is the limit
-		const int queueCap = inMatch ? 8000 : 64000;
+		// Out of a match: everyone's share of kMenuSendRate for the time since the last call.
+		size_t budget = inMatch ? (size_t)-1 : (size_t)(std::min)(96000.0, (std::max)(12000.0, dtMs * kMenuSendRate / 1000.0));
+		const int queueCap = inMatch ? kMatchQueueCap : State() == GameState_VersusScreen ? kVersusQueueCap : kMenuQueueCap;
 		// Everyone getting a song gets a share of it in turn, a piece each: several players
 		// fetching the same song at once (a request everyone needs) all start it within moments,
 		// rather than one after the other.
@@ -5038,7 +5903,7 @@ namespace
 		std::vector<Lane> active;
 		for (auto& kv : g_peers)
 		{
-			bool any = false;
+			bool any = false, urgent = false;
 			for (Sending* s : { &kv.second.send, &kv.second.sendOv })
 			{
 				if (!s->out) continue;
@@ -5050,9 +5915,18 @@ namespace
 					s->offset = 0;
 				}
 				any = true;
+				urgent = urgent || PlaysNow(s->out->hash) || (s == &kv.second.sendOv && kv.second.ovUrgent);
 			}
 			if (!any) { kv.second.credit = 0.0; continue; }
-			kv.second.credit = inMatch ? (std::min)(kv.second.credit + dtMs * kMatchSendRate / 1000.0, kMatchSendBurst) : 0.0;
+			kv.second.capNow = OnTheWayCap(kv.second, nowMs);
+			if (inMatch)
+			{
+				JudgeMatchRate(kv.first, kv.second, urgent, nowMs);
+				const double rate = kv.second.matchRate;
+				kv.second.credit = (std::min)(kv.second.credit + dtMs * rate / 1000.0, (std::max)(4000.0, rate * 0.1));
+			}
+			else
+				kv.second.credit = 0.0;
 			const bool ovFirst = inMatch && (kv.second.ovUrgent || overlayHeard);
 			Lane l;
 			l.kv = &kv;
@@ -5071,10 +5945,11 @@ namespace
 				{
 					Sending& s = *lane;
 					if (!s.out || s.out->state != 1 || budget == 0 || s.offset >= s.out->blob.size() || Queued(kv->first) >= queueCap) continue;
+					if (!inMatch && (double)OnTheWay(kv->second) >= kv->second.capNow) { kv->second.capLimited = true; break; }
 					size_t n = (std::min)((std::min)(kChunkData, budget), s.out->blob.size() - s.offset);
 					if (inMatch)
 					{
-						if (kv->second.credit < (double)(std::min)((size_t)512, n)) break;   // no slivers: a piece of 512+ bytes
+						if (kv->second.credit < (double)(std::min)((size_t)512, n)) { kv->second.sendLimited = true; break; }   // no slivers: a piece of 512+ bytes
 						n = (std::min)(n, (size_t)kv->second.credit);
 					}
 					const bool overlay = lane == &kv->second.sendOv;
@@ -5088,18 +5963,30 @@ namespace
 					if (!Send(kv->first, overlay ? Msg_OvChunk : Msg_Chunk, msg, sizeof(c) + n))
 						continue;
 					s.offset += (uint32_t)n;
+					kv->second.sentTotal += n;
 					if (inMatch) { kv->second.credit -= (double)n; g_matchSent += n; }
 					else budget -= n;
 					progress = true;
 					if (s.offset >= s.out->blob.size())
 					{
 						LOG(1, "[MusicShare] sent %s%s to %s\n", s.out->title.c_str(), overlay ? " (overlay song)" : "", kv->second.name.c_str());
+						if (!overlay) { kv->second.lastSentHex = s.out->hex; kv->second.lastSentMs = nowMs; }
 						s = Sending();
 						if (overlay) kv->second.ovUrgent = false;
 					}
 					if (inMatch) break;   // one piece a turn, from the first lane that could send
 				}
 			}
+		}
+		for (Lane& l : active)
+		{
+			Peer& p = l.kv->second;
+			if (!p.capLimited || nowMs - p.capLogMs < 10000.0) continue;
+			const double rate = ArriveRate(p, nowMs);
+			LOG(1, "[MusicShare] %s: %u KB on the way there, more waits for it (it arrives at %.0f KB/s there)\n",
+				p.name.c_str(), (unsigned)(OnTheWay(p) / 1024), rate / 1024.0);
+			p.capLogMs = nowMs;
+			p.capLimited = false;
 		}
 	}
 
@@ -5175,7 +6062,7 @@ void Update()
 				(st.maxReceivedFrame - st.nextInputToSend) * 1000.0 / 60.0);
 	}
 	static bool s_follow = false;
-	if (!s_follow) { s_follow = true; MusicManager::SetFollowNext(&FollowNext); MusicManager::SetFollowOpener(&FollowOpener); MusicManager::SetSharingNow(&SharingNow); }
+	if (!s_follow) { s_follow = true; MusicManager::SetFollowNext(&FollowNext); MusicManager::SetFollowOpener(&FollowOpener); MusicManager::SetPeekFollowOpener(&PeekFollowOpener); MusicManager::SetSharingNow(&SharingNow); }
 	static bool s_commands = false;
 	if (!s_commands && TestLink::Active())
 	{
@@ -5404,18 +6291,27 @@ void Update()
 		if (!g_in.active) { g_selfFeed.reset(); g_selfFeedPlayed = false; }
 		else
 		{
-			const size_t n = (std::min)((size_t)1500, g_selfFeed->size() - g_in.data->size());
-			g_in.data->insert(g_in.data->end(), g_selfFeed->begin() + g_in.data->size(), g_selfFeed->begin() + g_in.data->size() + n);
-			g_in.lastFrame = g_frame;
-			IncomingTick();
-			if (g_stream.active && !g_selfFeedPlayed && JukeboxLibrary::FindCd(g_stream.key))
+			// As a listener joining 30% in gets it: the header, then from there to the end, then
+			// the start (the pieces out of order, as SteerIncoming asks for them).
+			if (g_in.got.Total() == 0) g_selfFeedAt = 0;
+			else if (g_in.headerOk && g_in.got.Total() <= 1500 && g_selfJoinAt > 0.0) g_selfFeedAt = ByteAt(g_in.header, g_selfJoinAt);
+			size_t at = g_in.got.GapFrom(g_selfFeedAt, g_in.size);
+			if (at >= g_in.size) at = g_in.got.GapFrom(0, g_in.size);
+			const size_t n = (std::min)((size_t)1500, (size_t)g_in.size - (std::min)(at, (size_t)g_in.size));
+			if (n) AcceptBytes(at, g_selfFeed->data() + at, n);   // the last piece finishes it
+			g_selfFeedAt = at + n;
+			if (!g_in.active) { g_selfFeed.reset(); g_selfFeedPlayed = false; }
+			else
 			{
-				LOG(1, "[MusicShare] self test: playing %s while it arrives\n", g_stream.key.c_str());
-				PlayTarget(g_stream.key);
-				g_selfFeedPlayed = true;
+				IncomingTick();
+				if (g_stream.active && !g_selfFeedPlayed && JukeboxLibrary::FindCd(g_stream.key))
+				{
+					LOG(1, "[MusicShare] self test: playing %s while it arrives, from %.1f s\n", g_stream.key.c_str(), g_selfJoinAt);
+					PlayTarget(g_stream.key, g_selfJoinAt);
+					g_selfFeedPlayed = true;
+				}
+				PushStream();
 			}
-			PushStream();
-			if (g_in.data->size() == g_in.size) { Finished(); g_selfFeed.reset(); g_selfFeedPlayed = false; }
 		}
 	}
 	else if (g_stream.active && g_stream.endFrame)
@@ -5454,6 +6350,11 @@ void Update()
 			HelloMsg h{ (uint8_t)((g_share ? 1 : 0) | (g_listen ? 2 : 0) | (Deciding() ? kHelloOwns : 0) | (MatchContext() ? kHelloBusy : 0) | kHelloAstral | kHelloCdArt | (g_ovHooks ? kHelloOverlay : 0) | kHelloLoudness),
 				(uint8_t)(Deciding() ? EffectiveRoleOf(kv.first) : Role::None) };
 			kv.second.helloSent = Send(kv.first, Msg_Hello, &h, sizeof(h));
+			if (kv.second.helloSent)
+			{
+				CapsMsg c{ kCapsMine, 0 };
+				Send(kv.first, Msg_Caps, &c, sizeof(c));
+			}
 		}
 	// This side's own songs fingerprinted in the background (once; kept on disk), so a song
 	// someone shares that is here already plays from here. Looked over again only when the
@@ -5470,23 +6371,46 @@ void Update()
 	if (g_printsMade != g_printsSaved && g_frame % 300 == 0) SavePrints();
 	Poll();
 	IncomingTick();
+	SteerIncoming();
 	PushStream();
 	// Round trips both ways (the decider waits on nothing for them; the opponent times its start).
-	if (g_frame % 120 == 0)
+	// To whoever a song is going to: in a match every half second (the round trip judges its
+	// rate), out of one every 0.1 s (its pongs say what arrived: OnTheWayCap).
 	{
-		PingMsg ping{ GetTickCount() };
-		for (const auto& kv : g_peers) if (!IsBlocked(kv.first)) Send(kv.first, Msg_Ping, &ping, sizeof(ping));
+		const bool inMatch = GetMusicManager().IsInMatch();
+		const bool every = g_frame % 120 == 0, sending = g_frame % (inMatch ? 30 : 6) == 0;
+		if (every || sending)
+		{
+			PingMsg ping{ GetTickCount() };
+			for (auto& kv : g_peers)
+				if (!IsBlocked(kv.first) && (every || kv.second.send.out || kv.second.sendOv.out) && Send(kv.first, Msg_Ping, &ping, sizeof(ping)))
+				{
+					kv.second.pingsOut.emplace_back(ping.ms, kv.second.sentTotal);
+					while (kv.second.pingsOut.size() > 1200) kv.second.pingsOut.pop_front();   // 2 minutes of them
+				}
+		}
 	}
 	// The opponent's start, one one-way trip after its ready.
 	if (g_startSeq && NowMs() >= g_startAt)
 	{
-		if (g_decider.have && g_decider.now.seq == g_startSeq && g_listen && !g_override)
+		// Only while the decider still says it waits: in a room with several listeners it starts on
+		// the first one's ready, and a later one hears it started (a "now" no longer pending) and
+		// joins it where it is instead (ListenerTick).
+		// Nor on another screen than the one it said ready on: the decider then starts it on the
+		// screen it was picked for, and this side hears of it as an ordinary song of that screen.
+		if (g_screen != g_startScreen)
+		{
+			LOG(1, "[MusicShare] not starting %s with %s: this side is on the %s now (said ready on the %s)\n", g_startTarget.c_str(),
+				g_decider.name.c_str(), ScreenName(g_screen), ScreenName(g_startScreen));
+		}
+		else if (g_decider.have && g_decider.now.seq == g_startSeq && (g_decider.now.flags & kNowPending) && g_listen && !g_override)
 		{
 			g_decider.now.flags &= ~kNowPending;
 			g_appliedSeq = g_startSeq;
 			g_tries = 1;
 			g_lastTry = g_frame;
 			LOG(1, "[MusicShare] starting %s together with %s\n", g_startTarget.c_str(), g_decider.name.c_str());
+			LogFirstSound(g_startTarget, 0.0, -1.0);
 			PlayTarget(g_startTarget);
 		}
 		g_startSeq = 0;
@@ -5523,6 +6447,7 @@ void Update()
 	}
 	if (g_frame % 6 == 0)
 	{
+		NoteScreen();
 		if (Deciding())
 		{
 			g_decider = DeciderView();
@@ -5755,8 +6680,10 @@ Status GetStatus()
 		{
 			s.syncing = true;
 			s.syncTitle = g_pending.title;
-			s.syncSecondsLeft = (std::max)(0.0f, (kSyncTimeoutFrames - (float)(g_frame - g_pending.startFrame)) / 60.0f);
-			auto p = g_peers.find(Opponent());
+			s.syncSecondsLeft = g_pending.announced ? (std::max)(0.0f, (kSyncWaitFrames - (float)(g_frame - g_pending.announceFrame)) / 60.0f)
+				: (std::max)(0.0f, (kSyncTimeoutFrames - (float)(g_frame - g_pending.startFrame)) / 60.0f);
+			const std::vector<uint64_t> waited = Waited();
+			auto p = g_peers.find(waited.empty() ? 0 : waited.front());
 			s.syncWaitingFor = p != g_peers.end() ? p->second.name : std::string();
 			s.preparing = !g_pending.announced;
 		}
@@ -5777,7 +6704,7 @@ Status GetStatus()
 	{
 		s.downloading = true;
 		s.downloadTitle = g_in.title;
-		s.progress = g_in.size ? (float)g_in.data->size() / g_in.size : 0.0f;
+		s.progress = g_in.size ? (float)g_in.got.Total() / g_in.size : 0.0f;
 	}
 	return s;
 }
@@ -5835,6 +6762,8 @@ void Suggest(const std::string& cdKey)
 	a.key = cdKey;
 	a.title = cd->title;
 	a.frame = g_frame;
+	a.clicked = g_frame;
+	LOG(1, "[MusicShare] asking for %s: making it ready to send first\n", cd->title.c_str());
 	g_asked.erase(std::remove_if(g_asked.begin(), g_asked.end(), [&](const AskedFor& o) { return o.key == cdKey; }), g_asked.end());
 	g_asked.push_back(a);
 	if (std::find(g_pendingSuggest.begin(), g_pendingSuggest.end(), cdKey) == g_pendingSuggest.end())
@@ -6198,7 +7127,14 @@ void SelfTestStep()
 	g_in.title = out->title;
 	g_in.forPlay = true;
 	g_in.lastFrame = g_frame;
-	g_in.data->reserve(b.size());
+	g_in.askedMs = NowMs();
+	g_in.data->assign(b.size(), 0);
+	{
+		BlobHeader bh;
+		memcpy(&bh, b.data(), sizeof(bh));
+		g_selfJoinAt = bh.rate ? 0.3 * bh.durationSamples / bh.rate : -1.0;
+	}
+	g_selfFeedAt = 0;
 	g_selfFeed = std::make_shared<std::vector<uint8_t>>(std::move(b));
 }
 }

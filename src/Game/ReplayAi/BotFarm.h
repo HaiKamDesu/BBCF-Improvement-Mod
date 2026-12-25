@@ -91,6 +91,10 @@ namespace BotFarm
 	// Each frame: starts workers still to be started, restarts one that died or stopped
 	// answering and returns its replay to the queue.
 	void Supervise();
+	// While held, Supervise starts no new copy (the ones running carry on). The main copy loads
+	// its first replay alone: with every copy booting at the same time that load took 25 s on
+	// a fast PC, and over the build's limits on slower ones (2026-12-21).
+	void HoldLaunches(bool hold);
 	void Stop(StopReason reason);
 	// Detaches (main: the workers have been told to stop and end by themselves).
 	void Close();

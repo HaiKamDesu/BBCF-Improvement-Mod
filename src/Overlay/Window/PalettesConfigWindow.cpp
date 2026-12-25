@@ -2,6 +2,7 @@
 #include "Overlay/Widget/LabUi.h"
 #include "Overlay/Widget/SteamUserMenu.h"
 #include "Overlay/Seasonal.h"
+#include "Overlay/Window/DisplayConfirm.h"
 
 #include "Core/NativeFileDialog.h"
 
@@ -19,6 +20,7 @@
 #include "Palette/impl_templates.h"
 #include "Palette/PaletteBlockList.h"
 #include "Palette/PaletteManager.h"
+#include "Palette/PaletteSlots.h"
 #include "Overlay/NotificationBar/NotificationBar.h"
 #include "Palette/PaletteSheet.h"
 #include "Palette/PaletteThumbnails.h"
@@ -37,7 +39,11 @@
 
 namespace
 {
-	const int kPaletteSlotCount = 24;    // in-game color slots per character
+	// In-game color slots per character: 24, or 48/100 with the PaletteSlotCount setting.
+	int SlotCount()
+	{
+		return PaletteSlots::Count();
+	}
 	const int kSwatchColorCount = 10;    // preview colors shown per palette
 
 	bool NamesEqual(const std::string& a, const std::string& b)
@@ -234,6 +240,7 @@ void PalettesConfigWindow::BuildRows()
 	m_draftSlots.clear();
 	m_filter.Clear();
 	m_draftAllowDownloads = Settings::settingsIni.allowPaletteDownloads;
+	m_draftSlotCount = SavedSlotCount();
 
 	PaletteManager* paletteManager = g_interfaces.pPaletteManager;
 	if (!paletteManager)
@@ -256,7 +263,7 @@ void PalettesConfigWindow::RebuildGroupsFromDraft()
 
 	m_draftSlots.resize(getCharactersCount());
 	for (auto& charSlots : m_draftSlots)
-		charSlots.resize(kPaletteSlotCount);
+		charSlots.resize(SlotCount());
 
 	const auto& customPalettes = paletteManager->GetCustomPalettesVector();
 	for (int i = 0; i < getCharactersCount() && i < (int)customPalettes.size(); i++)
@@ -282,7 +289,7 @@ void PalettesConfigWindow::RebuildGroupsFromDraft()
 			row.isSpecial = true;
 			row.name = specialValues[s];
 
-			for (int slot = 1; slot <= kPaletteSlotCount; slot++)
+			for (int slot = 1; slot <= SlotCount(); slot++)
 			{
 				if (NamesEqual(m_draftSlots[i][slot - 1], row.name))
 				{
@@ -301,7 +308,7 @@ void PalettesConfigWindow::RebuildGroupsFromDraft()
 			const char* palName = customPalettes[i][palIndex].palInfo.palName;
 			row.name.assign(palName, strnlen(palName, IMPL_PALNAME_LENGTH));
 
-			for (int slot = 1; slot <= kPaletteSlotCount; slot++)
+			for (int slot = 1; slot <= SlotCount(); slot++)
 			{
 				if (NamesEqual(m_draftSlots[i][slot - 1], row.name))
 				{
@@ -1403,8 +1410,17 @@ void PalettesConfigWindow::DrawSlotCombo(CharacterGroup& group, PaletteRow& row,
 		if (ImGui::Selectable(Messages.Not_assigned(), row.assignedSlot == 0))
 			AssignSlot(group, row, 0);
 
-		for (int slot = 1; slot <= kPaletteSlotCount; slot++)
+		for (int slot = 1; slot <= SlotCount() && slot <= (int)charSlots.size(); slot++)
 		{
+			// The mod's extra colours (PaletteSlots): the game has no palette for most of them,
+			// so they look like colour 1 until something is assigned here.
+			if (slot == PaletteSlots::kVanillaCount + 1)
+			{
+				ImGui::SeparatorText(L("Extra colours (mod)").c_str());
+				if (ImGui::IsItemHovered())
+					ImGui::SetTooltip("%s", L("Colours past the game's 24, from the Colour slots per character setting. Online and in replays the game plays them as colour 1; mod users still see the palette you put here.").c_str());
+			}
+
 			const std::string& occupant = charSlots[slot - 1];
 			char label[128];
 			if (!occupant.empty() && !NamesEqual(occupant, row.name))
@@ -1489,7 +1505,7 @@ void PalettesConfigWindow::DrawSection(int groupIndex)
 		// match no palette - have no cell to appear in. Keep them visible under their own
 		// character so saving does not quietly discard them.
 		std::vector<std::string>& charSlots = m_draftSlots[group.charIndex];
-		for (int slot = 1; slot <= kPaletteSlotCount; slot++)
+		for (int slot = 1; slot <= SlotCount(); slot++)
 		{
 			const std::string& value = charSlots[slot - 1];
 			if (value.empty())
@@ -1885,7 +1901,8 @@ void PalettesConfigWindow::DrawModal()
 	DrawImportButton();
 	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 
-	const float footerHeight = ImGui::GetFrameHeight() + 30.0f * em;
+	// Two footer rows: the download permission, then the colour slots with Cancel / Save.
+	const float footerHeight = 2.0f * ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y + 30.0f * em;
 
 	if (m_groups.empty())
 	{
@@ -1955,7 +1972,7 @@ void PalettesConfigWindow::DrawModal()
 		ImGui::EndChild();
 	}
 
-	// Footer: the download permission on the left, Cancel and Save on the right.
+	// Footer: the download permission and the colour slots on the left, Cancel and Save on the right.
 	Rule(4.0f, 6.0f);
 	bool allowDownloads = (m_draftAllowDownloads == 1);
 	if (LabUi::Switch("##palettes_allow_downloads", &allowDownloads))
@@ -1966,14 +1983,18 @@ void PalettesConfigWindow::DrawModal()
 	ImGui::TextUnformatted(Messages.Palette_allow_downloads());
 	LabUi::ItemTip(Messages.Palette_allow_downloads_help());
 
+	// Colour slots per character (PaletteSlots): patched at boot, so a change saves with a restart.
+	const bool restartNeeded = DrawSlotCountRow();
+
+	const std::string saveLabel = restartNeeded ? L("Save and restart") : std::string(Messages.Save());
 	const float gap = 6.0f * em;
-	LabUi::SameLineRight(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(Messages.Save()));
+	LabUi::SameLineRight(ButtonWidth(Messages.Cancel()) + gap + ButtonWidth(saveLabel.c_str()));
 	if (LabUi::Button(Messages.Cancel()))
 		ImGui::CloseCurrentPopup();
 	LabUi::ItemTip(L("Close without saving").c_str());
 	ImGui::SameLine(0.0f, gap);
 
-	if (LabUi::Button(Messages.Save(), true))
+	if (LabUi::Button(saveLabel.c_str(), true))
 	{
 		if (g_interfaces.pPaletteManager->SavePaletteSettingsFile(m_draftSlots))
 			g_imGuiLogger->Log("[system] Palette assignments saved to 'palettes.ini'\n");
@@ -1986,9 +2007,22 @@ void PalettesConfigWindow::DrawModal()
 			Settings::changeSetting("AllowPaletteDownloads", std::to_string(m_draftAllowDownloads));
 		}
 
+		if (restartNeeded)
+		{
+			Settings::settingsIni.paletteSlotCount = m_draftSlotCount;
+			Settings::changeSetting("PaletteSlotCount", std::to_string(m_draftSlotCount));
+			g_imGuiLogger->Log("[system] Colour slots per character set to %d, restarting the game\n", m_draftSlotCount);
+		}
+
 		ImGui::CloseCurrentPopup();
+
+		// The same restart the Settings window's "Save and Restart" uses (through Steam).
+		if (restartNeeded)
+			DisplayConfirm::RestartWhenSaved();
 	}
-	LabUi::ItemTip(L("Keep the in-game colors you assigned and the download setting.").c_str());
+	LabUi::ItemTip(restartNeeded
+		? L("Keep the in-game colors you assigned and the settings below the list, then restart the game so the new number of colour slots applies.").c_str()
+		: L("Keep the in-game colors you assigned and the download setting.").c_str());
 
 	DrawImportCharSelectModal();
 	Seasonal::WindowFront();
@@ -2001,6 +2035,62 @@ void PalettesConfigWindow::DrawModal()
 	});
 
 	ImGui::EndPopup();
+}
+
+int PalettesConfigWindow::SavedSlotCount()
+{
+	// Same reading as PaletteSlots: anything but 48 or 100 means the game's own 24.
+	const int v = Settings::settingsIni.paletteSlotCount;
+	return (v == 48 || v == 100) ? v : PaletteSlots::kVanillaCount;
+}
+
+bool PalettesConfigWindow::DrawSlotCountRow()
+{
+	const float em = LabUi::Em();
+	const std::string tip = L("How many colours character select offers you per character: 24 is the game's own, 48 or 100 add more. A new colour looks like colour 1 until you give it one of your palettes in the list above. Online, a colour past 24 is sent as colour 1: players without the mod, or without this setting, see colour 1 (and get the game's usual different colour when they pick colour 1 of the same character), while mod players see your palette through palette sharing. Replays play it as colour 1. Changing it restarts the game when you save.");
+
+	// Tips on the row's own items: a RowTip would reach under Cancel / Save on the same line.
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(L("Colour slots per character").c_str());
+	LabUi::ItemTip(tip.c_str());
+	ImGui::SameLine(0.0f, 8.0f * em);
+
+	char preview[16];
+	snprintf(preview, sizeof(preview), "%d", m_draftSlotCount);
+	ImGui::SetNextItemWidth(70.0f * em);
+	if (ImGui::BeginCombo("##palettes_slot_count", preview))
+	{
+		const int options[] = { PaletteSlots::kVanillaCount, 48, PaletteSlots::kMaxCount };
+		for (int option : options)
+		{
+			char label[64];
+			if (option == PaletteSlots::kVanillaCount)
+				snprintf(label, sizeof(label), "%d  (%s)", option, L("the game's own").c_str());
+			else
+				snprintf(label, sizeof(label), "%d", option);
+			if (ImGui::Selectable(label, option == m_draftSlotCount))
+				m_draftSlotCount = option;
+		}
+		ImGui::EndCombo();
+	}
+	LabUi::ItemTip(tip.c_str());
+
+	const bool changed = m_draftSlotCount != SavedSlotCount();
+	if (changed)
+	{
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s", L("needs a restart").c_str());
+		LabUi::ItemTip(tip.c_str());
+	}
+	else if (m_draftSlotCount != PaletteSlots::kVanillaCount && PaletteSlots::WasRefused())
+	{
+		// Saved, the game restarted, and the boot patch still said no: a restart will not help.
+		ImGui::SameLine(0.0f, 8.0f * em);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Bad()), "%s", L("not available with this game build - see DEBUG.txt").c_str());
+	}
+	return changed;
 }
 
 void PalettesConfigWindow::DrawBlockedModal()

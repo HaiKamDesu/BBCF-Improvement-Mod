@@ -193,7 +193,7 @@ Most important findings:
 | 0x0046AE00 | LobbyData_BuildUiRows | 46 | L1 | thiscall(this). status==4 only. Copies 64 member records into UI rows (+0x1510, 0x68 stride, flags: seated/side/duel bits 0x100/0x200/0x400/0x800) and the 32 cabinet pair slots (+0x2F10); debug flag 0x16F fills fake "Player%04d" rows. |
 | 0x0046B2F0 | LobbyData_PingTick | 601 | L2 | thiscall(this), ret. status==4 and duel state not 5/6. Every 180 frames (+0x4D30) or when my flag byte changes: collect up to 8 random other members from CNetworker table (shuffle 256 times when >7), send ping msg 0x2B0010 with QPC timestamp via packet queue (0x0040A7E0). |
 | 0x0046B560 | LobbyData_SyncMembers | 730 | L2 | thiscall(this), ret. status==4. For CNetworker entries flagged "left": clear matching record and the CNetworker entry. For entries flagged "new": take a free record (0x0046C010), copy id/data, mark self, send greeting msg 0x2D0004 to non-self members. Merge member data updates (keep newest by +0x34 seq). If SteamWorkMgr members-dirty: clear flag and resync (0x0041D4C0). |
-| 0x0046B840 | LobbyData_SendChat | 210 | L1 | stdcall(a, CSteamID* to), ret 8. Builds msg 0x2E002E with own SteamID and persona name (ISteamFriends::GetPersonaName) and queues it. Slot 33. |
+| 0x0046B840 | LobbyData_SendChat | 210 | L2 | stdcall(a, CSteamID* to), ret 8. Builds msg 0x2E002E with own SteamID and persona name (ISteamFriends::GetPersonaName) and queues it. Slot 33. The name copy at 0x0046B8D4 is `strncpy_s(buf, 0x20, name, 0x21)` into 0x21 zeroed bytes at [ebp-28h]: a name of 32+ UTF-8 bytes fast-fails the game (suspected bug 12). The call is retargeted by LongNameCopyGuard. |
 | 0x0046B920 | LobbyData_OnPlayerName | 32 | L1 | stdcall(msg*), ret 8. Adds (id, name) to the recent-name ring. Slot 34. |
 | 0x0046B940 | LobbyData_OnPing | 118 | L1 | thiscall(this, msg*, CSteamID* from), ret 8. status==4: reply 0x2C0010 echoing the timestamp. Slot 31. |
 | 0x0046B9C0 | LobbyData_OnPong | 205 | L1 | thiscall(this, msg*, from*), ret 8. RTT = (QPC_now - sent)*100/1e6 stored in CNetworker member entry +0x129C; if it was -1 (first sample) sends a ping back. Slot 32. |
@@ -541,6 +541,16 @@ AASTEAM_CRankingThreadManager) run only leaderboard/replay UGC jobs; they never 
     remains), the row still shows the old owner and the game P2P-requests the real owner only after joining.
     Confidence: low-medium. Fixable (read GetLobbyOwner in the mod's list filter).
 11. **SearchResultNode vtable slot 2 (0x0046EA70) reads address 0.** Would crash if called; no caller found.
+12. **A Steam name of 32+ UTF-8 bytes fast-fails the game when a lobby peer appears.** LobbyData_SendChat
+    (0x0046B840) copies GetPersonaName() with `strncpy_s(buf, 0x20, name, 0x21)` (call at 0x0046B8D4 to the static
+    CRT 0x007A30C1). Without _TRUNCATE a source that does not fit (32+ bytes plus the 0) goes to the invalid
+    parameter handler: c0000409, no crash report, the log just stops. Steam allows 32 characters, so a 32-character
+    ASCII name, 16 Cyrillic letters or 11 CJK characters are enough. Confidence: high (reproduced through the same
+    call in-game, automation command 15). Fixed: `src/Game/LongNameCopyGuard.cpp` points the call at a copy that
+    keeps the longest whole-UTF-8 prefix of up to 31 bytes; names that fit are copied byte for byte. The receiver
+    (LobbyData_OnPlayerName 0x0046B920 -> RecentPlayerNameRing_Add) cuts names to 14 characters anyway. The game's
+    other strncpy_s calls are CRT-internal (locale code); its strcpy_s calls take fixed strings, file names or
+    server JSON, none a persona name.
 
 ## Cross-part edges
 

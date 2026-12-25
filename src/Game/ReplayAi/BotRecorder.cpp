@@ -1,4 +1,5 @@
 #include "BotRecorder.h"
+#include "Palette/PaletteSlots.h"
 #include "BotData.h"
 #include "BotEffects.h"
 #include "BotCharRules.h"
@@ -38,7 +39,7 @@ int ReplayColour(const char* filename, int side)
 	int32_t colour = -1;
 	const bool ok = fseek(f, side == 0 ? 0x3BC : 0x428, SEEK_SET) == 0 && fread(&colour, 4, 1, f) == 1;
 	fclose(f);
-	return ok && colour >= 0 && colour < 24 ? colour : -1;
+	return ok && colour >= 0 && colour < PaletteSlots::kMaxCount ? colour : -1;
 }
 
 int RecordingVersion(const std::wstring& botFolder)
@@ -214,6 +215,59 @@ int ReplayDate(const char* filename)
 	fclose(f);
 	return ok && ymd[0] >= 2015 && ymd[0] < 2100 && ymd[1] >= 1 && ymd[1] <= 12 && ymd[2] >= 1 && ymd[2] <= 31
 		? ymd[0] * 10000 + ymd[1] * 100 + ymd[2] : 0;
+}
+
+int FillReplayDates(const std::wstring& botFolder)
+{
+	const std::wstring path = botFolder + L"\\dates.tsv";
+	std::map<std::string, int> dates;
+	{
+		FILE* d = nullptr;
+		if (_wfopen_s(&d, path.c_str(), L"rb") == 0 && d)
+		{
+			char line[96];
+			while (fgets(line, sizeof(line), d))
+			{
+				char name[40] = {};
+				int ymd = 0;
+				if (sscanf_s(line, "%39s %d", name, (unsigned)sizeof(name), &ymd) == 2 && ymd > 0)
+					dates[name] = ymd;
+			}
+			fclose(d);
+		}
+	}
+	int added = 0, undated = 0;
+	ForEachSegment(botFolder + L"\\frames.bin", [&](const SegmentHeader& sh) {
+		if (sh.filename[31] == kAugmentMark)
+			return true;   // not a replay
+		const std::string name(sh.filename, strnlen(sh.filename, 31));
+		if (name.empty() || dates.count(name))
+			return true;
+		if (const int ymd = ReplayDate(sh.filename))
+		{
+			dates[name] = ymd;
+			++added;
+		}
+		else
+			++undated;
+		return true;
+	});
+	if (added > 0)
+	{
+		const std::wstring partial = path + L".part";
+		FILE* d = nullptr;
+		bool ok = _wfopen_s(&d, partial.c_str(), L"wb") == 0 && d;
+		if (ok)
+		{
+			for (const auto& e : dates)
+				ok = fprintf(d, "%s\t%d\n", e.first.c_str(), e.second) > 0 && ok;
+			ok = fclose(d) == 0 && ok;
+		}
+		if (!ok || !MoveFileExW(partial.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+			DeleteFileW(partial.c_str());
+	}
+	LOG(1, "[BotRecorder] replay dates: %d added, %zu known, %d unknown\n", added, dates.size(), undated);
+	return undated;
 }
 
 std::wstring ReadCustom(uint64_t steamId, int character, const wchar_t* key)
@@ -819,7 +873,7 @@ namespace
 		int replays = 0;
 		long long frames = 0;
 		int perOpponent[40] = {};
-		int perColour[24] = {};
+		int perColour[PaletteSlots::kMaxCount] = {};
 		int oldest = 0;   // the oldest recording version in it (bot.ini Recording: the bot list shows it)
 		FILE* f = nullptr;
 		if (_wfopen_s(&f, (folder + L"\\frames.bin").c_str(), L"rb") == 0 && f)
@@ -833,7 +887,7 @@ namespace
 				frames += h.frameCount;
 				if (h.oppChar < 40)
 					++perOpponent[h.oppChar];
-				if (h.colour >= 1 && h.colour <= 24)
+				if (h.colour >= 1 && h.colour <= PaletteSlots::kMaxCount)
 					++perColour[h.colour - 1];
 				if (fseek(f, h.compressedSize, SEEK_CUR) != 0)
 					break;
@@ -850,7 +904,7 @@ namespace
 				opponents += (opponents.empty() ? "" : ",") + std::to_string(c) + ":" + std::to_string(perOpponent[c]);
 		// Colour = the one the player used most (-1 when no recording says).
 		int colour = -1, most = 0;
-		for (int c = 0; c < 24; ++c)
+		for (int c = 0; c < PaletteSlots::kMaxCount; ++c)
 			if (perColour[c] > most)
 			{
 				most = perColour[c];
@@ -1003,7 +1057,7 @@ int Finish()
 	{
 		// The colour the player picked in that match, from the replay file.
 		const int colour = BotData::ReplayColour(g_target.filename.c_str(), g_target.selfSide);
-		h.colour = colour >= 0 && colour < 24 ? (uint8_t)(colour + 1) : 0;
+		h.colour = colour >= 0 && colour < PaletteSlots::kMaxCount ? (uint8_t)(colour + 1) : 0;
 		h.pad[0] = h.colour ? 1 : 0;   // the colour is the file's (older recordings: not to be trusted)
 	}
 	h.oppChar = (uint8_t)g_target.oppChar;

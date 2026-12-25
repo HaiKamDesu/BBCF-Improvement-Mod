@@ -994,9 +994,12 @@ void InstallGamePatches()
 		return;
 	QueryPerformanceFrequency(&g_qpf);
 	g_frameTick = (FrameTickFn)(g_base + ADDR_Battle_FrameTick);
+	// The patches run outside LOG: LOG skips its arguments when debug logs are off.
+	const bool tickPatched = PatchCall();
+	const bool drawPatched = PatchDrawLookup();
 	LOG(1, "[ReplaySim] frame tick redirect %s\n",
-		PatchCall() ? "installed" : "NOT installed (call site does not match this build)");
-	LOG(1, "[ReplaySim] draw lookup guard %s\n", PatchDrawLookup() ? "installed" : "NOT installed (the code there does not match this build)");
+		tickPatched ? "installed" : "NOT installed (call site does not match this build)");
+	LOG(1, "[ReplaySim] draw lookup guard %s\n", drawPatched ? "installed" : "NOT installed (the code there does not match this build)");
 	g_taskPass = (TaskPassFn)(g_base + 0x002424A0);
 	g_nodePass = (NodePassFn)(g_base + 0x000B2DA0);
 	InstallBuildHooks();

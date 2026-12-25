@@ -62,7 +62,7 @@ namespace ReplayDb
 		uint64_t opponentSteam = 0;
 		int minLevel = 0, maxLevel = 0;         // this side's level, 0 = open
 		int oppMinLevel = 0, oppMaxLevel = 0;   // the other side's
-		int result = 0;         // 1 this side won, 2 lost
+		int result = 0;         // 1 this side won, 2 lost (nothing on either side: side 1 / side 2 won)
 		int dateFrom = 0, dateTo = 0;   // year*10000 + month*100 + day, 0 = open
 		int sort = 0;           // 0 newest match first, 1 oldest, 2 newest upload
 		// From the replay header (servers with match_settings; -1 = any)
@@ -125,6 +125,9 @@ namespace ReplayDb
 	// The database's website: the public one, or a test server's own copy (its /web/) when
 	// BBCF_IM_REPLAYDB_V2 / replaydb_v2.txt names one.
 	std::wstring WebsiteUrl();
+	// The server version 2 and the replay downloads are asked of: the upload host, or the test
+	// server BBCF_IM_REPLAYDB_V2 / replaydb_v2.txt names (for the connection test).
+	void ServerAddress(std::wstring& host, int& port, bool& tls);
 
 	// One page. Returns false on a network or parse failure (error says which). maxPage is the
 	// database's page count for this query.
@@ -161,6 +164,10 @@ namespace ReplayDb
 	// Distinct players whose name contains the query (case-insensitive), from the first pages of
 	// results, most replays first.
 	bool SearchPlayers(const std::string& query, int pagesToScan, std::vector<PlayerMatch>& out, std::string& error);
+
+	// A typed name cut to what a replay can hold: the game records names of more than 14 characters
+	// as the first 14 and "...", so a longer search would never match the recorded (or uploaded) one.
+	std::string RecordedName(const std::string& typedUtf8);
 
 	// A database date ("Fri, 13 Nov 2026 04:05:11 GMT") as year*10000 + month*100 + day; 0 when
 	// it cannot be read.

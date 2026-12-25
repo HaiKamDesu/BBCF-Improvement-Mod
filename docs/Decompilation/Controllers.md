@@ -388,6 +388,82 @@ Blocking these needs the device layer (the mod's existing GetKeyboardState hook 
   the title and the caution screens. Mod-owned keyboards then need another way to press start,
   which bit 26 provides.
 
+### A7. When input is sampled within a frame (2026-12-22, revised 2026-12-23)
+
+One frame of the main loop, in order (confirmed from the decompile and a QPC trace in the mod):
+
+| VA | Name | Size | Level | Notes |
+|---|---|---|---|---|
+| 0x0044F1E0 | MainLoop | 238 | L2 | `PeekMessageW(PM_REMOVE)` loop; only when the queue is empty: one frame (app vtbl call), then `SteamAPI_RunCallbacks`, then back to the PeekMessage loop. The only caller of SteamAPI_RunCallbacks. |
+| 0x0043B780 | App_RenderAndPresent | 535 | L1 | EndScene path, then `FrameLimiter_Wait`, then `PresentEx` (device vtbl+0x1E4), ShowWindow once, post-present callbacks. |
+| 0x0044F790 | FrameLimiter_Wait | 435 | L2 | Busy-waits on QPC until `+0x2F8 * period` (Sleep(1) while more than 2 ms remain, RollbackMgr_Idle once), then `+0x2F8++` (restarted every ~1 s). The frame counter the external probes watch. |
+| 0x004829C0 | GAME_InputTask_Update | 15 | L2 | `call InputDeviceRegistry_Get; mov ecx,eax; call InputDeviceRegistry_PollAll; xor eax,eax; ret`. First task of the tick. |
+
+So after the limiter's counter ticks: PresentEx, the post-present code, SteamAPI_RunCallbacks,
+then the message pump (all queued messages), then the next frame's tasks: GAME_InputTask
+(Keyboard_Poll -> GetKeyboardState, pads polled), the keyboard and pad controller tasks, the
+battle writers, then render and the limiter wait. Every key event that arrives during the wait
+sits in the queue until the pump. GetKeyboardState reflects the key messages the thread has
+taken in, and the pump keeps taking messages until the queue is empty, so **vanilla's keyboard
+sample is the end of the pump** (a key that arrives while the pump runs still counts). Pads are
+sampled by polling inside PollAll.
+
+PresentEx's length decides where that lands after the tick, and it depends on the GPU, not on
+input: 0.5 ms on a quiet PC (vanilla cut-off 0.585 ms after the tick, 95% CI 0.570..0.620,
+n=1039, 2026-12-22), but 3-4 ms with a 2-3 ms tail on 2026-12-23 when the GPU was ~40% busy
+with other programs (vanilla cut-off 4.06-4.18 ms, 10-90% zone 2.7-3.1 ms). Tick-relative
+numbers from different sessions, or even different runs of one session, are not comparable.
+
+**Our keyboards.** The local input system takes its keyboards from WM_INPUT handled by that
+same pump and polls them from a hook on GAME_InputTask_Update's first call (5 bytes, both call
+targets checked), where vanilla polls: the keyboards there are every WM_INPUT the pump has
+dispatched, which is the same cut-off as vanilla's GetKeyboardState. Pads are polled at the
+same point, microseconds before vanilla's PollAll. The 3 ms per-tick re-poll backstop counts
+from the end of the last poll, so a slow poll is not mistaken for a new tick (a re-poll there
+used live state from later in the frame).
+
+What does still differ: mod code that runs between the tick and the end of the pump. In a
+Release build a QPC trace (2026-12-23) puts it at about 20 us a frame: the PresentEx wrapper
+before and after the real call (~7 + ~6 us including the trace's own cost), the Steam callback
+hook's own ticks (~5 us), the window-procedure hooks. About 0.1% of a frame; no probe here can
+resolve it. In Debug it was ~0.14 ms, which is what the 2026-12-22 "0.725 ms vs 0.585" was.
+
+Tried and dropped: freezing the keyboards at the top of the pump (right after Steam's
+callbacks, taking in the queued WM_INPUT first). It removes the mod's work before the pump but
+also drops keys that arrive while the pump runs, which vanilla keeps. Debug on the quiet PC it
+looked fine (0.640 ms vs 0.585), Release on the busy PC it sampled early: the probe's
+proc-relative cut-off (below) was -0.58 ms with a 0.25-0.38 ms zone, against -0.35 ms and
+0.05 ms for the end-of-pump read, interleaved in one session, and vanilla's -0.23 ms / 0.03-0.05 ms.
+
+Measured 2026-12-23 (Release, training, P1, TrainingInputDelay 0, automation flag off):
+
+| Build | cut-off after the tick | 10-90% zone | cut-off vs the keyboard controller tick | zone | n |
+|---|---|---|---|---|---|
+| vanilla (run 1) | 4.183 ms (4.070..4.324) | 3.12 ms | -0.236 ms (-0.251..-0.229) | 0.05 ms | 800 |
+| vanilla (run 2) | 4.057 ms (3.961..4.162) | 2.70 ms | -0.228 ms (-0.336..-0.184) | 0.03 ms | 799 |
+| top-of-pump freeze | 3.937 ms (3.847..4.039) | 2.72 ms | -0.570 ms (-0.631..-0.498) | 0.25 ms | 800 |
+| end-of-pump read (this) | 4.395 ms (4.285..4.519) | 3.02 ms | -0.383 ms (-0.425..-0.352) | 0.05 ms | 800 |
+
+The tick-relative column moves with each run's PresentEx stalls (median keyboard-controller
+tick 3.8 ms in the vanilla runs, 4.3 ms in the end-of-pump run). Restricted to frames whose
+keyboard controller ticked 3.0-4.2 ms after the tick: vanilla 3.469 (3.396..3.544) and 3.490
+(3.438..3.557), end-of-pump 3.406 (3.376..3.439). The controller-relative column is
+independent of PresentEx; the mod's ~0.15 ms offset there is mod work AFTER the sample (our
+poll in the input task, the controller hooks: ~0.06 ms median in the trace), which pushes the
+controller tick later without moving the sample. The 10-90% zone matches vanilla's
+(0.05 vs 0.03-0.05 ms): the same mechanism.
+
+How to measure: D:\Temp\inputprobe\timing. PhaseProbe3.exe N maxPhaseMs out.tsv seed
+minPhaseMs (in training as P1; spins on the counter, sends a key at a known phase, records the
+frame the stored input shows it and when the keyboard controller ticked that frame,
+[[0x00C929C8]+0x0C]+0x20 node +0x10). batches3.sh PREFIX TRIALS MAX SEED MIN runs it in
+50-trial batches; boot2.py fits the tick-relative cut-off, boot3.py the controller-relative
+one, boot4.py lo hi the tick-relative one for frames in a controller-tick band (logistic MLE,
+bootstrap 95% CI). Launch with WSLENV=BBCF_AUTOMATION BBCF_AUTOMATION=0 or bbcfctl writes an
+automation flag (hurry=1). The free-run kit's cutoff.py cannot resolve this: it sees the
+frame counter through 1 ms polling, so its phases are blurred by up to ~2 ms (its earlier
+"6.8 ms vs 1.5 ms" came from that and 20 samples).
+
 ## 1. Boundary
 
 The subsystem is a five-layer stack:

@@ -1,5 +1,6 @@
 #include "hooks_palette.h"
 #include "Palette/CharSelectPalettes.h"
+#include "Palette/PaletteSlots.h"
 
 #include "HookManager.h"
 
@@ -114,6 +115,7 @@ void __declspec(naked)GetGameStateCharacterSelect()
 	// selectable track instead of erroring into the red debug screen.
 	GetMusicManager().UnloadCustomBgm();
 	CharSelectPalettes::OnLeaveCharacterSelect();
+	PaletteSlots::OnCharacterSelect();
 
 	__asm popad
 
@@ -156,7 +158,9 @@ void __declspec(naked) OnEnterCharSelectFuncEntry()
 // than from call order, so a load path with a different number of calls can never hand P1's
 // storage to P2. The container itself is read live from the owner afterwards (it is empty at this
 // point; its palettes are added right after). See docs/Decompilation/Palettes.md.
-static void OnPaletteContainerLoaded(char* owner)
+// Returns the capacity PaletteContainerLoad should give the container: `capacity` (the pal.pac
+// entry count), raised for P1/P2 to hold every colour slot when PaletteSlots is extended.
+static unsigned OnPaletteContainerLoaded(char* owner, unsigned capacity)
 {
 	const uintptr_t slots = reinterpret_cast<uintptr_t>(GetBbcfBaseAdress()) +
 		ADDR_BattleSceneSingleton + OFFSET_BattleScene_PlayerResSlots;
@@ -164,7 +168,7 @@ static void OnPaletteContainerLoaded(char* owner)
 	if (reinterpret_cast<uintptr_t>(owner) < slots || offset % SIZE_PlayerResSlot != 0)
 	{
 		LOG(1, "GetPalBaseAddresses: owner %p is not a battle PlayerResSlot, ignored\n", (void*)owner);
-		return;
+		return capacity;
 	}
 
 	const uintptr_t slot = offset / SIZE_PlayerResSlot;
@@ -173,25 +177,36 @@ static void OnPaletteContainerLoaded(char* owner)
 		g_interfaces.player1.GetPalHandle().OnContainerLoaded(owner);
 	else if (slot == 1)
 		g_interfaces.player2.GetPalHandle().OnContainerLoaded(owner);
+	else
+		return capacity;
+
+	return PaletteSlots::ContainerCapacity(capacity);
 }
 
 DWORD GetPalBaseAddressesJmpBackAddr = 0;
 void __declspec(naked) GetPalBaseAddresses()
 {
 	static char* owner = nullptr;
+	static unsigned capacity = 0;
 
 	LOG_ASM(2, "GetPalBaseAddresses\n");
 
+	// The game has already pushed PaletteContainerLoad's capacity argument for the
+	// `call FUN_00411FB0` right after the patched store; after pushad it is at [esp+20h].
 	__asm
 	{
 		pushad
 		mov owner, ecx
+		mov eax, [esp + 20h]
+		mov capacity, eax
 	}
 
-	OnPaletteContainerLoaded(owner);
+	capacity = OnPaletteContainerLoaded(owner, capacity);
 
 	__asm
 	{
+		mov eax, capacity
+		mov [esp + 20h], eax
 		popad
 
 		mov[ecx + 830h], eax
@@ -435,6 +450,15 @@ void __declspec(naked) CssDotPaletteFetch()
 	{
 		// The instruction we replaced. ECX and the argument are already set by the game.
 		call [g_fpacGetEntryPtr]
+		test eax, eax
+		jnz haveEntry
+		// Past the end of pal.pac: only an extra colour slot (PaletteSlots) gets here. Stand in
+		// colour 1's entry (index 0), so the preview is colour 1 unless a palette is assigned,
+		// instead of whatever the baker makes of a null entry.
+		lea ecx, [ebp - 2ACh]
+		push 0
+		call [g_fpacGetEntryPtr]
+	haveEntry:
 		mov sourceEntry, eax
 
 		// Bake-loop locals: character index and colour index for this entry.

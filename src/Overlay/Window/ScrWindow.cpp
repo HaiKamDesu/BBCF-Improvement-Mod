@@ -574,6 +574,11 @@ std::string ScrWindow::TasToolError()
 
 std::string ScrWindow::SnapshotUnavailableReason() const
 {
+    // Training only. Since 8.6 the keys work without the menu open, and nothing checked the
+    // mode: F9 loaded a state in a versus match, which could undo a lost round in an offline
+    // set (and would desync an online one).
+    if (!g_gameVals.pGameMode || *g_gameVals.pGameMode != GameMode_Training)
+        return L("Save states only work in training mode.");
     if (*(bbcf_base_adress + 0x8F7758) != 0)
         return L("You cannot use this feature while searching for a ranked match.");
     if (g_interfaces.player1.IsCharDataNullPtr() || g_interfaces.player2.IsCharDataNullPtr())
@@ -986,6 +991,10 @@ void DrawSaveStateSetupDelayStandalone()
 
 void ScrWindow::SaveTrainingState()
 {
+    if (!g_gameVals.pGameMode || *g_gameVals.pGameMode != GameMode_Training) {
+        LOG(2, "[SaveState] refused: not in training mode\n");
+        return;
+    }
     if (*(bbcf_base_adress + 0x8F7758) != 0) {
         LOG(2, "[SaveState] save refused: searching for a ranked match\n");
         return;
@@ -1004,6 +1013,10 @@ void ScrWindow::SaveTrainingState()
 
 void ScrWindow::LoadTrainingState()
 {
+    if (!g_gameVals.pGameMode || *g_gameVals.pGameMode != GameMode_Training) {
+        LOG(2, "[SaveState] refused: not in training mode\n");
+        return;
+    }
     if (*(bbcf_base_adress + 0x8F7758) != 0) {
         return;
     }
@@ -1251,8 +1264,8 @@ void ScrWindow::TickTrainingResetSwap() {
     // The direction was read by the TrainingResetDirection hook inside the game's own reset
     // step, with the game's own controller read; this is its verdict. It is taken whenever
     // the hook left one, which only happens on a reset press the game accepted, so it does
-    // not depend on this call landing on the press edge. Without the hook (controller gate
-    // off) there is no trustworthy direction, so no swap - the game then does exactly what
+    // not depend on this call landing on the press edge. Without the hook (it failed to
+    // install) there is no trustworthy direction, so no swap - the game then does exactly what
     // it always did.
     ResetLabDecision decision;
     if (ConsumeLastResetPressDecision(&decision)) {

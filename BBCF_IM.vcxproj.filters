@@ -286,7 +286,9 @@
     <ClCompile Include="src\Network\LobbyAvatarSource.cpp" />
     <ClCompile Include="src\Network\ProfileBlobSeal.cpp" />
     <ClCompile Include="src\Network\ProfileSync.cpp" />
+    <ClCompile Include="src\Network\ResultUpload.cpp" />
     <ClCompile Include="src\Network\SignInRetry.cpp" />
+    <ClCompile Include="src\Network\RoomCreationMemory.cpp" />
     <ClCompile Include="src\Core\SaveDataSafety.cpp" />
     <ClCompile Include="src\Core\ModCleanup.cpp" />
     <ClCompile Include="src\Core\ModUninstall.cpp" />
@@ -300,6 +302,7 @@
     <ClCompile Include="src\Game\ReplayAi\TickProfiler.cpp" />
     <ClCompile Include="src\Game\ReplayAi\ReplayDb.cpp" />
     <ClCompile Include="src\Game\ReplayAi\HttpFetch.cpp" />
+    <ClCompile Include="src\Game\ReplayAi\ConnectionTest.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotRecorder.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotBuilder.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotCharRules.cpp" />
@@ -347,6 +350,7 @@
     <ClCompile Include="src\Audio\JukeboxLibrary.cpp" />
     <ClCompile Include="src\Audio\JukeboxPlayer.cpp" />
     <ClCompile Include="src\Audio\AudioDeviceLossFix.cpp" />
+    <ClCompile Include="src\Audio\AudioTimingDiag.cpp" />
     <ClCompile Include="src\Audio\MusicShare.cpp" />
     <ClCompile Include="src\Audio\AdpcmCodec.cpp" />
     <ClCompile Include="src\Audio\RebellionIII.cpp" />
@@ -677,7 +681,9 @@
     <ClInclude Include="src\Network\LobbyAvatarSource.h" />
     <ClInclude Include="src\Network\ProfileBlobSeal.h" />
     <ClInclude Include="src\Network\ProfileSync.h" />
+    <ClInclude Include="src\Network\ResultUpload.h" />
     <ClInclude Include="src\Network\SignInRetry.h" />
+    <ClInclude Include="src\Network\RoomCreationMemory.h" />
     <ClInclude Include="src\Core\SaveDataSafety.h" />
     <ClInclude Include="src\Core\ModCleanup.h" />
     <ClInclude Include="src\Core\ModUninstall.h" />
@@ -690,6 +696,7 @@
     <ClInclude Include="src\Game\ReplayAi\ReplaySim.h" />
     <ClInclude Include="src\Game\ReplayAi\TickProfiler.h" />
     <ClInclude Include="src\Game\ReplayAi\ReplayDb.h" />
+    <ClInclude Include="src\Game\ReplayAi\ConnectionTest.h" />
     <ClInclude Include="src\Game\ReplayAi\BotRecorder.h" />
     <ClInclude Include="src\Game\ReplayAi\BotBuilder.h" />
     <ClInclude Include="src\Game\ReplayAi\BotRuntime.h" />
@@ -739,6 +746,7 @@
     <ClInclude Include="src\Audio\JukeboxLibrary.h" />
     <ClInclude Include="src\Audio\JukeboxPlayer.h" />
     <ClInclude Include="src\Audio\AudioDeviceLossFix.h" />
+    <ClInclude Include="src\Audio\AudioTimingDiag.h" />
     <ClInclude Include="src\Audio\MusicShare.h" />
     <ClInclude Include="src\Audio\AdpcmCodec.h" />
     <ClInclude Include="src\Audio\RebellionIII.h" />

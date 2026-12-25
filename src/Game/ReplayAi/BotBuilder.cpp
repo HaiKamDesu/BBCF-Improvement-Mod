@@ -39,6 +39,7 @@ namespace
 {
 	// Scene ids (engine +0x10C) and game modes this file cares about.
 	constexpr int kSceneReplayTheater = 0x1A;
+	constexpr int kSceneVsSplash = 0xE;
 	constexpr int kSceneMainMenu = 0x1B;
 	constexpr int kModeMainMenu = 0xD;
 
@@ -50,6 +51,14 @@ namespace
 	// were still loading ("never started", 4 of 60 in a build with three workers).
 	constexpr ULONGLONG kStartTimeoutMs = 60000;
 	constexpr ULONGLONG kNavigateTimeoutMs = 30000;
+	// The same waits while the game is visibly loading (a scene on its way, a battle loading or
+	// playing out). Nobody can leave the menus during a build (its input is muted), so a slow
+	// load is only slow: with 30 / 60 s a cold first load with the worker copies booting gave up
+	// and said "Left the menus during the build" with the player in the replay theater (six
+	// players on 9.0, 2026-12-21). This limit is only for a game that is truly stuck.
+	constexpr ULONGLONG kLoadingTimeoutMs = 5 * 60000;
+	// The worker copies start once this copy's first replay has loaded, or after this long.
+	constexpr ULONGLONG kHoldLaunchesMaxMs = 45000;
 
 	enum JobState { Job_Pending, Job_Ready, Job_Failed, Job_Played };
 	struct Job
@@ -125,14 +134,58 @@ namespace
 	int g_moreAskedAt = -1;   // job count when more replays were last asked for
 	int g_currentJob = -1;
 	int g_waitFrames = 0;
-	ULONGLONG g_waitSinceMs = 0;
+	bool g_launchesHeld = false;   // BotFarm::HoldLaunches is on for this build
+	ULONGLONG g_launchesHeldSinceMs = 0;
+	// The start / navigate limits. Dev builds only: BBCF_IM\ReplayAI\waitlimits.txt
+	// "<startMs> <navigateMs> [legacy]" shortens them, so the slow-load failure happens on any
+	// PC; legacy 1 = the 9.0 rules (no allowance for loading, copies start at once), to compare.
+	ULONGLONG g_startLimitMs = kStartTimeoutMs, g_navigateLimitMs = kNavigateTimeoutMs;
+	bool g_legacyWaits = false;
+	void LoadWaitLimits()
+	{
+		g_startLimitMs = kStartTimeoutMs;
+		g_navigateLimitMs = kNavigateTimeoutMs;
+		g_legacyWaits = false;
+#ifdef BBCF_DEV_TOOLS
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, GamePathW(L"BBCF_IM\\ReplayAI\\waitlimits.txt").c_str(), L"rb") == 0 && f)
+		{
+			unsigned long long start = 0, navigate = 0;
+			int legacy = 0;
+			if (fscanf_s(f, "%llu %llu %d", &start, &navigate, &legacy) >= 2 && start > 0 && navigate > 0)
+			{
+				g_startLimitMs = start;
+				g_navigateLimitMs = navigate;
+				g_legacyWaits = legacy != 0;
+				LOG(1, "[BotBuilder] dev wait limits: start %llu ms, navigate %llu ms%s\n", start, navigate, g_legacyWaits ? ", 9.0 rules" : "");
+			}
+			fclose(f);
+		}
+#endif
+	}
+	// The limit of a start / navigate wait: much longer while the game is visibly loading.
+	ULONGLONG WaitLimit(ULONGLONG normal, bool loading)
+	{
+		return loading && !g_legacyWaits ? kLoadingTimeoutMs : normal;
+	}
 	// Counts this frame of the current wait (g_waitFrames is reset to 0 when a wait begins)
-	// and says whether the wait has lasted longer than limitMs.
+	// and says whether the wait has lasted longer than limitMs. The time counts frame by frame,
+	// at most kWaitStepMs for one frame: time alone gave up on the first frame after a long stall
+	// (a PC back from sleep, the disk busy with the farm copies, an antivirus scan): "left the
+	// menus" with the player in the replay theater; a suspect for three 9.0 reports, not proven).
+	// A hidden worker (about 2 frames a second) still waits its limit in real time; asking for
+	// 5 frames per second of the limit made its 5-minute loading limit last 12.5 minutes.
+	constexpr ULONGLONG kWaitStepMs = 1000;
+	ULONGLONG g_waitLastMs = 0, g_waitCountedMs = 0;
 	bool WaitedLongerThan(ULONGLONG limitMs)
 	{
+		const ULONGLONG now = GetTickCount64();
 		if (++g_waitFrames <= 1)
-			g_waitSinceMs = GetTickCount64();
-		return GetTickCount64() - g_waitSinceMs > limitMs;
+			g_waitCountedMs = 0;
+		else
+			g_waitCountedMs += (std::min)(now - g_waitLastMs, kWaitStepMs);
+		g_waitLastMs = now;
+		return g_waitCountedMs > limitMs;
 	}
 	bool g_requestedTheater = false;
 	int g_previousBudget = 0;
@@ -141,7 +194,7 @@ namespace
 	// frame's draw on the null device, the overlay, the message pump: 12.6 ms each, 13% of a
 	// replay's play time at 80 ms, 2026-11-20). Workers run this long between frames instead
 	// (BBCF_IM\ReplayAI\workerbudget.txt: another value, to compare); their heartbeat is per
-	// frame, far inside its 30 s.
+	// frame, far inside its silence limit (BotFarm kSilenceTimeoutMs).
 	int BuildBudgetMs()
 	{
 		if (!BotFarm::Active() || BotFarm::IsMain())
@@ -184,6 +237,36 @@ namespace
 	{
 		const int step = EngineInt(OFFSET_Engine_SceneStep);
 		return g_gameVals.pGameState && *g_gameVals.pGameState == GameState_InMatch && step >= 3 && step <= 8;
+	}
+
+	// The game is on its way somewhere (a scene requested, loading or in transition), on the
+	// VS splash a replay passes through, or in a battle (a replay loading or playing out; it
+	// ends in the theater by itself).
+	bool GameBusyLoading()
+	{
+		if (!g_gameVals.pGameState)
+			return false;
+		return *g_gameVals.pGameState == GameState_InMatch || *g_gameVals.pGameState == kSceneVsSplash ||
+			EngineInt(OFFSET_Engine_SceneStep) != 9 || EngineInt(OFFSET_Engine_TransitionLock) != 0 ||
+			EngineInt(OFFSET_Engine_SceneRequest) != 0;
+	}
+
+	// The worker copies wait for this copy's first replay (BotFarm::HoldLaunches).
+	void HoldWorkerLaunches()
+	{
+		if (g_legacyWaits)
+			return;
+		g_launchesHeld = true;
+		g_launchesHeldSinceMs = GetTickCount64();
+		BotFarm::HoldLaunches(true);
+	}
+	void ReleaseWorkerLaunches(const char* why)
+	{
+		if (!g_launchesHeld)
+			return;
+		g_launchesHeld = false;
+		LOG(1, "[BotBuilder] the worker copies start now (%s, %llu ms after the build began)\n", why, GetTickCount64() - g_launchesHeldSinceMs);
+		BotFarm::HoldLaunches(false);
 	}
 
 	bool TheaterIdle()
@@ -290,6 +373,16 @@ namespace
 		}
 	}
 
+	// The player played this one with Stylish controls: their inputs there are the game's
+	// auto-combo button, not the moves they meant, and teach the bot nonsense (Ð 2026-12-21).
+	// Only a side known to be Stylish is left out; servers without the header data (-1) keep
+	// everything. Done here rather than with the database's own stylish filter, which only
+	// servers with replay_filters 2 understand.
+	bool PlaysStylish(const ReplayDb::Entry& e, int side)
+	{
+		return (side == 0 ? e.p1Stylish : e.p2Stylish) == 1;
+	}
+
 	// Every matchup at once (Request::perOpponent): each opponent's newest replays up to its
 	// count, asked of the database one opponent at a time (a page or two each, where reading
 	// the player's whole list for their rare matchups would take hundreds). In order: the
@@ -333,6 +426,8 @@ namespace
 					if (side < 0 || (side == 0 ? e.p2Char : e.p1Char) != (int)c || !seen.insert(e.filename).second)
 						continue;
 					if (req.winsOnly && e.winner != side)
+						continue;
+					if (PlaysStylish(e, side))
 						continue;
 					names[side == 0 ? e.p1 : e.p2]++;
 					if (!ReplayDb::PlayerAllowsBots(player) || BotRecorder::AlreadyTried(req.steamId, req.character, e.filename))
@@ -521,6 +616,8 @@ namespace
 					if (req.opponent >= 0 && (side == 0 ? e.p2Char : e.p1Char) != req.opponent)
 						continue;
 					if (req.winsOnly && e.winner != side)
+						continue;
+					if (PlaysStylish(e, side))
 						continue;
 					names[side == 0 ? e.p1 : e.p2]++;
 					if (!ReplayDb::PlayerAllowsBots(player))
@@ -970,6 +1067,7 @@ namespace
 		SetIntroPace(false);
 		SetFrameLimiter(true);
 		g_cancel = true;   // the worker may still be fetching spares nobody needs now
+		g_launchesHeld = false;
 		if (g_eval)
 		{
 			BotEval::Close();
@@ -1580,6 +1678,8 @@ namespace
 					continue;
 				if (req.winsOnly && e.winner != side)
 					continue;
+				if (PlaysStylish(e, side))
+					continue;
 				if (BotRecorder::AlreadyTried(req.steamId, req.character, e.filename))
 					continue;
 				if ((int)files.size() < want)
@@ -1896,8 +1996,13 @@ bool Start(const Request& request, std::string& whyNot)
 	}
 	g_eval = false;
 	g_farm = workers > 0 && BotFarm::Create(request.steamId, request.character, request.replayCount, workers, maxWorkers);
+	g_launchesHeld = false;
+	LoadWaitLimits();
 	if (g_farm)
+	{
 		BotFarm::SetSource(request.fromList, request.sourceSteam);
+		HoldWorkerLaunches();
+	}
 	g_farmDone = false;
 	g_published = 0;
 	g_reported = 0;
@@ -1976,6 +2081,8 @@ namespace
 				exhausted = g_exhausted;
 			}
 			BotFarm::SetPlayerName(g_status.request.playerName.empty() ? name : g_status.request.playerName);
+			if (g_launchesHeld && GetTickCount64() - g_launchesHeldSinceMs > kHoldLaunchesMaxMs)
+				ReleaseWorkerLaunches("its first replay is not loaded yet");
 			BotFarm::Supervise();
 			if (g_cancel && !g_farmDone)
 				BotFarm::Stop(BotFarm::Stop_Cancelled);
@@ -2291,6 +2398,10 @@ bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
 		DeleteFileW(old.c_str());
 	g_evalWholePlan = planPath;
 	g_farm = workers > 0 && BotFarm::Create(plan.steamId, plan.character, wholeJobs, workers, maxWorkers, planPath);
+	g_launchesHeld = false;
+	LoadWaitLimits();
+	if (g_farm)
+		HoldWorkerLaunches();
 	if (!BotEval::Open(g_farm ? CopyLogPath(planPath) : planPath, plan, whyNot))
 	{
 		if (g_farm)
@@ -2510,6 +2621,15 @@ void WorkerOnFrame()
 			TerminateProcess(GetCurrentProcess(), 0);
 		if (!Busy())
 			BotFarm::Heartbeat(BotFarm::Counters());
+		// Test switch for worker crash handling (no Steam dump in the game folder, one mod bundle
+		// per session): with BBCF_IM\test_worker_crash.flag present, a worker faults on the game's
+		// main thread ~10 s after joining, like a real worker crash.
+		static int sinceJoined = 0;
+		if (joined && ++sinceJoined == 600 && GetFileAttributesW(GamePathW(L"BBCF_IM\\test_worker_crash.flag").c_str()) != INVALID_FILE_ATTRIBUTES)
+		{
+			LOG(0, "[BotBuilder] test_worker_crash.flag: this worker faults now\n");
+			*(volatile int*)nullptr = 0;
+		}
 		std::string why;
 		if (!joined && CanStartHere(why) && ++ready >= 60)
 		{
@@ -2923,7 +3043,9 @@ void OnFrame()
 		char* engine = Base() + ADDR_EngineSingleton;
 		if (*(int*)(engine + OFFSET_Engine_SceneRequest) != 0)
 		{
-			if (WaitedLongerThan(kNavigateTimeoutMs))
+			// The battle being torn down is the game unloading a scene: as slow as a load on a
+			// busy PC, so it gets the loading limit (30 s could stop a build on a slow PC, 2026-12-24).
+			if (WaitedLongerThan(WaitLimit(kNavigateTimeoutMs, true)))
 				Finish(Stage_Failed, L("The game did not leave the replay."));
 			return;
 		}
@@ -2987,12 +3109,17 @@ void OnFrame()
 		{
 			g_tBattle = GetTickCount64();
 			g_sub = Sub_Playing;
+			ReleaseWorkerLaunches("the first replay has loaded");
 			return;
 		}
 		g_status.message = L("Loading a replay...");
 		UpdateProgress(total);
-		if (WaitedLongerThan(kStartTimeoutMs))
+		// Anything but the theater sitting there is the replay on its way (the theater's Leave,
+		// the VS splash, the battle loading); only a replay that left the theater idle again
+		// gets the short limit.
+		if (WaitedLongerThan(WaitLimit(g_startLimitMs, GameBusyLoading() || !SceneRunning(kSceneReplayTheater))))
 		{
+			ReleaseWorkerLaunches("the first replay did not start");
 			LOG(1, "[BotBuilder] replay %s never started\n", nextJob.entry.filename.c_str());
 			BotRecorder::Abort();
 			++g_status.skipped;
@@ -3013,10 +3140,15 @@ void OnFrame()
 			LOG(1, "[BotBuilder] main menu -> replay theater\n");
 		}
 		g_status.message = L("Opening the replay theater...");
-		if (WaitedLongerThan(kNavigateTimeoutMs) && !SceneRunning(kSceneReplayTheater) && !ReplaySim::InReplay())
+		const bool loading = GameBusyLoading() || ReplaySim::InReplay();
+		if (WaitedLongerThan(WaitLimit(g_navigateLimitMs, loading)) && !SceneRunning(kSceneReplayTheater) && !ReplaySim::InReplay())
 		{
+			LOG(1, "[BotBuilder] gave up getting to the replay theater: scene %d step %d lock %d request %d, %d frames\n",
+				g_gameVals.pGameState ? *g_gameVals.pGameState : -1, EngineInt(OFFSET_Engine_SceneStep),
+				EngineInt(OFFSET_Engine_TransitionLock), EngineInt(OFFSET_Engine_SceneRequest), g_waitFrames);
 			std::string why;
-			Finish(Stage_Failed, CanStartHere(why) ? L("The replay theater did not open.") : L("Left the menus during the build: ") + why + ".");
+			Finish(Stage_Failed, loading && !g_legacyWaits ? L("The game took too long to load (over 5 minutes).")
+				: CanStartHere(why) ? L("The replay theater did not open.") : L("Left the menus during the build: ") + why + ".");
 		}
 		return;
 	}

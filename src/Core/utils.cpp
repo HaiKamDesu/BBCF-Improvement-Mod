@@ -292,14 +292,23 @@ std::string FormatText(const char* message, ...)
 {
 	if (!message) { return std::string(""); }
 
-	char buf[1000];
+	// Sized to the text: this used to vsprintf into a 1000-byte stack buffer, and callers
+	// format peer-sent song titles, Steam names and file paths through it.
 	va_list args;
 	va_start(args, message);
-
-	vsprintf(buf, message, args);
+	va_list sizing;
+	va_copy(sizing, args);
+	const int required = std::vsnprintf(nullptr, 0, message, sizing);
+	va_end(sizing);
+	std::string out;
+	if (required > 0)
+	{
+		out.resize(static_cast<size_t>(required) + 1);
+		std::vsnprintf(&out[0], out.size(), message, args);
+		out.resize(static_cast<size_t>(required));
+	}
 	va_end(args);
-
-	return std::string(buf);
+	return out;
 }
 
 

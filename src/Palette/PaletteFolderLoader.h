@@ -5,9 +5,6 @@
 #include <string>
 #include <vector>
 
-// In-game colour slots per character, the range palettes.ini uses as its keys.
-#define PALETTE_SLOT_COUNT 24
-
 // palettes.ini's per-character slot assignments, read off disk with the palettes because it
 // costs 134ms on a large install (1080 GetPrivateProfileString calls) and that is too much to
 // spend on the render thread when someone presses Reload mid-match.

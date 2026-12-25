@@ -66,9 +66,9 @@ bool Read(const std::string& path, std::vector<unsigned char>& out, std::string*
 	HANDLE hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
 		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (hFile == INVALID_HANDLE_VALUE) {
-		char buf[320];
-		sprintf_s(buf, "Could not open '%s' (error %lu)", path.c_str(), GetLastError());
-		return fail(buf);
+		// The path is the user's (song folders): built to its length, not into a fixed buffer.
+		const unsigned long error = GetLastError();
+		return fail("Could not open '" + path + "' (error " + std::to_string(error) + ")");
 	}
 
 	const DWORD size = GetFileSize(hFile, NULL);

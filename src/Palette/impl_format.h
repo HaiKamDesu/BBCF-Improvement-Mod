@@ -25,6 +25,16 @@ struct IMPL_info_t
 	bool hasBloom = false;
 };
 
+// The three names are NUL-terminated by every writer, but a .cfpl on disk and the info packet a
+// peer sends are taken as raw bytes: end each field inside its array, so no reader runs on into
+// the next field (or past the struct) looking for the end.
+inline void TerminatePalInfoStrings(IMPL_info_t& info)
+{
+	info.palName[IMPL_PALNAME_LENGTH - 1] = '\0';
+	info.creator[IMPL_CREATOR_LENGTH - 1] = '\0';
+	info.desc[IMPL_DESC_LENGTH - 1] = '\0';
+}
+
 struct IMPL_data_t
 {
 	IMPL_info_t palInfo = {};

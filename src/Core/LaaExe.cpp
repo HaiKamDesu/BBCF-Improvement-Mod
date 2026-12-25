@@ -3,6 +3,7 @@
 #include "LaaExeFlag.h"
 #include "LargeAddressAware.h"
 #include "NvidiaProfileMirror.h"
+#include "RuntimePlatform.h"
 #include "Settings.h"
 #include "logger.h"
 #include "utils.h"
@@ -62,7 +63,8 @@ namespace
 	}
 
 	// LargeAddressSpace from settings.ini, read directly: in DllMain the mod's settings are not
-	// loaded yet. enum: -1 = ask, 0 = off, 1 = on (same order as SettingsIniWindow's options).
+	// loaded yet. enum: -1 = not chosen (on by default, see ApplyDefault), 0 = off, 1 = on (same
+	// order as SettingsIniWindow's options).
 	int ReadSettingDirect()
 	{
 		return static_cast<int>(GetPrivateProfileIntW(L"Settings", L"LargeAddressSpace", -1, GameFile(L"settings.ini").c_str()));
@@ -77,6 +79,32 @@ namespace
 	{
 		BOOL wow64 = FALSE;
 		return IsWow64Process(GetCurrentProcess(), &wow64) && wow64;
+	}
+
+	// 4 GB mode is on by default since 9.0.1: the mod grew past what the game's 2 GB holds
+	// comfortably. A player who never chose (LargeAddressSpace missing or -1: a new install, or
+	// 9.0 with the question left unanswered) gets 1 here, so the start that reads it flags
+	// BBCF.exe and restarts once, exactly like a player who said yes. A choice already made (0 or
+	// 1, including the 0 a failed 4 GB start leaves behind) is never touched.
+	//
+	// Under Wine/Proton nothing changes: Proton already gives the game 4 GB without the flag, and
+	// on plain Wine 4 GB mode keeps asking in-game (with its untested-there warning) as before.
+	int ApplyDefault(int setting)
+	{
+		if (setting != -1 || IsWineOrProton())
+			return setting;
+		// A new install has no settings.ini yet: lay down the full template first, or the one key
+		// written below would become the whole file and the template would never be written.
+		if (GetFileAttributesW(GameFile(L"settings.ini").c_str()) == INVALID_FILE_ATTRIBUTES)
+			Settings::writeEmbeddedConfigFiles();
+		WriteSettingDirect(1);
+		if (ReadSettingDirect() != 1)
+		{
+			LaaLog("4 GB mode is on by default, but settings.ini could not be written; staying as it is.");
+			return setting;
+		}
+		LaaLog("4 GB mode was never chosen: on by default, LargeAddressSpace set to 1.");
+		return 1;
 	}
 
 	bool IsWorker()
@@ -375,7 +403,7 @@ namespace LaaExe
 		if (!Is64BitWindows())
 			return false;
 
-		int setting = ReadSettingDirect();
+		int setting = ApplyDefault(ReadSettingDirect());
 		if (LargeAddressAware::IsProcessLargeAddressAware())
 		{
 			if (setting == 1 && GetFileAttributesW(BootMarker().c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -389,8 +417,8 @@ namespace LaaExe
 			DeleteFileW(BootMarker().c_str());
 			if (setting == 0)
 			{
-				// Turned off in the Settings (or by the check above). -1 with a flagged exe means
-				// it was flagged outside the mod: left alone.
+				// Turned off in the Settings (or by the check above). -1 with a flagged exe (only
+				// under Wine, see ApplyDefault) means it was flagged outside the mod: left alone.
 				if (SetExeFlag(false) && RestartFromDllMain("4 GB mode turned off"))
 				{
 					g_restarting = true;
@@ -464,7 +492,10 @@ namespace LaaExe
 
 	bool ShouldAsk()
 	{
-		return Settings::settingsIni.largeAddressSpace == -1 && !LargeAddressAware::HasLargeAddressSpace() && Is64BitWindows();
+		// Only under plain Wine: everywhere else a missing choice became 1 in OnProcessAttach
+		// (ApplyDefault), and Proton already gives the game 4 GB.
+		return Settings::settingsIni.largeAddressSpace == -1 && !LargeAddressAware::HasLargeAddressSpace() && Is64BitWindows() &&
+			IsWineOrProton();
 	}
 
 	bool AcceptAndRestart(std::string& error)

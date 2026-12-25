@@ -189,6 +189,7 @@ private:
 	BotRef m_dataBot;                   // the bot whose training replays are shown
 	BotRef m_trainAfter;                // (unused: BotPipeline carries every bot through its steps)
 	BotRef m_pipelineAsked;             // the bot the "training tools?" question was last asked for by its steps
+	bool m_trainAskToolsOnly = false;   // that question came from the page's "..." menu: the tools alone, no bot
 	bool m_trainAskForPipeline = false; // that question is for a bot's steps (install only; the steps carry on)
 	void DrawPipelineCard();
 	void DrawJobCard(bool floating);
@@ -206,6 +207,8 @@ private:
 	bool m_databaseClosedForJob = false, m_reopenDatabase = false;   // BotPipeline startedMs of the last job that popped its window up
 	std::string m_currentFolder;        // the folder shown ("" = top level)
 	std::string m_dataNotice;           // a short message on the page ("Finish it" could not start...)
+	std::string m_retryError;           // why "Try again" on the job card could not start (shown on the card)
+	unsigned long long m_retryErrorFor = 0; // the job it is about
 	std::vector<std::string> m_folders; // every folder, "A/B" paths (BBCF_IM\ReplayAI\Folders.txt)
 	bool m_foldersRead = false;
 	char m_folderName[64] = {};         // the name box of the new / rename folder window
@@ -255,6 +258,12 @@ private:
 	void DrawMoveMenu(const BotEntry& b);
 	void DrawWizard();
 	void DrawRuntimeCard();
+	// The Ghost Bots page's card for a loaded bot (bot 0 or the second bot of bot against bot):
+	// ready / playing, and its health in plain sentences (BotRuntime::GetHealth).
+	void DrawBotHealthCard(int bot);
+	void DrawHealthLines(int bot);
+	bool m_healthDetails = false;          // the "Details" of an all-good bot, opened
+	float m_healthCardHeight[2] = {};      // the card's text column, last frame (the picture is as tall)
 	void DrawTrainerCard();
 	void DrawTrainConsent();
 	// Training: the bot the "download the training tools?" question is about (-1 = not asking)

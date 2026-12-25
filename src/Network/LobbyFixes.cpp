@@ -3,6 +3,7 @@
 #include "LobbyTrace.h"
 #include "RankedListConnectionFilter.h"
 
+#include "Core/Localization.h"
 #include "Core/Settings.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
@@ -513,16 +514,24 @@ namespace LobbyFixes
 				const uint16_t reason = *reinterpret_cast<const uint16_t*>(b + 6);
 				const char* name = g_interfaces.pSteamFriendsWrapper
 					? g_interfaces.pSteamFriendsWrapper->GetFriendPersonaName(CSteamID(remote)) : nullptr;
-				if (!name || !*name)
-					name = "The host";
+				const std::string hostName = name && *name ? std::string(name) : L("The host");
+				// In ranked search the game joins hosts by itself, so "Could not join" read as if the
+				// player had tried to join a room (LetLightDie 12-21): there it says the host was
+				// skipped and the search goes on.
+				const char* const base = GetBbcfBaseAdress();
+				const bool rankedSearch = base && *(base + 0x8F7758) != 0;   // as ScrWindow's ranked check
 				if (g_notificationBar && reason >= 2 && reason <= 4)
 				{
-					g_notificationBar->AddNotification("Could not join: %s's game says its room is full. If their room "
-						"showed a free slot, their game is stuck holding a player who left; try someone else.", name);
+					g_notificationBar->AddNotification(rankedSearch
+						? L("Ranked: skipped %s, their game says its room is full. Still searching.").c_str()
+						: L("Could not join: %s's game says its room is full. If their room showed a free slot, their game is stuck holding a player who left; try someone else.").c_str(),
+						hostName.c_str());
 				}
 				else if (g_notificationBar && reason == 1)
 				{
-					g_notificationBar->AddNotification("Could not join: %s is no longer hosting.", name);
+					g_notificationBar->AddNotification(rankedSearch
+						? L("Ranked: skipped %s, who is no longer hosting. Still searching.").c_str()
+						: L("Could not join: %s is no longer hosting.").c_str(), hostName.c_str());
 				}
 			}
 			return false;

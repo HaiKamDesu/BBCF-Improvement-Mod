@@ -244,7 +244,7 @@ namespace {
                "; Jukebox knows what part of a song's volume is in its file. Safe to delete.\n";
         for (const auto& kv : g_bakeRooms) {
             char room[32];
-            sprintf_s(room, "%.3f", kv.second.roomDb);
+            _snprintf_s(room, _TRUNCATE, "%.3f", kv.second.roomDb);
             out << room << '\t' << kv.second.size << '\t' << kv.second.time << '\t' << kv.first << '\n';
         }
     }
@@ -947,9 +947,9 @@ static bool WritePiecesAtomically(const std::vector<FilePiece>& pieces,
     HANDLE hOut = CreateFileA(tmpPath.c_str(), GENERIC_WRITE, 0, NULL,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hOut == INVALID_HANDLE_VALUE) {
-        char buf[320];
-        sprintf_s(buf, "Could not create '%s' (error %lu)", tmpPath.c_str(), GetLastError());
-        if (errorOut) *errorOut = buf;
+        // The path is the user's (a long Unicode one overflowed a fixed buffer): sized to fit.
+        const DWORD error = GetLastError();
+        if (errorOut) *errorOut = FormatText("Could not create '%s' (error %lu)", tmpPath.c_str(), error);
         return false;
     }
     static const unsigned char kZeros[16] = {};
@@ -980,9 +980,8 @@ static bool WritePiecesAtomically(const std::vector<FilePiece>& pieces,
     if (!MoveFileExA(tmpPath.c_str(), outPacPath.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
         DeleteFileA(tmpPath.c_str());
-        char buf[320];
-        sprintf_s(buf, "Could not move '%s' into place (error %lu)", tmpPath.c_str(), GetLastError());
-        if (errorOut) *errorOut = buf;
+        const DWORD error = GetLastError();
+        if (errorOut) *errorOut = FormatText("Could not move '%s' into place (error %lu)", tmpPath.c_str(), error);
         return false;
     }
     return true;

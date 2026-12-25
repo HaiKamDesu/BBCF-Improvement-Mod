@@ -437,7 +437,7 @@ namespace
 				if (const CdArt::Layer* main = d.mode == CdArt::Mode_Custom ? d.MainImage() : nullptr)
 				{
 					char fit[64];
-					sprintf_s(fit, "%.3f|%.3f|%.3f", (std::max)(1.0f, std::fabs(main->t.sx)), main->t.x, main->t.y);
+					_snprintf_s(fit, _TRUNCATE, "%.3f|%.3f|%.3f", (std::max)(1.0f, std::fabs(main->t.sx)), main->t.x, main->t.y);
 					f << "Picture=" << kv.first << "|" << main->image << "|" << fit << "\n";
 				}
 				f << "Art=" << kv.first << "|" << d.Serialize() << "\n";
@@ -2224,6 +2224,9 @@ void Update()
 	// Music sharing online; songs received join the shelf.
 	MusicShare::Update();
 	RegisterTestCommands();   // after MusicShare's: "jukebox.everymatch" is redefined here
+	// The coming match's first song, for the game's match loader (after music sharing's update:
+	// the decider's opening song as last heard of).
+	mm.PublishMatchOpener();
 	{
 		static int s_shared = -1;
 		if (MusicShare::Revision() != s_shared)
@@ -2609,7 +2612,7 @@ bool Export(const std::string& path, FileScope scope, int playlist, const std::s
 		if (const CdArt::Layer* main = d.mode == CdArt::Mode_Custom ? d.MainImage() : nullptr)
 		{
 			char fit[64];
-			sprintf_s(fit, "|%.3f|%.3f|%.3f", (std::max)(1.0f, std::fabs(main->t.sx)), main->t.x, main->t.y);
+			_snprintf_s(fit, _TRUNCATE, "|%.3f|%.3f|%.3f", (std::max)(1.0f, std::fabs(main->t.sx)), main->t.x, main->t.y);
 			m.Add("Pictures", r, main->image + fit);
 		}
 		m.Add("Art", r, d.Serialize());
@@ -2624,7 +2627,7 @@ bool Export(const std::string& path, FileScope scope, int playlist, const std::s
 		const std::string r = refFor(c.key);
 		if (r.empty() || !leveled.insert(r).second) continue;
 		char v[32];
-		sprintf_s(v, "%.2f", db);
+		_snprintf_s(v, _TRUNCATE, "%.2f", db);
 		m.Add("Volumes", r, v);
 	}
 	// The names the user gave the CDs in the file (the game's songs too).
@@ -3233,7 +3236,7 @@ namespace
 			const float db = (float)std::atof(text.c_str());
 			if (ref.rfind("pkg:", 0) != 0 || text.empty() || db == 0.0f || volumes.count(ref)) return;
 			char v[32];
-			sprintf_s(v, "%.2f", db);
+			_snprintf_s(v, _TRUNCATE, "%.2f", db);
 			volumes[ref] = v;
 		};
 		BgmReplacementManager& brm = BgmReplacementManager::GetInstance();
@@ -4048,6 +4051,31 @@ namespace
 			for (const auto& kv : g_applied)
 				LOG(1, "[TestLink] entry %d plays %s at %+.1f dB (state %d)\n", kv.first, kv.second.c_str(), brm.GetGainDb(kv.first), (int)brm.GetState(kv.first));
 		});
+		// "jukebox.atend <playlist index> loop|repeatlast": what the playlist does after its last song.
+		TestLink::RegisterCommand("jukebox.atend", [](const std::string& a) {
+			const std::vector<std::string> w = Split(a, ' ');
+			if (w.size() != 2) return;
+			const int index = std::atoi(w[0].c_str());
+			if (index < 0 || index >= (int)g_playlists.size()) return;
+			SetAtEnd(index, w[1] == "repeatlast" ? AtEnd::Stop : AtEnd::Loop);
+			LOG(1, "[TestLink] playlist %d (%s) at its end: %s\n", index, g_playlists[index].name.c_str(), w[1].c_str());
+		});
+		// "jukebox.playsfor <ost key> <key>|<key>|...": a playlist "Plays for (test)" of these, in
+		// order, looping, set to play in place of that game song; "jukebox.playsfor <ost key>" alone
+		// takes it off again.
+		TestLink::RegisterCommand("jukebox.playsfor", [](const std::string& a) {
+			const size_t sp = a.find(' ');
+			const std::string ost = a.substr(0, sp);
+			int index = -1;
+			for (size_t i = 0; i < g_playlists.size(); ++i) if (g_playlists[i].name == "Plays for (test)") index = (int)i;
+			if (sp == std::string::npos) { if (index >= 0) SetPlaysFor(index, ost, false); return; }
+			if (index < 0) index = AddPlaylist("Plays for (test)");
+			g_playlists[index].items.clear();
+			for (const std::string& k : Split(a.substr(sp + 1), '|')) InsertItem(index, -1, k);
+			SetOrder(index, Order::InOrder);
+			SetPlaysFor(index, ost, true);
+			LOG(1, "[TestLink] playlist %d (%s) plays for %s: %d song(s)\n", index, g_playlists[index].name.c_str(), ost.c_str(), (int)g_playlists[index].items.size());
+		});
 		// "jukebox.setevery <playlist index | -1>"
 		TestLink::RegisterCommand("jukebox.setevery", [](const std::string& a) { SetEveryMatchPlaylist(std::atoi(a.c_str())); });
 		// "jukebox.importauto <path> [add|replace]": read it and apply the defaults (no window).
@@ -4082,7 +4110,7 @@ namespace
 		});
 		TestLink::RegisterCommand("jukebox.importevery", [](const std::string& a) { if (ImportPlan* p = CurrentImport()) { p->everyMatch = a != "0"; ImportChanged(); } });
 		TestLink::RegisterCommand("jukebox.importlooks", [](const std::string& a) { if (ImportPlan* p = CurrentImport()) { p->theirLooks = a != "0"; ImportChanged(); } });
-		TestLink::RegisterCommand("jukebox.importapply", [](const std::string&) { LOG(1, "[TestLink] importapply: %s\n", ApplyImport() ? "started" : "refused"); });
+		TestLink::RegisterCommand("jukebox.importapply", [](const std::string&) { const bool started = ApplyImport(); LOG(1, "[TestLink] importapply: %s\n", started ? "started" : "refused"); });
 		TestLink::RegisterCommand("jukebox.importclose", [](const std::string&) { CloseImport(); });
 		// "jukebox.backups": listed in the log; "jukebox.restore <file|latest> [keep]" (keep: the songs it brought stay).
 		TestLink::RegisterCommand("jukebox.backups", [](const std::string&) {

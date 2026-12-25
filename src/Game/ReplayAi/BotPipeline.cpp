@@ -6,6 +6,7 @@
 #include "BotTiming.h"
 #include "BotTrainer.h"
 
+#include "Core/Automation.h"
 #include "Core/Localization.h"
 #include "Core/logger.h"
 
@@ -281,6 +282,51 @@ bool Finish(uint64_t steamId, int character, std::string& whyNot)
 	if (from == Step_Done)
 		return true;
 	return Begin(steamId, character, from, false, whyNot);
+}
+
+bool Retry(uint64_t steamId, int character, std::string& whyNot)
+{
+	Status last;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		last = g_last;
+	}
+	const BotBuilder::Status b = BotBuilder::GetStatus();
+	// The recording stopped short. Finish alone carried on with what it had recorded, and with
+	// nothing recorded refused ("it has no recordings: make it again") in a notice the build
+	// window does not show: "Try again" did nothing (Vega, 2026-12-24). The same request
+	// again records what is missing: replays already recorded or rejected are skipped
+	// (BotRecorder::AlreadyTried).
+	if (!last.finished && last.step == Step_Record && (last.errorSteam ? last.errorSteam : last.steamId) == steamId &&
+		(last.errorSteam ? last.errorCharacter : last.character) == character &&
+		b.request.steamId == steamId && b.request.character == character && b.request.replayCount > 0)
+	{
+		const bool nothing = FirstMissing(steamId, character, false) == Step_Record;
+		const int asked = last.newReplays > 0 ? last.newReplays : b.request.replayCount;
+		const int left = asked - (std::max)(0, b.recorded);
+		// Every matchup at once counts per opponent, not in all: only from scratch.
+		if (left > 0 && (nothing || b.request.perOpponent.empty()))
+		{
+			BotBuilder::Request request = b.request;
+			if (request.perOpponent.empty())
+				request.replayCount = nothing ? asked : left;
+			{
+				std::lock_guard<std::mutex> lock(g_mutex);
+				if (g_status.active)
+				{
+					whyNot = L("a bot is being made right now");
+					return false;
+				}
+			}
+			if (!BotBuilder::Start(request, whyNot))
+				return false;
+			FollowBuild(steamId, character);
+			LOG(1, "[BotPipeline] %llu_%d: try again records %d replays (%d of %d recorded before it stopped)\n",
+				(unsigned long long)steamId, character, request.replayCount, (std::max)(0, b.recorded), asked);
+			return true;
+		}
+	}
+	return Finish(steamId, character, whyNot);
 }
 
 bool Rescore(uint64_t steamId, int character, std::string& whyNot)
@@ -654,6 +700,10 @@ void Tick()
 		if (TrainerStep(BotTrainer::Job_ScoreWrite, failed))
 		{
 			g_status.stepSeconds[Step_Score] = (GetTickCount64() - g_status.stepStartedMs) / 1000.0;
+			// The exam's raw rows (large) only feed the scorecard just written; a rescore plays the
+			// exam again and writes them anew. Kept under automation: the bench tools re-read them.
+			if (!Automation::Enabled())
+				DeleteFileW((BotTrainer::PlanPath(g_status.steamId, g_status.character) + L".out.csv").c_str());
 			if (g_status.rescoreOnly)
 				Done("rescored");
 			else if (g_alongsideDone)

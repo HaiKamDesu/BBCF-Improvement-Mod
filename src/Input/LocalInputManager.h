@@ -70,11 +70,13 @@ namespace LocalInput
 		void Shutdown();
 		bool IsActive() const { return m_active; }
 
-		// Polls devices. The game hook calls this from each controller's per-tick builder
-		// (lowest latency), passing a bit unique to that controller; the overlay calls it
-		// with fromGameHook = false so the UI stays live when the game is not ticking
-		// controllers. Cheap when called again within the same game tick.
+		// Polls devices. The game calls this from its input task (kGameInputTaskBit), where
+		// vanilla polls its own devices, and from each controller's per-tick builder, passing
+		// a bit unique to that controller; the overlay calls it with fromGameHook = false so
+		// the UI stays live when the game is not ticking controllers. Cheap when called again
+		// within the same game tick.
 		void Tick(bool fromGameHook, uint32_t controllerBit = 0);
+		static constexpr uint32_t kGameInputTaskBit = 0x80000000u;
 
 		void OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 		// Whether keyboards currently reach the game as far as the focus messages say:
@@ -84,6 +86,9 @@ namespace LocalInput
 		// The merged game-button word for a side, directions SOCD-cleaned: the menu set or the
 		// battle set of each device's Button Settings.
 		uint32_t PlayerWord(Side side, bool battle) const;
+		// What the game's keyboard menu controller gets: Player 1 keyboards' menu set while
+		// the game's text box is open, otherwise nothing (keyboards arrive through a player).
+		uint32_t KeyboardMenuWord() const;
 		bool PlayerHasDevice(Side side) const;
 
 		// ---- UI ----

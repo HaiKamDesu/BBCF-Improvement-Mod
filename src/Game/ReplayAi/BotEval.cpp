@@ -1146,7 +1146,10 @@ bool Open(const std::wstring& planPath, const Plan& plan, std::string& error)
 		if (t.first == "explain" && t.second > 0)
 			g_tickLog = true;
 	for (const auto& t : plan.tunables)
-		LOG(1, "[BotEval] set %s = %g%s\n", t.first.c_str(), t.second, BotRuntime::SetTunable(t.first, t.second) ? "" : " (no such setting)");
+	{
+		const bool known = BotRuntime::SetTunable(t.first, t.second);   // outside LOG: it skips its arguments with logs off
+		LOG(1, "[BotEval] set %s = %g%s\n", t.first.c_str(), t.second, known ? "" : " (no such setting)");
+	}
 	if (plan.branch > 0)
 		BotRuntime::SetTunable("pickLog", 1);   // the options of every combo decision (the branch log)
 	fprintf(g_out, "job,file,window,kind,round,frame,bot,self_action,opp_action,self_hp,opp_hp,self_x,opp_x,self_y,opp_y,"

@@ -59,5 +59,9 @@ InputState GetLastAppliedBattleInput(uint32_t playerIndex);
 // user that their inputs will be played back.
 bool IsBattleInputHookInstalled();
 
+// Frames the input delay (TrainingInputDelay) held the human side(s) back by on the last
+// battle frame; 0 when it did not apply (wrong mode, switch off, frozen, 0 frames).
+int GetBattleInputDelayFrames();
+
 uint16_t GetLastObservedBattleInputPacked(uint32_t playerIndex);
 uint16_t GetLastAppliedBattleInputPacked(uint32_t playerIndex);

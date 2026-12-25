@@ -1,4 +1,6 @@
 #include "MatchState.h"
+#include "Palette/PaletteSlots.h"
+#include "Network/ResultUpload.h"
 #include "Game/ReplayAi/BotBuilder.h"
 
 #include "Audio/MusicManager.h"
@@ -101,6 +103,9 @@ void MatchState::OnMatchInit()
 			DesyncDiagnostics::NoteMatchInitRole(spectator, spectator ? -1 : (int)thisPlayerMatchPlayerIndex);
 		}
 
+		// Online, an extra colour slot reaches the battle clamped to colour 1; only then may
+		// palettes.ini use the colour the player picked before that clamp.
+		PaletteSlots::BeginMatch(roomFunctional);
 		g_interfaces.pPaletteManager->LoadPaletteSettingsFile();
 		g_interfaces.pPaletteManager->OnMatchInit(g_interfaces.player1, g_interfaces.player2, applyIniP1, applyIniP2);
 	}
@@ -243,6 +248,7 @@ void MatchState::OnUpdate()
 	LOG(7, "MatchState::OnUpdate\n");
 
 	NetworkStallDiagnostics::OnUpdate();
+	ResultUpload::Tick();
 
 	if (WindowManager::GetInstance().IsInitialized())
 	{

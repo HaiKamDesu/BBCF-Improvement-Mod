@@ -62,7 +62,8 @@ namespace ModUninstall
 
 		// Before the game closes: the driver settings are edited through nvapi.dll, which the
 		// updater does not load. Only an entry a version before 9.0 made for its 4 GB copy.
-		LOG(0, "[Uninstall] NVIDIA: %s\n", NvidiaProfileMirror::Remove());
+		const char* const nvidia = NvidiaProfileMirror::Remove();   // outside LOG: it skips its arguments with logs off
+		LOG(0, "[Uninstall] NVIDIA: %s\n", nvidia);
 
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};

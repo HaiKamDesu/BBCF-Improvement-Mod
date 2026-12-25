@@ -440,7 +440,7 @@ Versus, both human: the battle Leave already counted the win and filled the resu
 
 ## Verified in-game (2026-11-11, automation teleports)
 
-`bbcfctl run test-teleports` and `test-teleports-extra` (bbcf-agentctl), DebugDeploy:
+`bbcfctl run test-teleports` and `test-teleports-extra`, DebugDeploy:
 - Every request target reaches its scene: main menu (0x1B), replay theater (0x1A), training and
   versus CSS from the menu and from each other, tutorial menu (0x1C), story select (0x18), and the
   main menu back from a CSS, a teleported training match and a teleported versus match.
@@ -455,7 +455,7 @@ Versus, both human: the battle Leave already counted the win and filled the resu
 ## Verified in-game: offline after-match (2026-11-12)
 
 `src/Core/OfflineMode.cpp`, settings OfflineAfterMatch / OfflineSkipIntros / OfflineSkipRoundEnd
-(bbcf-agentctl `test-rematch`, `test-after-css`; rounds ended by time-out with `setround`):
+(bbcfctl `test-rematch`, `test-after-css`; rounds ended by time-out with `setround`):
 - The battle vtable 0x0094FC64 slot 6 (`SCENE_CBattle_Leave`, thiscall, plain `ret`) is wrapped;
   after it, in mode 5, `+0x110` 0x10 (Winner) -> 0xF (rematch, after `Resume_SaveKind3(0xE)`) or
   6 (CSS, both `+0x5E4 = 0`), `engine+0x104 &= ~1`, and `MatchState::OnMatchRematch` (the mod's

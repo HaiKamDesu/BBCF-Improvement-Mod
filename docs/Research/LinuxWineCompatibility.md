@@ -450,7 +450,7 @@ Ordered by value per hour, not by difficulty.
 Everything above was Wine without the game. This section is the game, modded, under the real
 Linux Steam client and Proton, on a test distro on the dev PC (WSL2 "BBCFLinux", Ubuntu 24.04,
 Steam for Linux logged in, game files seeded from the Windows install and verified by Steam).
-Tooling: `bbcf-agentctl/linux/bbcflx` (outside the repo); every run's DEBUG.txt, Proton log,
+Tooling: `bbcfctl/linux/bbcflx` (outside the repo); every run's DEBUG.txt, Proton log,
 settings.ini and screenshot is under `D:\Temp\linuxtest\`. Runs launch several game copies at
 once, each with its own Proton prefix restored from a snapshot and its own hard-linked game
 folder, through the same Steam Linux Runtime entry point and environment Steam uses (checked
@@ -558,7 +558,7 @@ Why the GPU rows above failed, and what makes one work:
   `usr-mtree.txt.gz` (the container's `/usr` is rebuilt from that manifest every start, so a plain
   symlink in `files/` is not enough), and preload `libd3d12core.so:libd3d12.so` (pressure-vessel
   rewrites `LD_LIBRARY_PATH` but imports `LD_PRELOAD` paths). Inside the container `wflinfo` then
-  reports `D3D12 (NVIDIA GeForce RTX 3050)`, GL 4.6. `bbcf-agentctl/linux/setup/slr_wsl_link.sh`
+  reports `D3D12 (NVIDIA GeForce RTX 3050)`, GL 4.6. `bbcfctl/linux/setup/slr_wsl_link.sh`
   applies it to every installed runtime; a runtime update undoes it.
 - **32-bit needs new WoW64.** `libd3d12` exists only as 64-bit, so the game must run with
   `PROTON_USE_WOW64=1` (its GL then goes through the 64-bit Unix side). A 32-bit D3D9 test program
@@ -587,7 +587,7 @@ Why the GPU rows above failed, and what makes one work:
 
 ### 13.9 Controllers, measured (2026-12-20, round 2)
 
-Virtual pads through uinput (`bbcf-agentctl/linux/vpad.py`, real names and VID/PIDs), Proton 11,
+Virtual pads through uinput (`bbcfctl/linux/vpad.py`, real names and VID/PIDs), Proton 11,
 Steam-launched, release/9-0 a141407:
 
 | | Xbox 360 045E:028E | DualShock 4 054C:09CC | DualSense 054C:0CE6 | generic 0079:0011 |

@@ -1025,6 +1025,29 @@ static constexpr uintptr_t ADDR_MessageQueueHolder       = 0x00075300;
 static constexpr uintptr_t ADDR_MessageQueuePost         = 0x000769C0;
 static constexpr uintptr_t ADDR_NetSessionInfo           = 0x000B9700;
 static constexpr uintptr_t ADDR_NetSessionReady          = 0x002C4330;
+// ---- Async result upload (src/Network/ResultUpload.cpp, docs/Decompilation/ResultUpload.md) ----
+// FUN_004A2740 Profile_SealWithSaveTime - thiscall(blob): +0x08 = 0x10001, +0x0C/+0x10 save time, seal
+static constexpr uintptr_t ADDR_ProfileSealWithSaveTime  = 0x000A2740;
+// FUN_00407940 - zero-initialises the 0xCC-byte request id block, thiscall(block), plain ret
+static constexpr uintptr_t ADDR_UploadRequestInit        = 0x00007940;
+// FUN_0049A470 NetData_CopyOwnId - thiscall(netMgr, block), ret 4
+static constexpr uintptr_t ADDR_NetDataCopyOwnId         = 0x0009A470;
+// FUN_004B9210 Transfer_SubmitUpload - thiscall(transfer, user, block, buffer, size, 0), ret 0x14.
+// The CUMSTask keeps the BUFFER POINTER (worker+0x90) and reads it on its own thread for every try.
+static constexpr uintptr_t ADDR_TransferSubmitUpload     = 0x000B9210;
+// FUN_004A0DC0 Profile_ApplyDisconnectPenalty - fastcall(blob): +0xC0 -= catalog+0x20008C
+static constexpr uintptr_t ADDR_ProfileApplyDisconnectPenalty = 0x000A0DC0;
+// DAT_00A29E30 AASTEAM_CUserManagedStorage*; +4 = the CUMSTask worker (+0x1C done, +0x1D busy,
+// +0x90 upload buffer, +0x94 download handle, +0xC0 bit0 error / bit1 run finished)
+static constexpr uintptr_t ADDR_UserManagedStorage       = 0x00629E30;
+// MatchCtx_PostMatchTick state 7: `call OwnProfileUploadPoll` (E8 A1 06 01 00); esi = ctx,
+// ctx+0x10 = frames left of 3000
+static constexpr uintptr_t ADDR_PostMatchUploadPollCall  = 0x000A868A;
+// Return addresses of the game's calls to UploadOwnProfile (which caller asked)
+static constexpr uintptr_t RET_UploadOwnProfile_PostMatch = 0x000A8652; // MatchCtx_PostMatchTick state 7
+static constexpr uintptr_t RET_UploadOwnProfile_Ranked37  = 0x000AF754; // NetTask_Ranked state 0x37
+static constexpr uintptr_t RET_UploadOwnProfile_4AAAD0    = 0x000AB30B;
+static constexpr uintptr_t RET_UploadOwnProfile_4B01B0    = 0x000B0441;
 // DAT_00CF77A8 - TUS latch: nonzero skips every profile upload and D-Code read
 static constexpr uintptr_t ADDR_TusLatch                 = 0x008F77A8;
 // DAT_00A5A054 - work manager result (mgr+4): 7 read ok, 8 write ok, 9 no data, 0xB error
@@ -1260,6 +1283,26 @@ static constexpr uintptr_t OFFSET_TexList_LastUploadedSub    = 0x40;
 // (FUN_0049A2F0, msg 0x13 on the room authority) and Room_AssembleMatchFromMembers (FUN_004989E0).
 static constexpr uintptr_t ADDR_MirrorColourWrapImm_Record   = 0x0009A31A; // VA 0x0049A31A
 static constexpr uintptr_t ADDR_MirrorColourWrapImm_Room     = 0x000995F1; // VA 0x004995F1
+// More colour slots (src/Palette/PaletteSlots.cpp, Palettes.md "More colour slots"). The same
+// immediates Geo's "Increase Palette Limit" exe patch changes, plus two battle hook sites.
+static constexpr uintptr_t ADDR_CssColourCursorUpWrap        = 0x0020CB76; // VA 0x0060CB76 cmp eax,17h (83 F8 17): last colour before wrapping to 0
+static constexpr uintptr_t ADDR_CssColourCursorDownWrap      = 0x0020CC2B; // VA 0x0060CC2B mov [esi+edi*4+0A14h],17h: 0 - 1 wraps to this
+static constexpr uintptr_t ADDR_CssDotBakeColourCount        = 0x0021116E; // VA 0x0061116E push 18h: bake container capacity (one sub per colour)
+static constexpr uintptr_t ADDR_CssDotBakeLoopEnd            = 0x002111FD; // VA 0x006111FD cmp edi,0C0h: pac entry index (colour*8) loop end
+static constexpr uintptr_t ADDR_ColourUnlockPast24           = 0x000B9C7C; // VA 0x004B9C7C xor eax,eax: FUN_004B9A00 "colour >= 24 is locked"
+static constexpr uintptr_t ADDR_PaletteContainerAddEntry     = 0x001B6420; // FUN_005B6420 thiscall(owner, name, hpal, 1) ret 0xC
+static constexpr uintptr_t ADDR_FpacGetEntryName             = 0x00057A50; // FUN_00457A50 thiscall(reader, index) ret 4
+static constexpr uintptr_t ADDR_LoadCharRes_AfterPalLoop     = 0x00167F83; // VA 0x00567F83 lea ecx,[ebp-2E4h]: after the pal.pac AddEntry loop; edi = owner, [ebp-2DCh] = reader
+static constexpr uintptr_t ADDR_DescApply_ClampP1Colour      = 0x0029DEE5; // VA 0x0069DEE5 cmp [eax+8],18h / jb: Desc_ApplyToLiveSlots clamp, eax = P1 slot block, ebx = desc
+static constexpr uintptr_t ADDR_DescApply_ClampP1Skip        = 0x0029DEFB; // VA 0x0069DEFB the jb's target (colour kept)
+// Room_SendCharSelect (FUN_0049DD90) stdcall(side, char, colour, option, ...) ret 0x2C: every msg 0x13
+// "char select" (player room / lobby confirm 0x0060D930 / 0x0060DDF0, ranked state 0x33 and rematch
+// 0x004AF1A0) goes out through it. Entry `55 8B EC 83 EC 18`; [esp+4] side, [esp+0Ch] colour (byte).
+static constexpr uintptr_t ADDR_RoomSendCharSelect           = 0x0009DD90;
+static constexpr uintptr_t OFFSET_Desc_ColourP1              = 0x3C4;
+static constexpr uintptr_t OFFSET_Desc_ColourP2              = 0x430;
+static constexpr uintptr_t OFFSET_Engine_GameMode            = 0x108;      // 0x0B = replay theater (Desc_ApplyToLiveSlots' own test)
+static constexpr uintptr_t OFFSET_Container_SubCapacity      = 0x8;        // FUN_00411FB0 sets it; FUN_00412050 refuses past it
 static constexpr uintptr_t ADDR_ResourceRegistryGet          = 0x0000E6B0; // FUN_0040E6B0
 static constexpr uintptr_t ADDR_EntityReserveCustomPalette   = 0x00191BC0; // FUN_00591BC0(this, bool)
 static constexpr uintptr_t ADDR_EntityRefreshCustomPalette   = 0x001787E0; // FUN_005787E0(this)

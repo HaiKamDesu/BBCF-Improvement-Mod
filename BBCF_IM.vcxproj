@@ -35,6 +35,7 @@
     <ClCompile Include="src\Overlay\Window\MusicListStyle.cpp" />
     <ClCompile Include="src\Audio\AudioDecode.cpp" />
     <ClCompile Include="src\Audio\AudioDeviceLossFix.cpp" />
+    <ClCompile Include="src\Audio\AudioTimingDiag.cpp" />
     <ClCompile Include="src\Audio\ReplayGain.cpp" />
     <ClCompile Include="src\Audio\MiniaudioImpl.cpp" />
     <ClCompile Include="depends\miniz\miniz.c" />
@@ -136,6 +137,9 @@
     <ClCompile Include="src\Game\HatRenderer.cpp" />
     <ClCompile Include="src\Game\HatPlacements.cpp" />
     <ClCompile Include="src\Game\GlyphAtlasGuard.cpp" />
+    <ClCompile Include="src\Game\NetColourBadgeGuard.cpp" />
+    <ClCompile Include="src\Game\CaretTextGuard.cpp" />
+    <ClCompile Include="src\Game\LongNameCopyGuard.cpp" />
     <ClCompile Include="src\Game\DesyncDiagnostics.cpp" />
     <ClCompile Include="src\Game\NetworkStallDiagnostics.cpp" />
     <ClCompile Include="src\Game\SpectatorSyncDiagnostics.cpp" />
@@ -171,6 +175,7 @@
     <ClCompile Include="src\Network\LobbyAvatarSource.cpp" />
     <ClCompile Include="src\Network\ProfileBlobSeal.cpp" />
     <ClCompile Include="src\Network\ProfileSync.cpp" />
+    <ClCompile Include="src\Network\ResultUpload.cpp" />
     <ClCompile Include="src\Network\SignInRetry.cpp" />
     <ClCompile Include="src\Core\SaveDataSafety.cpp" />
     <ClCompile Include="src\Core\ModCleanup.cpp" />
@@ -198,6 +203,7 @@
     <ClCompile Include="src\Game\ReplayAi\TickProfiler.cpp" />
     <ClCompile Include="src\Game\ReplayAi\ReplayDb.cpp" />
     <ClCompile Include="src\Game\ReplayAi\HttpFetch.cpp" />
+    <ClCompile Include="src\Game\ReplayAi\ConnectionTest.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotRecorder.cpp">
       <!-- the bot decides every tick: unoptimized it made bot-against-bot tests and exams in the
            dev build 2-3x slower than the release build (2026-11-23) -->
@@ -243,6 +249,7 @@
     <ClCompile Include="src\Core\OfflineMode.cpp" />
     <ClCompile Include="src\Network\ConnectionBadgeMs.cpp" />
     <ClCompile Include="src\Network\LobbyFixes.cpp" />
+    <ClCompile Include="src\Network\RoomCreationMemory.cpp" />
     <ClCompile Include="src\Network\LobbyTrace.cpp" />
     <ClCompile Include="src\Network\RoomManager.cpp" />
     <ClCompile Include="src\Network\TestLink.cpp" />
@@ -341,6 +348,7 @@
     <ClCompile Include="src\Palette\PaletteCache.cpp" />
     <ClCompile Include="src\Palette\PaletteFolderLoader.cpp" />
     <ClCompile Include="src\Palette\CharSelectPalettes.cpp" />
+    <ClCompile Include="src\Palette\PaletteSlots.cpp" />
     <ClCompile Include="src\Palette\PaletteSheet.cpp" />
     <ClCompile Include="src\Palette\PaletteThumbnails.cpp" />
     <ClCompile Include="src\Palette\NativePalettes.cpp" />
@@ -484,6 +492,9 @@
     <ClInclude Include="src\Game\HatRenderer.h" />
     <ClInclude Include="src\Game\HatPlacements.h" />
     <ClInclude Include="src\Game\GlyphAtlasGuard.h" />
+    <ClInclude Include="src\Game\NetColourBadgeGuard.h" />
+    <ClInclude Include="src\Game\CaretTextGuard.h" />
+    <ClInclude Include="src\Game\LongNameCopyGuard.h" />
     <ClInclude Include="src\Game\DesyncDiagnostics.h" />
     <ClInclude Include="src\Game\NetworkStallDiagnostics.h" />
     <ClInclude Include="src\Game\SpectatorSyncDiagnostics.h" />
@@ -526,6 +537,7 @@
     <ClInclude Include="src\Network\LobbyAvatarSource.h" />
     <ClInclude Include="src\Network\ProfileBlobSeal.h" />
     <ClInclude Include="src\Network\ProfileSync.h" />
+    <ClInclude Include="src\Network\ResultUpload.h" />
     <ClInclude Include="src\Network\SignInRetry.h" />
     <ClInclude Include="src\Core\SaveDataSafety.h" />
     <ClInclude Include="src\Core\ModCleanup.h" />
@@ -547,6 +559,7 @@
     <ClInclude Include="src\Game\ReplayAi\ReplaySim.h" />
     <ClInclude Include="src\Game\ReplayAi\TickProfiler.h" />
     <ClInclude Include="src\Game\ReplayAi\ReplayDb.h" />
+    <ClInclude Include="src\Game\ReplayAi\ConnectionTest.h" />
     <ClInclude Include="src\Game\ReplayAi\BotRecorder.h" />
     <ClInclude Include="src\Game\ReplayAi\BotBuilder.h" />
     <ClInclude Include="src\Game\ReplayAi\BotRuntime.h" />
@@ -575,6 +588,7 @@
     <ClInclude Include="src\Core\OfflineMode.h" />
     <ClInclude Include="src\Network\ConnectionBadgeMs.h" />
     <ClInclude Include="src\Network\LobbyFixes.h" />
+    <ClInclude Include="src\Network\RoomCreationMemory.h" />
     <ClInclude Include="src\Network\LobbyTrace.h" />
     <ClInclude Include="src\Network\RoomManager.h" />
     <ClInclude Include="src\Network\TestLink.h" />
@@ -647,6 +661,7 @@
     <ClInclude Include="src\Palette\PaletteCache.h" />
     <ClInclude Include="src\Palette\PaletteFolderLoader.h" />
     <ClInclude Include="src\Palette\CharSelectPalettes.h" />
+    <ClInclude Include="src\Palette\PaletteSlots.h" />
     <ClInclude Include="src\Palette\PaletteSheet.h" />
     <ClInclude Include="src\Palette\PaletteThumbnails.h" />
     <ClInclude Include="src\Palette\NativePalettes.h" />
@@ -683,6 +698,7 @@
     <ClInclude Include="src\Overlay\Window\MusicListStyle.h" />
     <ClInclude Include="src\Audio\AudioDecode.h" />
     <ClInclude Include="src\Audio\AudioDeviceLossFix.h" />
+    <ClInclude Include="src\Audio\AudioTimingDiag.h" />
     <ClInclude Include="src\Audio\ReplayGain.h" />
     <ClInclude Include="src\Overlay\Window\JukeboxWindow.h" />
     <ClInclude Include="src\Overlay\Window\JukeboxCdComposer.h" />

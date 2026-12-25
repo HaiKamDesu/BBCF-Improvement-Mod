@@ -227,7 +227,7 @@ private:
     std::vector<uint16_t> m_liveRecordingFrames;
     std::vector<uint16_t> m_liveRecordingOpponentFrames;
     bool m_p2KeyboardOverrideWasEnabled = false;
-    bool m_frameHistoryOpenedByTas = false;
+    bool m_frameHistoryForcedByTas = false;
     SnapshotApparatus* m_snapshotOwner = nullptr;
 
     // Logical slot 0 of the reserved range holds the base state; 1..N hold keyframes.
@@ -284,7 +284,8 @@ private:
     size_t m_commandCursor = 0;
     bool m_autoLoadAfterPlayback = false;
     bool m_playbackUiHidden = false;
-    bool m_frameHistoryWasOpenBeforePlayback = false;
+    int m_frameHistoryForcedBeforePlayback = kFrameHistoryNothingSaved;
+    static constexpr int kFrameHistoryNothingSaved = -2; // StartPlayback did not get as far
     std::string m_p1Text = "5";
     std::string m_p2Text = "5";
     std::string m_error;

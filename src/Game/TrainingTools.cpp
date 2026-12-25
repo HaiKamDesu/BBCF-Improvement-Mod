@@ -1,6 +1,7 @@
 #include "TrainingTools.h"
 
 #include "Core/Automation.h"
+#include "Core/Settings.h"
 #include "Core/logger.h"
 #include "Core/utils.h"
 
@@ -83,10 +84,46 @@ void SetEnabled(bool on)
 		return;
 	g_enabled = on;
 	LOG(1, "[TrainingTools] training tools %s\n", on ? "ON" : "off");
+	// Only the player's own flips are remembered: TrackGameMode's switch-off on leaving training
+	// does not come through here.
+	if (Settings::settingsIni.trainingToolsRememberSwitch && Settings::settingsIni.trainingToolsSwitchLastOn != on)
+	{
+		Settings::settingsIni.trainingToolsSwitchLastOn = on;
+		Settings::changeSetting("TrainingToolsSwitchLastOn", on ? "1" : "0");
+	}
+}
+
+bool RememberSwitch()
+{
+	return Settings::settingsIni.trainingToolsRememberSwitch;
+}
+
+void SetRememberSwitch(bool remember)
+{
+	if (remember == Settings::settingsIni.trainingToolsRememberSwitch)
+		return;
+	Settings::settingsIni.trainingToolsRememberSwitch = remember;
+	Settings::changeSetting("TrainingToolsRememberSwitch", remember ? "1" : "0");
+	// Turned on: what the switch is right now is what the next visit starts with.
+	if (remember && Settings::settingsIni.trainingToolsSwitchLastOn != g_enabled)
+	{
+		Settings::settingsIni.trainingToolsSwitchLastOn = g_enabled;
+		Settings::changeSetting("TrainingToolsSwitchLastOn", g_enabled ? "1" : "0");
+	}
+	LOG(1, "[TrainingTools] remember the switch: %s\n", remember ? "on" : "off");
 }
 
 void TrackGameMode(bool inTraining)
 {
+	static bool wasInTraining = false;
+	if (inTraining && !wasInTraining && Settings::settingsIni.trainingToolsRememberSwitch
+		&& Settings::settingsIni.trainingToolsSwitchLastOn && !g_enabled)
+	{
+		// Entering training with the switch remembered on: it starts the way it was left.
+		g_enabled = true;
+		LOG(1, "[TrainingTools] training tools ON: remembered from last time\n");
+	}
+	wasInTraining = inTraining;
 	if (!inTraining && g_enabled)
 	{
 		g_enabled = false;

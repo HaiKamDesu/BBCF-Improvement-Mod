@@ -170,6 +170,14 @@ namespace MainMenu
 				Settings::changeSetting("ShowPlayerRoomListFilterWindow", show ? "1" : "0");
 			}
 			Anchor(Online_RoomSettings);
+			bool remember = Settings::settingsIni.rememberRoomSettings;
+			if (LabUi::OptionSwitch("##remember_room_settings", &remember, L("Remember room settings").c_str(), L("new rooms start like your last one").c_str(),
+					L("Create room starts with the options of the last room you created (rematches, slots, private slots, rounds, timer and the rest) instead of the game's defaults, even after a restart. It only fills in the menu; you still confirm it, so other players see nothing you could not have picked yourself.").c_str(),
+					100.0f * LabUi::Em()))
+			{
+				Settings::settingsIni.rememberRoomSettings = remember;
+				Settings::changeSetting("RememberRoomSettings", remember ? "1" : "0");
+			}
 			if (ScrWindow* scr = WindowManager::GetInstance().GetWindowContainer()->GetWindow<ScrWindow>(WindowType_Scr))
 				scr->DrawRoomSettingsBody();
 			LabUi::EndCard();

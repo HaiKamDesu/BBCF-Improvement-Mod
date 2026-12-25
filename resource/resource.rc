@@ -57,3 +57,4 @@
 "stage_downbb.png" RCDATA "stages\\stage_downbb.png"
 "stage_test1.png" RCDATA "stages\\stage_test1.png"
 "stage_test2.png" RCDATA "stages\\stage_test2.png"
+"stage_base.png" RCDATA "stages\\stage_base.png"

@@ -106,7 +106,7 @@ act on.
 ### Everything else
 - **Any keyboard or controller on either side** — automatic detection, per-device button settings, and separate keyboards for P1 and P2
 - **Rebindable hotkeys**, on keyboard or controller
-- **4 GB mode** — runs the game with 4 GB of memory instead of 2, which stops the out-of-memory crashes of long sessions (the game asks once)
+- **4 GB mode** — runs the game with 4 GB of memory instead of 2, which stops the out-of-memory crashes of long sessions (on by default: the first start turns it on and restarts the game once; it can be turned off in Settings)
 - **Clear cache** — frees up space by deleting old logs, crash reports, update backups and other leftovers
 - **Switchable overlay language** (English/Spanish, extendable — see [`docs/localization.md`](docs/localization.md))
 - **Automatic updates**, and a one-click **uninstall**
@@ -189,7 +189,7 @@ Configurations are `Debug`, `Release`, and the `DebugDeploy` / `ReleaseDeploy` v
 
 UI strings live in `resource/localization/Localization.csv` and are compiled into the DLL by a build step; see [`docs/localization.md`](docs/localization.md) to add a language.
 
-Contributors: start with [`AGENTS.md`](AGENTS.md) and [`docs/AI_REPO_MAP.md`](docs/AI_REPO_MAP.md), which map the codebase far better than this file can.
+Contributors: the design notes and investigations live in [`docs/`](docs/); [`docs/Decompilation/`](docs/Decompilation/README.md) maps the game's own code subsystem by subsystem.
 
 ---
 

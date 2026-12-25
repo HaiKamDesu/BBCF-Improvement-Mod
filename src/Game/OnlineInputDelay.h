@@ -22,8 +22,8 @@
 	Why a byte and not a hook: there is nothing to intercept. The value is a constant the
 	game pushes, it is read once at session creation, and changing it needs no trampoline,
 	no prologue patch and no branch-target analysis. A signature scan was also deliberately
-	not used - placeHooks_bbcf already costs over a second of brute-force scanning at boot
-	(see docs/AI_REPO_MAP.md), and this does not need to add to it. The fixed offset is
+	not used - placeHooks_bbcf already costs over a second of brute-force scanning at boot,
+	and this does not need to add to it. The fixed offset is
 	guarded by its surrounding bytes instead: if a game update moves this, the guard fails,
 	the feature turns itself off and says so in the log rather than corrupting code.
 

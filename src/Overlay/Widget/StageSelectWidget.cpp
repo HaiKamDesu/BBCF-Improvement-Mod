@@ -141,6 +141,7 @@ namespace
 		if (c == "h_downbb") return L("Downtown with different lantern and neon animation. Unused.");
 		if (c == "h_test1") return L("An early build of Hidden Field, in daylight with candles, from the game's test stages.");
 		if (c == "h_test2") return L("An unfinished globe-shaped arena from the game's test stages. Never used.");
+		if (c == "h_base") return L("The game's developer stage: a plain grid with old placeholder art (data/BG/cmn/bg_base.pac). Reskins of that file show up here.");
 		return std::string();
 	}
 

@@ -82,7 +82,7 @@ Interpretation:
   - serialized load success logs + playback start logs + no crash over repeated runs.
 - Needs deeper engine RE if repeated crashes occur inside GGPO load despite valid sizes/slots/pointers and safe allocation path.
 
-## 9) Handoff note for future agents
+## 9) Handoff notes
 - Do not trust old assumptions about live slot reuse.
 - Use this file + latest `BBCF_IM/DEBUG.txt` first before adding new behavior.
 - Prefer proving exact failing boundary with logs before changing semantics.

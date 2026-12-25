@@ -1,7 +1,6 @@
 #pragma once
 #include "Palette/impl_format.h"
 
-#define MAX_PAL_INDEX 23
 #define TOTAL_PALETTE_FILES 8
 
 extern char* palFileNames[TOTAL_PALETTE_FILES];

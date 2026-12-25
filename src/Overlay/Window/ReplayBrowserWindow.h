@@ -47,6 +47,11 @@ private:
 
 	void DrawHeader();
 	void DrawPages();
+	// "Test connection" (next to Open the website): the result dialog of ConnectionTest.
+	void DrawConnectionTest();
+	bool m_connTestOpen = false;
+	std::string m_connTestNotice;   // "Copied", for a moment
+	double m_connTestNoticeUntil = 0;
 	void ShowReplays(const ReplayStatsView::ReplayQuery& query);
 	// Ghost Bots > Create > From a replay search: this window's own filters and list, Watch off,
 	// and a panel to make the bot from everything the search finds.
@@ -65,11 +70,12 @@ private:
 	void DrawFilters();
 	// The More filters panel (its draft); true when Apply was pressed.
 	bool DrawMoreFilters(bool database, bool serverFilters, bool matchSettings, bool moreSettings);
+	void ApplyDraft();
 	void DrawList();
 	void DrawFooter(const ReplayLibrary::Listing& listing);
 	void DrawRow(const ReplayLibrary::Item& item, bool flipped, int index, float width);
 	void Refilter(const ReplayLibrary::Listing& listing);
-	void StartSearch();
+	ReplayLibrary::DbQuery BuildDbQuery() const;
 
 	// Opens on the online database (when the build has it), showing its newest replays as
 	// the website does.
@@ -80,6 +86,7 @@ private:
 	char m_playerB[64] = "";     // the opponent
 	int m_playerList = 0;        // the list of people is open for: 1 the player box, 2 the opponent box, 0 neither
 	bool m_searchPending = false; // a pick changed the filters: search the database as soon as it takes a search
+	bool m_databaseStale = false; // the filters changed on another tab: search the database when its tab is shown
 	uint64_t m_steamA = 0, m_steamB = 0;   // a player chosen from the list (their Steam ID), 0 = filter by the typed name
 	char m_charAText[40] = "", m_charBText[40] = "";   // what is typed in the character boxes
 	int m_winner = 0;             // 0 anyone, 1 the left side, 2 the right side
@@ -88,6 +95,9 @@ private:
 	// default there). Read it through SortShown: another source falls back to 0 without losing the choice.
 	int m_sort = 4;
 	int SortShown() const;
+	// The name a player box filters by and names its side with: what is typed, or the chosen
+	// person's name. The database takes names of 2 letters or more, so one letter there is none.
+	std::string SideName(const char* text, uint64_t steam) const;
 	char m_dateFrom[16] = "", m_dateTo[16] = "";   // "YYYY-MM-DD", empty = open
 	// The database's own filters (version 2 servers with match_settings / replay_filters 2), -1 = any
 	int m_stage = -1;             // stage id (the replay header's)

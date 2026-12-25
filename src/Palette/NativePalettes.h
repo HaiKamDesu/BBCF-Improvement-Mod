@@ -12,9 +12,13 @@
 // maps onto IMPL_data_t file for file, with no conversion.
 namespace NativePalettes
 {
-	// Colours the character select screen offers; the pac carries two more that it never
-	// shows, and they are left out on purpose.
-	const int kColorCount = 24;
+	// Colours the pac carries: 26, two more than the game's character select shows.
+	const int kPacColorCount = 26;
+
+	// Game colours to offer: the 24 character select shows, or, with more colour slots
+	// (PaletteSlots), the pac's 26, since character select then shows those two as well.
+	// Colours past the pac have no game palette at all.
+	int ColorCount();
 
 	// Fills `out` with colour `colorIndex` (0-based, so 5 is "Color 06") of the character.
 	// palInfo is cleared. Returns false and a user-facing message on failure.

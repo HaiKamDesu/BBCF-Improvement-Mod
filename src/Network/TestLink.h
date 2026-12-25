@@ -49,6 +49,15 @@ namespace TestLink
 	bool Read(void* dest, uint32_t capacity, uint32_t* size, uint64_t* from, int channel);
 	int QueuedBytes(uint64_t to);
 
+	// The test room (2026-12-24, RoomManager's "room.*" commands): the mod's room handshake runs
+	// between the copies over channel 0, which the game itself would read. While RoomChannel is
+	// on, channel 0 from test peers is kept from the game and read with ReadRoom instead.
+	void SetRoomChannel(bool on);
+	bool ReadRoom(void* dest, uint32_t capacity, uint32_t* size, uint64_t* from);
+	// False while a "room.blackout" holds this copy's link down: what GetP2PSessionState reports
+	// as m_bConnectionActive (and m_bConnecting set), as for a Steam session that is still connecting.
+	bool SessionUp(uint64_t to);
+
 	// Every frame (sends what is due, receives what arrived). Safe to call more than once a frame.
 	void Pump();
 

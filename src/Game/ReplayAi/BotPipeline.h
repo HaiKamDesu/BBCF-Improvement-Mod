@@ -67,6 +67,9 @@ namespace BotPipeline
 	// Runs every step a bot is missing (from its files), or only its test and scorecard.
 	bool Finish(uint64_t steamId, int character, std::string& whyNot);
 	bool Rescore(uint64_t steamId, int character, std::string& whyNot);
+	// "Try again" on a job that stopped: a recording that stopped short records the replays
+	// still missing (with the same request), anything later carries on as Finish does.
+	bool Retry(uint64_t steamId, int character, std::string& whyNot);
 	// Trains and tests it again from scratch (after its replays changed, or by choice).
 	bool Retrain(uint64_t steamId, int character, std::string& whyNot);
 	// A build of this bot was just started: carry on with the rest when it ends.

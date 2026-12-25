@@ -42,6 +42,11 @@ bool FrameHistoryWindow::WantsMouseCursor() const
 
 void FrameHistoryWindow::Update()
 {
+	// Shown while "Show frame bar" is on, read every frame: the F1 page, the Settings window
+	// and the close button below all write the setting, and none has to reach this window.
+	// A forced state (SetForced, the TAS editor) wins over the setting while it lasts.
+	m_windowOpen = m_forced >= 0 ? m_forced == 1 : Settings::settingsIni.frameHistoryEnabled;
+
 	// The trigger markers need the timing model running whether or not anything is armed,
 	// which it only does while someone asks.
 	UnlimitedPlaybackManager::Instance().SetTimingEventsWanted(m_windowOpen && isFrameHistoryEnabledInCurrentState());
@@ -52,14 +57,18 @@ void FrameHistoryWindow::Update()
 		return;
 	}
 
-	// Frame advantage and gaps (the old Frame advantage window's numbers), worked out here
-	// whether or not that window is open. Safe to run twice a frame: it acts once per game frame.
-	if (Settings::settingsIni.frameHistoryShowAdvantage)
+	// Frame advantage and gaps, shown at the bar's right end while the bar is on (the Frame
+	// advantage window takes them otherwise). Safe to run twice a frame: it acts once per game frame.
+	if (Settings::settingsIni.frameDataShowAdvantage || Settings::settingsIni.frameDataShowGaps)
 		computeFramedataInteractions();
 
+	// Read straight from the saved settings every frame: the F1 page and the Settings window
+	// both write them, and a copy kept here used to need a restart to follow the latter.
 	if (!g_interfaces.player1.IsCharDataNullPtr() &&
 		!g_interfaces.player2.IsCharDataNullPtr() && hasWorldTimeMoved()) {
-		history.updateHistory(resetting, countEmptyFrames, maxHistoryFrames);
+		history.updateHistory(Settings::settingsIni.frameHistoryAutoReset,
+			Settings::settingsIni.frameHistoryIdleFramesToStop,
+			Settings::settingsIni.frameHistoryCountEmptyFrames, maxHistoryFrames);
 	}
 
 	BeforeDraw();
@@ -73,19 +82,37 @@ void FrameHistoryWindow::Update()
 		float min_inner_h = 3.f * pad + 2.f * block_h;
 		// label col ~22px, at least 1 frame col, X button ~20px
 		float min_inner_w = 22.f + (width + spacing) + 20.f;
-		ImGui::SetNextWindowSizeConstraints(
-			ImVec2(min_inner_w + style.WindowPadding.x * 2.f, min_inner_h + style.WindowPadding.y * 2.f),
-			ImVec2(FLT_MAX, FLT_MAX));
+		const ImVec2 minSize(min_inner_w + style.WindowPadding.x * 2.f, min_inner_h + style.WindowPadding.y * 2.f);
+		ImGui::SetNextWindowSizeConstraints(minSize, ImVec2(FLT_MAX, FLT_MAX));
+
+		// Where it opens the first time (menus.ini keeps wherever it is moved to after that),
+		// so nobody has to arrange it (Karren 12-23): Kam's own placement, a wide strip along
+		// the bottom of a 1920x1080 window at 155,1009 1620x74, as fractions of the game window
+		// so it lands in the same spot at any resolution. Taller box sizes than his need more
+		// height: the strip then grows upwards from the bottom edge instead of off screen.
+		const ImVec2 display = ImGui::GetIO().DisplaySize;
+		const float w = (std::max)(minSize.x, display.x * (1620.0f / 1920.0f));
+		const float h = (std::max)(minSize.y, display.y * (74.0f / 1080.0f));
+		const float x = display.x * (155.0f / 1920.0f);
+		const float y = (std::min)(display.y * (1009.0f / 1080.0f), display.y - h);
+		ImGui::SetNextWindowPos(ImVec2(x, (std::max)(0.0f, y)), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
 	}
 
 	ImGui::Begin("##FrameHistory", nullptr, m_windowFlags);
 	Draw();
 	ImGui::End();
 
-	// Close requested via the in-window X button
-	if (!m_windowOpen) {
-		Settings::settingsIni.frameHistoryEnabled = false;
-		Settings::changeSetting("FrameHistoryEnabled", "0");
+	// Close requested via the in-window X button: the whole readout goes, advantage and gaps
+	// with the bar (as the bar's close always did), rather than leaving them to pop up in the
+	// small Frame advantage window.
+	// While forced shown, the X only hides it for as long as the force lasts; the setting stays.
+	if (!m_windowOpen)
+	{
+		if (m_forced >= 0)
+			m_forced = 0;
+		else
+			SetFrameDataShown(false, false, false);
 	}
 
 	AfterDraw();
@@ -110,14 +137,13 @@ void FrameHistoryWindow::Draw()
 	const float avail_w = ImGui::GetContentRegionAvail().x;
 	const float avail_h = ImGui::GetContentRegionAvail().y;
 
-	// Advantage and gaps: a narrow column at the right end (two short lines per player, in the
-	// player's own two-row block), so the bar never gets taller (Kam 2026-12-15).
-	// Gap only appears once "Stagger hits too" is ticked; otherwise the column holds Adv alone
-	// and is only as wide as that (Kam 2026-12-18).
-	const bool showAdv = Settings::settingsIni.frameHistoryShowAdvantage;
-	const bool showGap = showAdv && idleActionToggles.ukemiStaggerHit;
-	const float stats_w = !showAdv ? 0.f
-		: ImGui::CalcTextSize(showGap ? "Adv -88  Gap 88" : "Adv -88").x + 16.f;
+	// Advantage and gaps: a narrow column at the right end (one short line per player, in the
+	// player's own two-row block), so the bar never gets taller (Kam 2026-12-15). Each is its
+	// own checkbox in the Frame data section; the column is only as wide as what is shown.
+	const bool showAdv = Settings::settingsIni.frameDataShowAdvantage;
+	const bool showGap = Settings::settingsIni.frameDataShowGaps;
+	const float stats_w = !(showAdv || showGap) ? 0.f
+		: ImGui::CalcTextSize(showAdv && showGap ? "Adv -88  Gap 88" : showAdv ? "Adv -88" : "Gap 88").x + 16.f;
 
 	// Bars area: content minus label column, the advantage column and X button column
 	const float bars_w = avail_w - label_w - stats_w - btn_size - btn_margin * 2.f;
@@ -162,12 +188,12 @@ void FrameHistoryWindow::Draw()
 	}
 
 	// --- Advantage and gaps column ---
-	if (showAdv)
+	if (showAdv || showGap)
 	{
 		const float sx = content_start.x + avail_w - btn_size - btn_margin * 2.f - stats_w + 6.f;
 		const float lh = ImGui::GetTextLineHeight();
 		const int adv = playersInteraction.frameAdvantageToDisplay;
-		// One line per player, in the middle of its block: "Adv +3" (and "Gap 2" with stagger hits on).
+		// One line per player, in the middle of its block: "Adv +3", "Gap 2", or both.
 		auto part = [&](float x, float y, const char* tag, const std::string& value, ImU32 col, const char* tip) {
 			const float tagW = ImGui::CalcTextSize(tag).x + 4.f;
 			const float w = tagW + ImGui::CalcTextSize("-88").x;
@@ -183,13 +209,17 @@ void FrameHistoryWindow::Draw()
 		{
 			const float by = pl == 0 ? p1_y : p2_y;
 			const float y = by + (block_h - lh) * 0.5f;
-			const int a = pl == 0 ? adv : -adv;
-			const std::string av = a > 0 ? "+" + std::to_string(a) : std::to_string(a);
-			const float w = part(sx, y, "Adv", av, a > 0 ? IM_COL32(110, 220, 120, 255) : a < 0 ? IM_COL32(235, 95, 95, 255) : IM_COL32(230, 230, 230, 255), advTip);
+			float x = sx;
+			if (showAdv)
+			{
+				const int a = pl == 0 ? adv : -adv;
+				const std::string av = a > 0 ? "+" + std::to_string(a) : std::to_string(a);
+				x += part(x, y, "Adv", av, a > 0 ? IM_COL32(110, 220, 120, 255) : a < 0 ? IM_COL32(235, 95, 95, 255) : IM_COL32(230, 230, 230, 255), advTip) + 8.f;
+			}
 			if (!showGap)
 				continue;
 			const int gap = pl == 0 ? playersInteraction.p1GapDisplay : playersInteraction.p2GapDisplay;
-			part(sx + w + 8.f, y, "Gap", gap >= 0 ? std::to_string(gap) : std::string("-"), IM_COL32(230, 230, 230, 255), gapTip);
+			part(x, y, "Gap", gap >= 0 ? std::to_string(gap) : std::string("-"), IM_COL32(230, 230, 230, 255), gapTip);
 		}
 	}
 

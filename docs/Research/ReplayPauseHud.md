@@ -105,7 +105,7 @@ to decide, and patching only code whose meaning is known, is the rule that came 
 
 ## Verifying it
 
-The `bbcf-agentctl` harness drives this end to end without a human:
+The `bbcfctl` test harness drives this end to end without a human:
 
 ```
 bbcfctl run boot main-menu replay-theater first-replay pause-shots

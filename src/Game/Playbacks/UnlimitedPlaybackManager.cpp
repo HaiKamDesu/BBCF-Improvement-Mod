@@ -549,6 +549,8 @@ void UnlimitedPlaybackManager::RunPreTick() {
 //   dev.input <side 0|1> <step>...  queue battle inputs on one side: "6:120 5:2 6BC:3" = hold
 //                                    6 for 120 game frames, neutral 2, 6+B+C 3. The side is
 //                                    let go once the queue runs out.
+//   dev.timestop begin|end|stop      run Izanami's time-stop script commands on P1 (the effect
+//                                    phases 2/3, 4 -> 1, 5 that move the training counter).
 //   dev.topt <TRI_name> <value>      set a vanilla training-menu item through the game's own
 //                                    setter (TRI_ThrowReject 1 = the dummy techs every throw;
 //                                    it only does with TRI_CounterHit 0, see FUN_006CD070).
@@ -586,6 +588,14 @@ namespace TrainingTestCommands {
             std::string tok;
             while (in >> tok) { int f = 1; uint16_t p = ParseToken(tok, &f); g_queue[side].push_back({ p, (std::max)(1, f) }); }
             LOG(1, "[TestCmd] dev.input: %u steps queued on side %d\n", (unsigned)g_queue[side].size(), side);
+        });
+        TestLink::RegisterCommand("dev.timestop", [](const std::string& args) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(GetBbcfBaseAdress());
+            void* obj = g_interfaces.player1.GetData();
+            typedef void(__fastcall* CmdFn)(void*);
+            uintptr_t rva = args == "begin" ? ADDR_TimestopEffect_Begin : args == "end" ? ADDR_TimestopEffect_End : ADDR_TimestopEffect_Stop;
+            LOG(1, "[TestCmd] dev.timestop %s obj=%p\n", args.c_str(), obj);
+            if (obj) reinterpret_cast<CmdFn>(base + rva)(obj);
         });
         TestLink::RegisterCommand("dev.topt", [](const std::string& args) {
             char name[32] = {}; int value = 0;
@@ -3966,7 +3976,7 @@ int UnlimitedPlaybackManager::PredictStateFrames(const CharData* dummy, const ch
         return -1;
     }
     char key[64];
-    sprintf_s(key, sizeof(key), "%d:%s", dummy->charIndex, stateName);
+    _snprintf_s(key, sizeof(key), _TRUNCATE, "%d:%s", dummy->charIndex, stateName);
     const auto learned = m_learnedStateFrames.find(key);
     const TimedState* ts = FindTimedState(stateName);
     if (ts && ts->rule == Rule_ThrowReject) {
@@ -4168,7 +4178,7 @@ void UnlimitedPlaybackManager::UpdateTriggerTiming(int currentFrame) {
                 && dummy->hitstun == 0 && dummy->blockstun == 0
                 && action.find("CmnAct") != 0;
             char key[64];
-            sprintf_s(key, sizeof(key), "%d:%s", dummy->charIndex, leftState.c_str());
+            _snprintf_s(key, sizeof(key), _TRUNCATE, "%d:%s", dummy->charIndex, leftState.c_str());
             LOG(1, "[UP][TIMING] left %s after its frame %d into %s on game frame %d%s\n",
                 leftState.c_str(), leftAfter, action.c_str(), currentFrame,
                 intoMove ? " (a move)" : (intoNeutral ? " (neutral)" : ""));

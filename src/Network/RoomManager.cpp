@@ -6,7 +6,9 @@
 #include "Network/OnlinePaletteManager.h"
 #include "Core/logger.h"
 #include "Game/gamestates.h"
+#include "Network/TestLink.h"
 
+#include <algorithm>
 #include <cstddef>
 
 
@@ -42,14 +44,31 @@ void RoomManager::SendAnnounce()
 // these too (the announce is the only mod packet they ever see, see SendAnnounce), so it stays small.
 static constexpr int kMaxExtraAnnounces = 3;
 static constexpr unsigned long long kFirstAnnounceDelayMs = 1500;   // their own announce / ack goes first
+// Once those are used up, an opponent of this match still unknown at match start gets one more each
+// match, up to this many per room: the quick ones all fall in the first ~14 s, and a link that was
+// not up yet then (a Steam session still connecting, or one that failed and was made again later)
+// left the pair blind for the whole room (graves, 2026-12-24). Opponents only, never spectators or
+// members in other matches, so a vanilla room member sees at most these few extra 24-byte packets.
+static constexpr int kMaxMatchAnnounces = 5;
+// Our acknowledge asking for theirs, sent again while theirs has not come (3 s, then 6, 12, 24 s).
+static constexpr int kMaxAckRetries = 4;
 
-void RoomManager::SendAnnounceTo(uint64_t steamId, int memberIndex, const char* why)
+void RoomManager::SendAnnounceTo(uint64_t steamId, int memberIndex, const char* why, bool matchStart)
 {
 	Discovery& d = m_discovery[memberIndex];
-	++d.sent;
-	d.nextMs = GetTickCount64() + (2000ull << d.sent);   // 4 s, 8 s, 16 s after this one
-	LOG(1, "[RoomDiscovery] announce to %s (%llu, member %d): %s (extra announce %d of %d)\n",
-		GetPlayerSteamName(steamId), (unsigned long long)steamId, memberIndex, why, d.sent, kMaxExtraAnnounces);
+	if (matchStart && d.sent >= kMaxExtraAnnounces)
+	{
+		++d.matchSent;
+		LOG(1, "[RoomDiscovery] announce to %s (%llu, member %d): %s (match-start announce %d of %d)\n",
+			GetPlayerSteamName(steamId), (unsigned long long)steamId, memberIndex, why, d.matchSent, kMaxMatchAnnounces);
+	}
+	else
+	{
+		++d.sent;
+		d.nextMs = GetTickCount64() + (2000ull << d.sent);   // 4 s, 8 s, 16 s after this one
+		LOG(1, "[RoomDiscovery] announce to %s (%llu, member %d): %s (extra announce %d of %d)\n",
+			GetPlayerSteamName(steamId), (unsigned long long)steamId, memberIndex, why, d.sent, kMaxExtraAnnounces);
+	}
 	Packet packet = Packet(NULL, NULL, PacketType_IMID_Announce, GetThisPlayerRoomMemberIndex());
 	CSteamID dest(steamId);
 	m_pNetworkManager->SendPacket(&dest, &packet);
@@ -131,6 +150,7 @@ void RoomManager::ApplyPendingFeatures()
 
 void RoomManager::OnUpdate()
 {
+	TestRoomTick();
 	if (!IsRoomFunctional())
 		return;
 	ApplyPendingFeatures();
@@ -153,8 +173,39 @@ void RoomManager::OnUpdate()
 			d.nextMs = now + kFirstAnnounceDelayMs;
 			continue;
 		}
+		if (d.ackWanted)
+		{
+			IMPlayer known;
+			if (!FindIMPlayer(entry->steamId, &known) || known.versionKnown)
+			{
+				d.ackWanted = false;
+			}
+			else if (now >= d.ackNextMs && d.ackSent < kMaxAckRetries)
+			{
+				++d.ackSent;
+				d.ackNextMs = now + (3000ull << d.ackSent);
+				LOG(1, "[RoomDiscovery] acknowledge to %s (%llu, member %d) again: they announced, our answer got no reply (%d of %d)\n",
+					GetPlayerSteamName(entry->steamId), (unsigned long long)entry->steamId, i, d.ackSent, kMaxAckRetries);
+				SendAcknowledgeTo(CSteamID(entry->steamId), true);
+			}
+		}
 		if (d.sent >= kMaxExtraAnnounces || now < d.nextMs || FindIMPlayer(entry->steamId, nullptr))
 			continue;
+		// Steam still connecting to them: what is sent now waits on that attempt, and is lost with
+		// it if it fails. Hold the try (not used up) until the session is up. No session at all
+		// (never opened, or failed and gone) sends as before, which opens one.
+		P2PSessionState_t session = {};
+		if (m_pNetworkManager->GetSessionState(entry->steamId, &session) && session.m_bConnecting)
+		{
+			if (!d.waitLogged)
+			{
+				d.waitLogged = true;
+				LOG(1, "[RoomDiscovery] %s (%llu, member %d): Steam is still connecting to them; the next announce waits for it\n",
+					GetPlayerSteamName(entry->steamId), (unsigned long long)entry->steamId, i);
+			}
+			d.nextMs = now + 1000;
+			continue;
+		}
 		SendAnnounceTo(entry->steamId, i, d.sent == 0
 			? "in our room table with no mod reply yet (their announce may have come before we listed them)"
 			: "still no mod reply");
@@ -165,6 +216,7 @@ void RoomManager::ReannounceToUnknownOpponents()
 {
 	if (!IsRoomFunctional() || IsThisPlayerSpectator())
 		return;
+	const RoomMemberEntry* const self = GetThisPlayerRoomMemberEntry();
 	for (const RoomMemberEntry* entry : GetOtherRoomMemberEntriesInCurrentMatch())
 	{
 		if (!entry || FindIMPlayer(entry->steamId, nullptr))
@@ -179,8 +231,11 @@ void RoomManager::ReannounceToUnknownOpponents()
 				d = Discovery();
 				d.steamId = entry->steamId;
 			}
+			const bool opponent = self && self->matchId != 0 && entry->matchId == self->matchId && IsSeatedEntry(entry);
 			if (d.sent < kMaxExtraAnnounces)
 				SendAnnounceTo(entry->steamId, i, "match starting and this opponent is not known as a mod user yet");
+			else if (opponent && d.matchSent < kMaxMatchAnnounces)
+				SendAnnounceTo(entry->steamId, i, "match starting against them and still no mod reply", true);
 		}
 	}
 }
@@ -250,6 +305,53 @@ void RoomManager::SendAcknowledge(Packet* packet)
 
 	// The announce carries no version (it also goes to vanilla clients), so ask for one back.
 	SendAcknowledgeTo(otherPlayer.steamID, true);
+	IMPlayer known;
+	if (FindIMPlayer(packet->steamID, &known) && !known.versionKnown)
+		WantAcknowledgeFrom(packet->steamID);
+}
+
+void RoomManager::OnModPacketFromUnknown(Packet* packet)
+{
+	if (IsThisPlayer(packet->steamID) || FindIMPlayer(packet->steamID, nullptr))
+		return;
+	LOG(1, "[RoomDiscovery] %s (%llu, member %d) sent a mod message (type %u) with no handshake: a mod user whose reply was lost; asking for their acknowledge\n",
+		GetPlayerSteamName(packet->steamID), (unsigned long long)packet->steamID, (int)packet->roomMemberIndex, (unsigned)packet->packetType);
+	IMPlayer otherPlayer = IMPlayer(packet->roomMemberIndex, packet->steamID, GetPlayerSteamName(packet->steamID));
+	AddIMPlayerToRoom(otherPlayer);
+	OnIMPlayerAdded(packet->steamID, false);
+	SendAcknowledgeTo(otherPlayer.steamID, true);
+	WantAcknowledgeFrom(packet->steamID);
+}
+
+RoomManager::Discovery* RoomManager::DiscoveryFor(int memberIndex, uint64_t steamId)
+{
+	(void)memberIndex;
+	// By where they sit in OUR room table (OnUpdate's index), not the index they sent.
+	for (int i = 0; i < MAX_PLAYERS_IN_ROOM; i++)
+	{
+		const RoomMemberEntry* entry = GetRoomMemberEntryByIndex(i);
+		if (!entry || entry->steamId != steamId)
+			continue;
+		Discovery& d = m_discovery[i];
+		if (d.steamId != steamId)
+		{
+			d = Discovery();
+			d.steamId = steamId;
+			d.nextMs = GetTickCount64() + kFirstAnnounceDelayMs;
+		}
+		return &d;
+	}
+	return nullptr;
+}
+
+void RoomManager::WantAcknowledgeFrom(uint64_t steamId)
+{
+	Discovery* d = DiscoveryFor(-1, steamId);
+	if (!d || d->ackWanted)
+		return;
+	d->ackWanted = true;
+	d->ackSent = 0;
+	d->ackNextMs = GetTickCount64() + 3000;
 }
 
 void RoomManager::AcceptAcknowledge(Packet* packet)
@@ -757,3 +859,92 @@ bool RoomManager::ChangeRematchAmnt(signed int new_amnt) {
 	}
 	return false;
 }
+
+#ifdef BBCF_DEV_TOOLS
+namespace
+{
+	Room g_testRoom;
+	bool g_testRoomOn = false;
+}
+
+// TestLink's test room (developer builds). The game stays offline; this room table lists this copy
+// and its testlink.ini peers in one order on every copy (by test ID), seats from the ini, everyone
+// in match 1. Commands (BBCF_IM\testlink_cmd.txt):
+//   room.join       join it (the same JoinRoom a real room calls: announce to everyone)
+//   room.status     log what this copy knows of each member ([TestRoom] lines)
+//   room.matchstart what match init does for discovery (ReannounceToUnknownOpponents)
+//   room.sendmatch  a mod packet to the mod users of the match (palette download permission)
+// With TestLink's "room.blackout <ms> [out|in|both]" a link drops the handshake for a while.
+void RoomManager::TestRoomTick()
+{
+	if (!TestLink::Active())
+		return;
+	static bool s_registered = false;
+	if (!s_registered)
+	{
+		s_registered = true;
+		TestLink::RegisterCommand("room.join", [this](const std::string&) {
+			std::vector<TestLink::Player> all = TestLink::Peers();
+			all.push_back(TestLink::Self());
+			std::sort(all.begin(), all.end(), [](const TestLink::Player& a, const TestLink::Player& b) { return a.id < b.id; });
+			memset(&g_testRoom, 0, sizeof(g_testRoom));
+			g_testRoom.roomStatus = RoomStatus_Functional;
+			g_testRoom.roomType = RoomType_MatchSpectate;
+			for (size_t i = 0; i < all.size() && i < MAX_PLAYERS_IN_ROOM; ++i)
+			{
+				RoomMemberEntry* e = &g_testRoom.member1 + i;
+				e->memberIndex = (uint8_t)i;
+				e->steamId = all[i].id;
+				e->seatFlags = all[i].seat >= 0 ? (2u | (uint32_t)(all[i].seat & 1)) : 0u;
+				e->matchId = 1;
+				e->matchPlayerIndex = (uint8_t)(all[i].seat >= 0 ? all[i].seat : 2);
+				++g_testRoom.memberCount;
+				LOG(1, "[TestRoom] slot %d: %s (%llu)%s\n", (int)i, all[i].name.c_str(),
+					(unsigned long long)all[i].id, all[i].id == TestLink::Self().id ? " (this copy)" : "");
+			}
+			m_thisPlayerSteamID.SetFromUint64(TestLink::Self().id);
+			m_pNetworkManager->SetLocalSteamIdForTest(TestLink::Self().id);
+			TestLink::SetRoomChannel(true);
+			g_testRoomOn = true;
+			JoinRoom(&g_testRoom);
+		});
+		TestLink::RegisterCommand("room.status", [this](const std::string&) {
+			for (uint16_t i = 0; i < MAX_PLAYERS_IN_ROOM; ++i)
+			{
+				const RoomMemberEntry* e = GetRoomMemberEntryByIndex(i);
+				if (!e || IsThisPlayer(e->steamId))
+					continue;
+				IMPlayer p;
+				const bool known = FindIMPlayer(e->steamId, &p);
+				LOG(1, "[TestRoom] status: slot %d (%llu): %s\n", (int)i, (unsigned long long)e->steamId,
+					!known ? "No mod" : p.versionKnown ? p.modVersion.c_str() : "Older mod (no version)");
+			}
+		});
+		TestLink::RegisterCommand("room.matchstart", [this](const std::string&) { ReannounceToUnknownOpponents(); });
+		TestLink::RegisterCommand("room.sendmatch", [this](const std::string&) {
+			const bool allow = true;
+			Packet packet = Packet((void*)&allow, sizeof(allow), PacketType_PaletteDownloadPermission, 0);
+			SendPacketToSameMatchIMPlayersNonSpectator(&packet);
+			LOG(1, "[TestRoom] sent a palette download permission to the match's mod users\n");
+		});
+	}
+	// The room's channel 0, as the game's packet hook would hand it over. Kept from the game from
+	// the start; before room.join it is dropped, as a game not in that room drops it.
+	TestLink::SetRoomChannel(true);
+	static Packet s_packet(nullptr, 0, PacketType_IMID_Announce, 0);
+	uint32_t size = 0;
+	uint64_t from = 0;
+	while (TestLink::ReadRoom(&s_packet, sizeof(s_packet), &size, &from))
+	{
+		if (!g_testRoomOn)
+		{
+			LOG(1, "[TestRoom] dropped a channel-0 message from %llu: not in the room yet\n", (unsigned long long)from);
+			continue;
+		}
+		if (size >= sizeof(Packet) - MAX_DATA_SIZE && m_pNetworkManager->IsIMPacket(&s_packet))
+			m_pNetworkManager->RecvPacket(&s_packet);
+	}
+}
+#else
+void RoomManager::TestRoomTick() {}
+#endif

@@ -325,7 +325,7 @@ void NowPlaying(const char* id, bool openJukebox, float height, bool pin)
 			if (std::fabs(db) >= 0.05f)
 			{
 				char text[32];
-				sprintf_s(text, "%+.1f dB", db);
+				_snprintf_s(text, _TRUNCATE, "%+.1f dB", db);
 				sub += " - " + FormatText(L("volume %s").c_str(), text);
 			}
 		}

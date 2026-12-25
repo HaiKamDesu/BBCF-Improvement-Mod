@@ -391,6 +391,42 @@ namespace
 		return true;
 	}
 
+	// What the server said about a refused request, for the person: the {"error": ...} of its
+	// JSON answers (503 "this search takes too long: add a player or a character"), or the text
+	// of an HTML error page (a 400 "a name needs at least 2 characters"). "" when it said nothing.
+	std::string ServerMessage(const std::string& body)
+	{
+		std::string said;
+		Json j;
+		Reader r(body);
+		if (ParseJson(r, j) && j.kind == Json::Object)
+			said = j.Str("error") == "player_not_found" || j.Str("error").empty() ? j.Str("message") : j.Str("error");
+		else
+		{
+			const size_t a = body.find("<p>"), z = a == std::string::npos ? a : body.find("</p>", a);
+			if (z != std::string::npos)
+				said = body.substr(a + 3, z - a - 3);
+		}
+		static const char* const entities[][2] = { { "&#39;", "'" }, { "&quot;", "\"" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&amp;", "&" } };
+		for (const auto& e : entities)
+			for (size_t at; (at = said.find(e[0])) != std::string::npos;)
+				said.replace(at, strlen(e[0]), e[1]);
+		if (said.size() > 200)
+			said = said.substr(0, 200) + "...";
+		return said;
+	}
+
+	// The error for a request the server answered with `status`.
+	std::string AnswerError(int status, const std::string& body)
+	{
+		if (status == 0)
+			return "no answer from the replay database";
+		const std::string said = ServerMessage(body);
+		if (!said.empty())
+			return "the replay database answered " + std::to_string(status) + ": " + said;
+		return status == 503 ? "the replay database is busy, try again in a moment" : "the replay database answered " + std::to_string(status);
+	}
+
 	std::string DateParam(int key)
 	{
 		char buf[16];
@@ -403,17 +439,22 @@ namespace
 		std::string q;
 		auto add = [&q](const char* k, const std::string& v) { q += std::string(q.empty() ? "" : "&") + k + "=" + v; };
 		if (f.steamId) add("player", std::to_string(f.steamId));
-		else if (f.name.size() >= 2) add("name", UrlEscape(f.name));
+		else if (f.name.size() >= 2) add("name", UrlEscape(RecordedName(f.name)));
 		if (f.character >= 0) add("character", std::to_string(f.character));
 		if (f.opponentSteam) add("opponent", std::to_string(f.opponentSteam));
-		else if (f.opponentName.size() >= 2) add("opponent_name", UrlEscape(f.opponentName));
+		else if (f.opponentName.size() >= 2) add("opponent_name", UrlEscape(RecordedName(f.opponentName)));
 		if (f.opponent >= 0) add("opponent_character", std::to_string(f.opponent));
 		if (f.minLevel > 0) add("min_level", std::to_string(f.minLevel));
 		if (f.maxLevel > 0) add("max_level", std::to_string(f.maxLevel));
 		if (f.oppMinLevel > 0) add("opponent_min_level", std::to_string(f.oppMinLevel));
 		if (f.oppMaxLevel > 0) add("opponent_max_level", std::to_string(f.oppMaxLevel));
-		if (f.result == 1) add("result", "win");
-		if (f.result == 2) add("result", "loss");
+		// "This side won" needs a side to be about: with no player, name or character on either
+		// side the server refuses result= (400), and the sides are the recorded ones (side 1 the
+		// left, as min_level then is), so the winner is asked for by side.
+		const bool sided = f.steamId || f.name.size() >= 2 || f.character >= 0 ||
+			f.opponentSteam || f.opponentName.size() >= 2 || f.opponent >= 0;
+		if (f.result == 1 || f.result == 2)
+			sided ? add("result", f.result == 1 ? "win" : "loss") : add("winner", std::to_string(f.result));
 		if (f.dateFrom) add("from", DateParam(f.dateFrom));
 		if (f.dateTo) add("to", DateParam(f.dateTo) + "%2023:59:59");
 		if (f.uploadedFrom) add("uploaded_from", DateParam(f.uploadedFrom));
@@ -505,7 +546,7 @@ namespace
 			Reader r(body);
 			if (status != 200 || !ParseJson(r, j) || j.kind != Json::Object)
 			{
-				error = status == 0 ? "no answer from the replay database" : "the replay database answered " + std::to_string(status);
+				error = status == 200 ? "the replay database sent an answer that could not be read" : AnswerError(status, body);
 				LOG(1, "[ReplayAi] v2 %s -> %d %.200s\n", path.c_str(), status, body.c_str());
 				return false;
 			}
@@ -571,8 +612,7 @@ bool V2GetJson(const std::string& path, JsonValue& out, std::string& error, bool
 		error = "this player has no replays on the replay database";
 		return false;
 	}
-	error = status == 0 ? "no answer from the replay database" : status == 503 ? "the replay database is busy, try again in a moment"
-		: "the replay database answered " + std::to_string(status);
+	error = AnswerError(status, body);
 	LOG(1, "[ReplayDb] v2 %s -> %d %.200s\n", path.c_str(), status, body.c_str());
 	return false;
 }
@@ -590,6 +630,14 @@ std::wstring WebsiteUrl()
 		return REPLAY_DB_FRONTEND;
 	// a test server: its own copy of the website (backend/web.py serves it at /web/)
 	return std::wstring(t.tls ? L"https://" : L"http://") + t.host + L":" + std::to_wstring(t.port) + L"/web/";
+}
+
+void ServerAddress(std::wstring& host, int& port, bool& tls)
+{
+	const V2Target t = Target();
+	host = t.host;
+	port = t.port;
+	tls = t.tls;
 }
 
 bool HasV2()
@@ -773,8 +821,26 @@ bool QueryPage(const Filter& filter, int page, int perPage, std::vector<Entry>& 
 	return true;
 }
 
-bool SearchPlayers(const std::string& query, int pagesToScan, std::vector<PlayerMatch>& out, std::string& error)
+std::string RecordedName(const std::string& typedUtf8)
 {
+	const int kRecordedChars = 14;   // UTF-16 units, as the replay header stores them
+	const int wlen = MultiByteToWideChar(CP_UTF8, 0, typedUtf8.c_str(), (int)typedUtf8.size(), nullptr, 0);
+	if (wlen <= kRecordedChars)
+		return typedUtf8;
+	std::wstring w(wlen, L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, typedUtf8.c_str(), (int)typedUtf8.size(), &w[0], wlen);
+	int keep = kRecordedChars;
+	if (IS_HIGH_SURROGATE(w[keep - 1]))
+		--keep;   // never split a surrogate pair
+	const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), keep, nullptr, 0, nullptr, nullptr);
+	std::string out(n, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w.c_str(), keep, &out[0], n, nullptr, nullptr);
+	return out;
+}
+
+bool SearchPlayers(const std::string& typedQuery, int pagesToScan, std::vector<PlayerMatch>& out, std::string& error)
+{
+	const std::string query = RecordedName(typedQuery);
 	out.clear();
 	if (HasV2())
 	{
@@ -784,7 +850,7 @@ bool SearchPlayers(const std::string& query, int pagesToScan, std::vector<Player
 		Reader r(body);
 		if (status != 200 || !ParseJson(r, j) || !j.Get("players"))
 		{
-			error = status == 0 ? "no answer from the replay database" : "the replay database answered " + std::to_string(status);
+			error = status == 200 ? "the replay database answered something unexpected" : AnswerError(status, body);
 			return false;
 		}
 		for (const Json& p : j.Get("players")->items)

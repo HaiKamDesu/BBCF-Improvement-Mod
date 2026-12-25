@@ -11,6 +11,7 @@
 #include "Game/NetworkStallDiagnostics.h"
 #include "Game/characters.h"
 #include "Hooks/HookManager.h"
+#include "Network/ResultUpload.h"
 #include "Network/TestLink.h"
 #include "Overlay/NotificationBar/NotificationBar.h"
 #include "SteamApiWrapper/SteamUserWrapper.h"
@@ -504,6 +505,264 @@ namespace
 	{
 		const uint64_t steamId = SteamId();
 		return steamId != 0 && ReadProfileFile(BackupPath(steamId), out, savedLocal);
+	}
+
+	// ---- Unconfirmed results: pending_<steamid>.dat (see ProfileSync.h, ResultUpload.h) ----
+	//
+	//   header (48 bytes): "BIMP", version 1, SteamID64, serial, generation, save time (+0x0C),
+	//                      flags (bit 0: holds a ranked result or a ranked pre-match charge)
+	//   SHA-512 of header + plain profile (64 bytes)
+	//   the 0x6800-byte profile, RC4 with the backup's account key
+	//
+	// The serial is mirrored in HKCU\Software\BBCF_IM\ProfileBackup under a name that carries
+	// the SteamID and a hash of this install's folder (two installs on one PC, e.g. TestLink
+	// copies, never see each other's value). A file whose serial is below the registry's is an
+	// older copy put back and is refused; a registry value with no usable file means the file
+	// was deleted or damaged.
+
+	struct PendingHeader
+	{
+		char magic[4];
+		uint32_t version;
+		uint64_t steamId;
+		uint64_t serial;
+		uint64_t gen;
+		uint64_t saveTime;
+		uint32_t flags;
+		uint32_t reserved;
+	};
+	static_assert(sizeof(PendingHeader) == 48, "pending header layout");
+	constexpr uint32_t kPendingRanked = 1;
+
+	std::wstring PendingPath(uint64_t steamId)
+	{
+		wchar_t name[64];
+		swprintf_s(name, L"BBCF_IM\\ProfileBackup\\pending_%llu.dat", static_cast<unsigned long long>(steamId));
+		return GamePathW(name);
+	}
+
+	// "pending_<steamid>_<install hash>"; prefix "pendingRanked_" for the flag.
+	std::wstring PendingValueName(const wchar_t* prefix, uint64_t steamId)
+	{
+		std::wstring folder = GamePathW(L"");
+		uint32_t hash = 2166136261u;
+		for (wchar_t c : folder)
+		{
+			hash = (hash ^ static_cast<uint32_t>(towlower(c))) * 16777619u;
+		}
+		wchar_t name[96];
+		swprintf_s(name, L"%s%llu_%08X", prefix, static_cast<unsigned long long>(steamId), hash);
+		return name;
+	}
+
+	bool ReadRegQword(const std::wstring& name, uint64_t* out)
+	{
+		DWORD size = sizeof(*out);
+		return RegGetValueW(HKEY_CURRENT_USER, kMarkKey, name.c_str(), RRF_RT_REG_QWORD, nullptr, out, &size) == ERROR_SUCCESS;
+	}
+
+	bool WriteRegQword(const std::wstring& name, uint64_t value)
+	{
+		HKEY key = nullptr;
+		if (RegCreateKeyExW(HKEY_CURRENT_USER, kMarkKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+		{
+			return false;
+		}
+		const bool ok = RegSetValueExW(key, name.c_str(), 0, REG_QWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS;
+		RegFlushKey(key);
+		RegCloseKey(key);
+		return ok;
+	}
+
+	void DeleteRegValue(const std::wstring& name)
+	{
+		HKEY key = nullptr;
+		if (RegOpenKeyExW(HKEY_CURRENT_USER, kMarkKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS)
+		{
+			RegDeleteValueW(key, name.c_str());
+			RegFlushKey(key);
+			RegCloseKey(key);
+		}
+	}
+
+	bool PendingHash(const PendingHeader& header, const uint8_t* plain, uint8_t out[64])
+	{
+		std::vector<uint8_t> both(sizeof(header) + kProfileSize);
+		memcpy(both.data(), &header, sizeof(header));
+		memcpy(both.data() + sizeof(header), plain, kProfileSize);
+		return Sha512(both.data(), static_cast<DWORD>(both.size()), out);
+	}
+
+	uint64_t g_lastPendingSerial = 0;
+
+	bool WritePendingFile(const uint8_t* sealed, uint64_t gen, bool ranked)
+	{
+		const uint64_t steamId = SteamId();
+		if (steamId == 0 || !ChecksumValid(sealed))
+		{
+			return false;
+		}
+		// Strictly increasing, and above anything the registry already holds.
+		FILETIME now = {};
+		GetSystemTimeAsFileTime(&now);
+		uint64_t serial = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+		uint64_t registered = 0;
+		if (ReadRegQword(PendingValueName(L"pending_", steamId), &registered) && serial <= registered)
+		{
+			serial = registered + 1;
+		}
+		if (serial <= g_lastPendingSerial)
+		{
+			serial = g_lastPendingSerial + 1;
+		}
+
+		PendingHeader header = {};
+		memcpy(header.magic, "BIMP", 4);
+		header.version = 1;
+		header.steamId = steamId;
+		header.serial = serial;
+		header.gen = gen;
+		header.saveTime = SaveTimeOf(sealed);
+		header.flags = ranked ? kPendingRanked : 0;
+		uint8_t hash[64];
+		uint8_t secret[64];
+		std::vector<uint8_t> body(sealed, sealed + kProfileSize);
+		if (!PendingHash(header, sealed, hash) || !AccountSecret(steamId, secret) ||
+			!Rc4(secret, body.data(), static_cast<DWORD>(kProfileSize), true))
+		{
+			NetworkStallDiagnostics::IncidentLog("[ResultUpload] pending not written: CryptoAPI unavailable\n");
+			return false;
+		}
+
+		const std::wstring path = PendingPath(steamId);
+		const std::wstring temp = path + L".tmp";
+		{
+			const std::lock_guard<std::mutex> lock(g_backupMutex);
+			CreateDirectoryW(GamePathW(L"BBCF_IM").c_str(), nullptr);
+			CreateDirectoryW(GamePathW(L"BBCF_IM\\ProfileBackup").c_str(), nullptr);
+			HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE)
+			{
+				NetworkStallDiagnostics::IncidentLog("[ResultUpload] pending not written: cannot create file (error %lu)\n", GetLastError());
+				return false;
+			}
+			DWORD w1 = 0, w2 = 0, w3 = 0;
+			const bool ok = WriteFile(file, &header, sizeof(header), &w1, nullptr) && w1 == sizeof(header) &&
+				WriteFile(file, hash, sizeof(hash), &w2, nullptr) && w2 == sizeof(hash) &&
+				WriteFile(file, body.data(), static_cast<DWORD>(kProfileSize), &w3, nullptr) && w3 == kProfileSize &&
+				FlushFileBuffers(file);
+			CloseHandle(file);
+			if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			{
+				DeleteFileW(temp.c_str());
+				NetworkStallDiagnostics::IncidentLog("[ResultUpload] pending not written: write failed (error %lu)\n", GetLastError());
+				return false;
+			}
+		}
+		// File first, then the serial: a crash in between leaves a file newer than the
+		// registry, which is accepted; the other order would look like a deleted file.
+		if (!WriteRegQword(PendingValueName(L"pending_", steamId), serial) ||
+			!WriteRegQword(PendingValueName(L"pendingRanked_", steamId), ranked ? 1 : 0))
+		{
+			NetworkStallDiagnostics::IncidentLog("[ResultUpload] pending written but its registry serial was not (error %lu)\n", GetLastError());
+			return false;
+		}
+		g_lastPendingSerial = serial;
+		return true;
+	}
+
+	enum PendingRead
+	{
+		Pending_None,      // nothing registered, no file
+		Pending_Valid,
+		Pending_Missing,   // registered, but the file is gone, damaged or older than registered
+		Pending_Orphan,    // a file with no registry serial (or another account's): not trusted
+	};
+
+	const char* PendingReadName(PendingRead r)
+	{
+		switch (r)
+		{
+		case Pending_None:    return "none";
+		case Pending_Valid:   return "valid";
+		case Pending_Missing: return "registered but missing or invalid";
+		default:              return "file without a registry serial";
+		}
+	}
+
+	PendingRead ReadPendingFile(std::vector<uint8_t>* out, PendingHeader* headerOut, bool* rankedRegistered)
+	{
+		const uint64_t steamId = SteamId();
+		if (steamId == 0)
+		{
+			return Pending_None;
+		}
+		uint64_t registered = 0;
+		const bool haveRegistered = ReadRegQword(PendingValueName(L"pending_", steamId), &registered);
+		uint64_t rankedFlag = 0;
+		ReadRegQword(PendingValueName(L"pendingRanked_", steamId), &rankedFlag);
+		*rankedRegistered = haveRegistered && rankedFlag != 0;
+
+		const std::wstring path = PendingPath(steamId);
+		PendingHeader header = {};
+		uint8_t hash[64];
+		std::vector<uint8_t> body(kProfileSize);
+		bool readOk = false;
+		bool exists = false;
+		{
+			const std::lock_guard<std::mutex> lock(g_backupMutex);
+			HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file != INVALID_HANDLE_VALUE)
+			{
+				exists = true;
+				DWORD r1 = 0, r2 = 0, r3 = 0;
+				readOk = ReadFile(file, &header, sizeof(header), &r1, nullptr) && r1 == sizeof(header) &&
+					ReadFile(file, hash, sizeof(hash), &r2, nullptr) && r2 == sizeof(hash) &&
+					ReadFile(file, body.data(), static_cast<DWORD>(kProfileSize), &r3, nullptr) && r3 == kProfileSize;
+				CloseHandle(file);
+			}
+		}
+		if (!exists)
+		{
+			return haveRegistered ? Pending_Missing : Pending_None;
+		}
+		uint8_t secret[64];
+		uint8_t check[64];
+		const bool valid = readOk && memcmp(header.magic, "BIMP", 4) == 0 && header.version == 1 &&
+			header.steamId == steamId && AccountSecret(steamId, secret) &&
+			Rc4(secret, body.data(), static_cast<DWORD>(kProfileSize), false) &&
+			PendingHash(header, body.data(), check) && memcmp(check, hash, sizeof(check)) == 0 &&
+			ChecksumValid(body.data()) && SaveTimeOf(body.data()) == header.saveTime;
+		if (!haveRegistered)
+		{
+			return Pending_Orphan;
+		}
+		if (!valid || header.serial < registered)
+		{
+			NetworkStallDiagnostics::IncidentLog("[ResultUpload] pending file %s (file serial %llu, registered %llu)\n",
+				valid ? "is an older copy than the one registered" : "does not verify",
+				static_cast<unsigned long long>(valid ? header.serial : 0), static_cast<unsigned long long>(registered));
+			return Pending_Missing;
+		}
+		*out = std::move(body);
+		*headerOut = header;
+		return Pending_Valid;
+	}
+
+	void DeletePendingFiles(const char* why)
+	{
+		const uint64_t steamId = SteamId();
+		if (steamId == 0)
+		{
+			return;
+		}
+		DeleteRegValue(PendingValueName(L"pending_", steamId));
+		DeleteRegValue(PendingValueName(L"pendingRanked_", steamId));
+		{
+			const std::lock_guard<std::mutex> lock(g_backupMutex);
+			DeleteFileW(PendingPath(steamId).c_str());
+		}
+		NetworkStallDiagnostics::IncidentLog("[ResultUpload] pending deleted (%s)\n", why);
 	}
 
 	// ---- Pre-update snapshot (see SaveDataSafety.h) ----
@@ -1218,6 +1477,206 @@ namespace
 #endif
 	}
 
+	// ---- Results left over from the last session (pending_<id>.dat) ----
+	//
+	// Decided on the download at network entry (D), against the pending snapshot (P) and the
+	// backup as it was BEFORE this download refreshed it (B, the last profile this PC saw the
+	// server confirm):
+	//   - D is at least as new as P and holds everything P holds: P landed after all (its
+	//     confirmation was never seen). P is deleted.
+	//   - D is exactly B (nobody wrote the profile since) and P only grows from D: P never
+	//     landed. P goes into the profile and is uploaded (async, newest snapshot).
+	//   - otherwise the server's profile moved on without P (played on another PC or without
+	//     the mod): the server's profile is kept and P stays on disk, logged. There is no
+	//     question to answer, so no button can throw a result away.
+	//   - P registered but its file missing, damaged or an older copy: when it held a ranked
+	//     result, one disconnect is charged (Profile_ApplyDisconnectPenalty, exactly what the
+	//     game charges before every first ranked match) once the catalog is loaded; then the
+	//     registry is cleared. A loss can therefore not be dodged by deleting the file.
+
+	enum RecoveryAction
+	{
+		Rec_None,
+		Rec_Landed,
+		Rec_Apply,
+		Rec_Diverged,
+		Rec_Tampered,
+	};
+
+	struct RecoveryPlan
+	{
+		RecoveryAction action = Rec_None;
+		std::vector<uint8_t> pending;
+		bool ranked = false;
+		std::vector<RollbackDrop> drops; // for the log
+	};
+
+	RecoveryPlan g_recovery;
+	bool g_chargeOwed = false;
+	bool g_divergedNotified = false;
+
+	const char* RecoveryName(RecoveryAction a)
+	{
+		switch (a)
+		{
+		case Rec_None:     return "nothing pending";
+		case Rec_Landed:   return "landed late (the server has it)";
+		case Rec_Apply:    return "never landed: send it now";
+		case Rec_Diverged: return "the server's profile moved on without it: kept on disk";
+		default:           return "registered but missing or damaged";
+		}
+	}
+
+	// At the download, before the backup is refreshed from it.
+	void PrepareRecovery(const uint8_t* downloaded)
+	{
+		g_recovery = RecoveryPlan();
+		std::vector<uint8_t> pending;
+		PendingHeader header = {};
+		bool rankedRegistered = false;
+		const PendingRead read = ReadPendingFile(&pending, &header, &rankedRegistered);
+		if (read == Pending_None)
+		{
+			return;
+		}
+		if (read == Pending_Orphan)
+		{
+			NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: a pending file without a registry serial was found; not trusted, deleted\n");
+			DeletePendingFiles("no registry serial");
+			return;
+		}
+		if (read == Pending_Missing)
+		{
+			g_recovery.action = Rec_Tampered;
+			g_recovery.ranked = rankedRegistered;
+			NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: decision \"%s\" (ranked %d)\n",
+				RecoveryName(g_recovery.action), rankedRegistered ? 1 : 0);
+			return;
+		}
+
+		const uint64_t dTime = SaveTimeOf(downloaded);
+		const uint64_t pTime = SaveTimeOf(pending.data());
+		std::vector<uint8_t> backup;
+		const bool haveBackup = ReadBackup(&backup, nullptr);
+		const bool dIsBackup = haveBackup && SameContent(backup, downloaded);
+		const std::vector<RollbackDrop> pMissingFromD = FindDrops(pending.data(), downloaded);
+		std::vector<RollbackDrop> dMissingFromP = FindDrops(downloaded, pending.data());
+		const size_t dLacks = dMissingFromP.size(); // logged below; moved into the plan on Diverged
+
+		if (dTime >= pTime && pMissingFromD.empty())
+		{
+			g_recovery.action = Rec_Landed;
+		}
+		else if (pTime > dTime && dMissingFromP.empty() && (!haveBackup || dIsBackup))
+		{
+			g_recovery.action = Rec_Apply;
+		}
+		else
+		{
+			g_recovery.action = Rec_Diverged;
+			g_recovery.drops = std::move(dMissingFromP);
+		}
+		g_recovery.ranked = (header.flags & kPendingRanked) != 0;
+		g_recovery.pending = std::move(pending);
+		NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: pending gen %llu serial %llu, save time %016llX vs download %016llX,"
+			" download==backup %d (backup %s), P lacks %zu value(s) of D, D lacks %zu of P -> \"%s\"\n",
+			static_cast<unsigned long long>(header.gen), static_cast<unsigned long long>(header.serial),
+			static_cast<unsigned long long>(pTime), static_cast<unsigned long long>(dTime),
+			dIsBackup ? 1 : 0, haveBackup ? "present" : "missing", dLacks, pMissingFromD.size(),
+			RecoveryName(g_recovery.action));
+		LogDrops(g_recovery.drops);
+	}
+
+	// After the download was accepted (and the backup refreshed to it).
+	void ActOnRecovery(void* netManager)
+	{
+		RecoveryPlan plan = std::move(g_recovery);
+		g_recovery = RecoveryPlan();
+		switch (plan.action)
+		{
+		case Rec_Landed:
+			DeletePendingFiles("the server already has it");
+			return;
+		case Rec_Tampered:
+			if (plan.ranked)
+			{
+				g_chargeOwed = true;
+				NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: the missing pending held a ranked result; one disconnect is charged once the catalog is loaded\n");
+			}
+			DeletePendingFiles("registered but missing or damaged");
+			return;
+		case Rec_Diverged:
+		{
+			// Moved aside, out of the way of new results, never deleted.
+			const uint64_t steamId = SteamId();
+			SYSTEMTIME now = {};
+			GetLocalTime(&now);
+			wchar_t name[112];
+			swprintf_s(name, L"BBCF_IM\\ProfileBackup\\unsent\\pending_%llu_%04u%02u%02u-%02u%02u%02u.dat",
+				static_cast<unsigned long long>(steamId), now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+			CreateDirectoryW(GamePathW(L"BBCF_IM\\ProfileBackup\\unsent").c_str(), nullptr);
+			{
+				const std::lock_guard<std::mutex> lock(g_backupMutex);
+				MoveFileExW(PendingPath(steamId).c_str(), GamePathW(name).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+			}
+			NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: the unsent profile is kept as %ls\n", name);
+			DeletePendingFiles("moved to ProfileBackup\\unsent");
+			if (!g_divergedNotified)
+			{
+				g_divergedNotified = true;
+				Notify(L("Your last results from this PC couldn't be sent: the server has a newer profile, played somewhere else. They are kept in BBCF_IM\\ProfileBackup\\unsent."));
+			}
+			return;
+		}
+		case Rec_Apply:
+		{
+			uint8_t* const blob = OwnBlob(netManager);
+			const int results = static_cast<int>(ProfileSync::MatchCount(plan.pending.data()) - ProfileSync::MatchCount(blob));
+			std::vector<uint8_t> downloaded(blob, blob + kProfileSize);
+			memcpy(blob, plan.pending.data(), kProfileSize);
+			// FUN_004A1DD0, the game's own post-download step, as for the backup restore.
+			if (Game<BlobIntFn>(ADDR_DCodePayloadValidator)(blob) == 0 || LoaderState(blob) != kLoaderFromServer)
+			{
+				NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: the pending profile was rejected by the game's validator; the server's profile is put back, the file stays\n");
+				memcpy(blob, downloaded.data(), kProfileSize);
+				Game<BlobIntFn>(ADDR_DCodePayloadValidator)(blob);
+				return;
+			}
+			NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: the pending profile (%d result(s) more than the server's) is in the profile; uploading it\n", results);
+			ResultUpload::NoteRecoveredResults(results > 0 ? results : 0);
+			// A ranked pending file stays ranked: its 0x37 charge adds no ranked match, so the
+			// count against the download would not see it.
+			ResultUpload::RequestSnapshot("results from the last session", plan.ranked);
+			return;
+		}
+		default:
+			return;
+		}
+	}
+
+	// At the end of the sync (the catalog is loaded by then): a disconnect owed for a missing
+	// pending ranked result.
+	void ChargeOwedDisconnect(void* netManager)
+	{
+		if (!g_chargeOwed)
+		{
+			return;
+		}
+		g_chargeOwed = false;
+		if (!ProfileSync::OwnProfileIsReal())
+		{
+			return;
+		}
+		uint8_t* const blob = OwnBlob(netManager);
+		const int32_t before = *reinterpret_cast<const int32_t*>(blob + 0xC0);
+		Game<BlobFn>(ADDR_ProfileApplyDisconnectPenalty)(blob);
+		const int32_t after = *reinterpret_cast<const int32_t*>(blob + 0xC0);
+		NetworkStallDiagnostics::IncidentLog("[ResultUpload] recovery: disconnect charged for a deleted or damaged pending ranked result (points %d -> %d); uploading\n",
+			before, after);
+		Notify(L("The saved result of your last ranked match was missing or changed on this PC, so it counts as a disconnect, the same as leaving a ranked match."));
+		ResultUpload::RequestSnapshot("disconnect charged for a missing pending result", true);
+	}
+
 	// ---- The failure path ----
 
 	enum FetchOutcome
@@ -1507,10 +1966,19 @@ namespace
 						Field(task, kTaskScreen) = kScreenFetching;
 						return;
 					}
+					// [mod] results the last session left unconfirmed: decided against the
+					// backup as it is before this download refreshes it.
+					ResultUpload::OnProfileDownloaded(blob);
+					if (ResultUpload::Installed())
+					{
+						PrepareRecovery(blob);
+					}
 					// [mod] a download that went down against the backup must not replace it.
 					switch (CheckDownload(blob))
 					{
 					case Check_Ask:
+						// The question comes first; the pending file stays for the next entry.
+						g_recovery = RecoveryPlan();
 						TusLatch() = 1; // as while a download fails: nothing uploads meanwhile
 						SetOwn(Own_AwaitingChoice, "looks wiped or rolled back");
 						ResetRetries();
@@ -1527,6 +1995,9 @@ namespace
 						PushRing(blob);
 						break;
 					}
+					// [mod] after the backup took the server's copy: the pending one may
+					// now replace it in the profile (and goes up as a new snapshot).
+					ActOnRecovery(netManager);
 				}
 				else
 				{
@@ -1803,6 +2274,8 @@ namespace
 				Field(task, kTaskScreen) = kScreenNetwork;
 				return;
 			}
+			// [mod] the catalog is loaded by now (DLC query above).
+			ChargeOwedDisconnect(netManager);
 			uint8_t* const session = static_cast<uint8_t*>(Game<SingletonFn>(ADDR_NetSessionInfo)());
 			if (Field(session, 0xA854) == 0)
 			{
@@ -1823,9 +2296,13 @@ namespace
 
 	DWORD g_uploadJmpBack = 0;
 	int g_uploadBlocked = 0;
+	int32_t g_uploadResult = 0;
 	bool g_blockNotified = false;
 
-	int __cdecl UploadGuard()
+	// 0: let the game's function run; 1: blocked (returns 0, nothing queued); 2: handled by
+	// ResultUpload, which returned g_uploadResult. `caller` is the return address of the
+	// game's call.
+	int __cdecl UploadGuard(uintptr_t caller)
 	{
 		if (!ProfileSync::OwnProfileSafeToUpload())
 		{
@@ -1837,6 +2314,13 @@ namespace
 				Notify(L("Blocked an upload of an empty network profile, so it can't overwrite your real profile on the server."));
 			}
 			return 1;
+		}
+
+		// Async result upload: the snapshot, the submit and its confirmation are ResultUpload's.
+		if (ResultUpload::Installed())
+		{
+			g_uploadResult = ResultUpload::OnUploadRequested(caller);
+			return 2;
 		}
 
 		// The latch makes the game skip the upload by itself; only a real one is copied.
@@ -1855,20 +2339,28 @@ namespace
 		{
 			pushfd
 			pushad
+			push dword ptr [esp + 24h] // the game's return address, above pushad + pushfd
 			call UploadGuard
+			add esp, 4
 			mov g_uploadBlocked, eax
 			popad
 			popfd
 			cmp g_uploadBlocked, 0
-			jne blocked
+			jne notVanilla
 			// the 9 bytes the JMP replaced
 			push ebp
 			mov ebp, esp
 			sub esp, 0D0h
 			jmp[g_uploadJmpBack]
-		blocked:
+		notVanilla:
+			cmp g_uploadBlocked, 2
+			je handled
 			// what the function itself returns when the latch is set: nothing queued
 			xor eax, eax
+			ret
+		handled:
+			// the hook sits before the prologue, so a plain ret is the function's own
+			mov eax, g_uploadResult
 			ret
 		}
 	}
@@ -1920,6 +2412,8 @@ void ProfileSync::InstallHooks()
 	}
 	g_installed = true;
 	LOG(1, "[ProfileSync] network-entry profile sync replaced, upload guard installed\n");
+	// Shares the upload hook above; only ever with the guard in place.
+	ResultUpload::InstallHooks();
 }
 
 bool ProfileSync::OwnProfileSafeToUpload()
@@ -2089,5 +2583,66 @@ std::string ProfileSync::RollbackCounterName(int counter)
 	case Counter_RankedScore:    return L("ranked score");
 	case Counter_BestStreak:     return L("best ranked win streak");
 	default:                     return std::string();
+	}
+}
+
+bool ProfileSync::OwnProfileIsReal()
+{
+	if (!g_installed || g_gameVals.playerAvatarBaseAddr == 0)
+	{
+		return false;
+	}
+	const int own = g_own.load();
+	const int32_t loader = LoaderState(reinterpret_cast<const uint8_t*>(g_gameVals.playerAvatarBaseAddr));
+	if (own == Own_FromServer || own == Own_RestoredBackup)
+	{
+		return loader == kLoaderFromServer;
+	}
+	if (own == Own_CreatedByPlayer)
+	{
+		return loader == kLoaderFromServer || loader == kLoaderDefault;
+	}
+	return false;
+}
+
+uint64_t ProfileSync::RankedMatchCount(const uint8_t* blob)
+{
+	Counters c;
+	ReadCounters(blob, &c);
+	return c.total[Counter_RankedMatches];
+}
+
+uint64_t ProfileSync::MatchCount(const uint8_t* blob)
+{
+	Counters c;
+	ReadCounters(blob, &c);
+	return c.total[Counter_RankedMatches] + c.total[Counter_PlayerMatches] + c.total[Counter_OtherMatches];
+}
+
+bool ProfileSync::WritePendingResult(const uint8_t* sealed, uint64_t gen, bool ranked)
+{
+	return WritePendingFile(sealed, gen, ranked);
+}
+
+void ProfileSync::DeletePendingResult(const char* why)
+{
+	DeletePendingFiles(why);
+}
+
+void ProfileSync::OnProfileUploadConfirmedSnapshot(const uint8_t* sealed)
+{
+	// Exactly what the server now holds, save time included.
+	WriteBackup(sealed, "upload confirmed by the server");
+	std::string incident;
+	std::wstring path;
+	{
+		const std::lock_guard<std::mutex> lock(g_rollbackMutex);
+		incident.swap(g_restoreIncident);
+		path.swap(g_restoreIncidentPath);
+	}
+	if (!incident.empty())
+	{
+		RecordIncident(path, incident, "restore");
+		NetworkStallDiagnostics::IncidentLog("[ProfileSync] rollback incident %s: the restored profile is on the server\n", incident.c_str());
 	}
 }

@@ -3,6 +3,7 @@
 #include "Overlay/Widget/LabUi.h"
 
 #include "Core/Localization.h"
+#include "Core/utils.h"
 #include "Overlay/Seasonal.h"
 
 #include <Windows.h>
@@ -75,14 +76,14 @@ namespace
 		char buf[32];
 		if (std::fabs(v) >= 100)
 			return Commas((long long)std::llround(v));
-		sprintf_s(buf, "%.1f", v);
+		_snprintf_s(buf, _TRUNCATE, "%.1f", v);
 		return buf;
 	}
 
 	std::string Percent(double v)
 	{
 		char buf[32];
-		sprintf_s(buf, "%.1f%%", v * 100.0);
+		_snprintf_s(buf, _TRUNCATE, "%.1f%%", v * 100.0);
 		return buf;
 	}
 
@@ -131,7 +132,7 @@ namespace
 		if (fill > 0)
 			draw->AddRectFilled(p, ImVec2(p.x + width * fill, p.y + h), ImGui::GetColorU32(ScoreColour(score)), r);
 		char text[16];
-		sprintf_s(text, "%.0f", score);
+		_snprintf_s(text, _TRUNCATE, "%.0f", score);
 		const ImVec2 ts = ImGui::CalcTextSize(text);
 		draw->AddText(ImVec2(p.x + (width - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), text);
 		ImGui::Dummy(ImVec2(width, h));
@@ -153,7 +154,7 @@ namespace
 			draw->PathStroke(ImGui::GetColorU32(ScoreColour(score)), 0, thick);
 		}
 		char text[16];
-		sprintf_s(text, score >= 0 ? "%.0f%%" : "-", score);
+		_snprintf_s(text, _TRUNCATE, score >= 0 ? "%.0f%%" : "-", score);
 		ImGui::PushFont(nullptr, radius * 0.62f);
 		const ImVec2 ts = ImGui::CalcTextSize(text);
 		draw->AddText(ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), text);
@@ -163,22 +164,16 @@ namespace
 
 	std::string AsText(const Card& card, const std::string& playerName)
 	{
-		std::string out;
-		char buf[512];
-		sprintf_s(buf, "Scorecard: plays %.0f%% like %s (%s, %d moments of %d test replays)\n", card.overall, playerName.c_str(),
-			card.date.c_str(), card.windows, card.replays);
-		out += buf;
+		// The name comes from the replay server and the date from the card file: sized to fit.
+		std::string out = FormatText("Scorecard: plays %.0f%% like %s (%s, %d moments of %d test replays)\n",
+			card.overall, playerName.c_str(), card.date.c_str(), card.windows, card.replays);
 		for (const Category& c : card.categories)
 		{
-			sprintf_s(buf, "\n%s: %.0f\n", c.title.c_str(), c.score);
-			out += buf;
+			out += FormatText("\n%s: %.0f\n", c.title.c_str(), c.score);
 			for (const Metric& m : card.metrics)
 				if (m.category == c.id)
-				{
-					sprintf_s(buf, "  %-40s player %-10s bot %-10s score %s\n", m.title.c_str(), FormatValue(m, true).c_str(),
+					out += FormatText("  %-40s player %-10s bot %-10s score %s\n", m.title.c_str(), FormatValue(m, true).c_str(),
 						FormatValue(m, false).c_str(), m.score >= 0 ? std::to_string((int)std::lround(m.score)).c_str() : "-");
-					out += buf;
-				}
 		}
 		return out;
 	}
@@ -260,7 +255,7 @@ bool Badge(const char* id, double score, float height)
 {
 	char text[32];
 	if (score >= 0)
-		sprintf_s(text, "%.0f%%", score);
+		_snprintf_s(text, _TRUNCATE, "%.0f%%", score);
 	else
 		strcpy_s(text, L("Not tested").c_str());
 	const ImVec2 ts = ImGui::CalcTextSize(text);
@@ -287,13 +282,11 @@ void Draw(const Card& card, const std::string& playerName, View& view, float bot
 	ImGui::BeginGroup();
 	ImGui::Dummy(ImVec2(0, radius * 0.25f));
 	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.6f);
-	char line[256];
-	sprintf_s(line, L("Plays %.0f%% like %s").c_str(), card.overall, playerName.c_str());
-	ImGui::TextUnformatted(line);
+	// The player name comes from the replay server and the date from the card file: sized to fit.
+	ImGui::TextUnformatted(FormatText(L("Plays %.0f%% like %s").c_str(), card.overall, playerName.c_str()).c_str());
 	ImGui::PopFont();
-	sprintf_s(line, L("Tested on %s moments of %d replays it never learned from, %s.").c_str(), Commas(card.windows).c_str(), card.replays,
-		LongDate(card.date).c_str());
-	ImGui::TextColored(Muted(), "%s", line);
+	ImGui::TextColored(Muted(), "%s", FormatText(L("Tested on %s moments of %d replays it never learned from, %s.").c_str(),
+		Commas(card.windows).c_str(), card.replays, LongDate(card.date).c_str()).c_str());
 	ImGui::TextColored(Muted(), "%s", L("Each score compares the bot with what the player really did from the same moments: 100 = the same.").c_str());
 	ImGui::TextColored(Muted(), "%s", L("Mistakes the bot makes less often than the player score above 100 (in blue).").c_str());
 	ImGui::SameLine();
@@ -335,7 +328,7 @@ void Draw(const Card& card, const std::string& playerName, View& view, float bot
 		const float pad = 10;
 		draw->AddText(ImVec2(p.x + pad, p.y + pad * 0.7f), ImGui::GetColorU32(ImGuiCol_Text), c.title.c_str());
 		char score[16];
-		sprintf_s(score, c.score >= 0 ? "%.0f" : "-", c.score);
+		_snprintf_s(score, _TRUNCATE, c.score >= 0 ? "%.0f" : "-", c.score);
 		const float big = ImGui::GetFontSize() * 1.5f;
 		ImFont* font = ImGui::GetFont();
 		const ImVec2 ss = font->CalcTextSizeA(big, FLT_MAX, 0, score);
@@ -475,9 +468,9 @@ void Draw(const Card& card, const std::string& playerName, View& view, float bot
 						const double d = atof(r.bot.c_str()) - atof(r.player.c_str());
 						char diff[32];
 						if (m.rowFormat == "pct")
-							sprintf_s(diff, "%+.1f %s", d * 100.0, L("pts").c_str());
+							_snprintf_s(diff, _TRUNCATE, "%+.1f %s", d * 100.0, L("pts").c_str());
 						else
-							sprintf_s(diff, "%+.1f", d);
+							_snprintf_s(diff, _TRUNCATE, "%+.1f", d);
 						const ImVec4 muted = Muted();
 						rightAligned(diff, &muted);
 					}

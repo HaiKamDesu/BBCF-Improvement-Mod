@@ -71,7 +71,7 @@ Step 4 checks, 2026-10-17, all under `BBCF_IM_LAA_STRESS=1` (everything above 2 
   the stock exe and stressed gave the same 216 lines (HP and both positions).
 - Replay rewind (a snapshot restore) and replay takeover into training both worked.
 - Stage sweep: every selectable stage loaded, a walk-in combo damaged the dummy, and the game returned to
-  character select, each step checked by an expectation (bbcf-agentctl `expectlog`/`expectpixel`/
+  character select, each step checked by an expectation (bbcfctl `expectlog`/`expectpixel`/
   `presspixel`; the stage cursor is logged as `[Probe] stage x= y=`). Stage variants (y != 0) not swept.
 - Static: every BBCF allocation result is null-checked with `je`; no signed test of a fresh pointer
   (4 scanner hits, all false positives). BBCF imports no VirtualAlloc; all its memory is CRT heap.

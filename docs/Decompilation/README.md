@@ -5,7 +5,8 @@ any part of it, and replace the parts that are broken with C++ in the mod. Metho
 approach. Take one subsystem, document every function in it, rewrite it in C++ inside the mod,
 redirect the original functions to the rewrite, verify in-game, move on.
 
-How to work on this: the `bbcf-decompile` skill (`.claude/skills/bbcf-decompile/SKILL.md`).
+How to work on this: follow the method above, one subsystem at a time, and record each step in
+the ledger below ([Levels](#levels), [Progress](#progress), [Subsystems](#subsystems)).
 Joining in from another machine: [LocalSetup.md](LocalSetup.md) builds the same decompile from your
 own copy of BBCF.exe (`tools/decomp/build_local_decomp.sh`), and explains why we never upload it.
 
@@ -88,6 +89,7 @@ below is from 2026-10-07:
 | Subsystem | Doc | Status | Rewrite |
 |---|---|---|---|
 | Network-entry profile sync (D-Code sync task) | [ProfileSync.md](ProfileSync.md) | **rewritten** (task L3, helpers L2) | `src/Network/ProfileSync.cpp` |
+| Match result upload (post-match profile upload scheduling) | [ResultUpload.md](ResultUpload.md) | **rewritten** (scheduler + poll L3, transport L2) | `src/Network/ResultUpload.cpp` |
 | Profile transport (tus/read, tus/write, session, latch) | `docs/Research/DCodeNetworkStallBug.md` | partial L1/L2 | hooks only |
 | Controllers and input assignment | [Controllers.md](Controllers.md) | **core L2** (256 fn: L2 135, L1 121, L0 0; 18.2% of its code at L2+). Device layer, controller tasks, wrappers, id getters, named queries and key-config apply are L2. Section 6 maps the game's key-config screens (battle/menu editors, char-select Current Set, capture, glyphs) and the per-device binding design. Their open, capture and page handlers are L2; the editor bodies, DInput internals, id-writer bodies and JVS remain L1 | none yet (rewrite answers in sections 0 and 6) |
 | Online lobby system (ranked, player rooms, Steam lobbies, Arc server client, network task, GGPO connection, matchmaking UI) | [Lobby.md](Lobby.md) + parts `Lobby_A`..`Lobby_F` | **mapped** (1,289 fn: L2 333, L1 956, L0 0). Every create/search/join/leave/connect/timeout/failure path is L2; verdict per symptom and confirmed bugs in Lobby.md | none yet (fix order proposed in Lobby.md) |
@@ -102,6 +104,7 @@ below is from 2026-10-07:
 | Sprite rendering: entity draw lists, render command buffer, sprite-quad command, sorted draw list, item draw | [SpriteRendering.md](SpriteRendering.md) | **mapped** on the fighter path (13 fn, L1/L2; payload layout and sort order L2, checked in the asm and in game 2026-12-18) | the in-game hats (`src/Game/HatRenderer.cpp`, shipping since 2026-12-19, Kokonoe only): three call-site patches + the character select picture at BeginScene |
 | Desync checker (checksum stream and hashed objects, fix-ups, compare/confirm/send/recv on channel 4, overlay, offline stream production) | [DesyncChecker.md](DesyncChecker.md) | **mapped** (about 80 fn, conventions checked in the asm; checker, stream, store save/hash path, hash methods and fix-ups L2). Exact hashed and zeroed byte ranges for CCharBase and entities. Confirmed-before-sent proof (conditional on open question 1). Blue-beat burst desync traced to a local-only bit (`+0x260` 0x80000, set at 0x005C1FEF). Static only | none yet (hook design H1-H4 in the doc) |
 | Replay file header (who writes each field, per-side blocks, round records, time stamps) | [ReplayHeader.md](ReplayHeader.md) | **mapped** (13 fn, L1/L2; every header field placed, checked against 26,266 files). Static only | read by the replay server (migration 009), not by the mod |
+| Text objects: layout, inline `^` codes, token reader, the line 995 assert | [LocalizeText.md](LocalizeText.md) | **mapped** around the token reader (7 fn: L2 2, L1 5; conventions checked in the asm). Root cause of the player-name crash | `src/Game/CaretTextGuard.cpp`: entry hook on the token reader, an unclosed `^` code reads as a plain `^` |
 | Spectator input sync | `docs/Research/SpectatorDesyncInvestigation.md` | one function L2 | none |
 | Training reset | `docs/Research/ResetLabOverride.md` | one function L2 | hook |
 

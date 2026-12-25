@@ -4,11 +4,6 @@
 
 #include <string>
 
-struct IdleActionToggles
-{
-	bool ukemiStaggerHit = false;
-};
-
 class PlayerExtendedData
 {
 public:
@@ -54,10 +49,31 @@ public:
 	*/
 	bool isMovingVertically() const;
 
+	/**
+	 * @return true if the character is in blockstun or hitstun.
+	*/
+	bool isInStun() const { return isBlocking() || isInHitstun(); }
+
+	/**
+	 * @return true if the character was in blockstun or hitstun on the previous frame.
+	*/
+	bool wasInStun() const { return previousInStun; }
+
+	/**
+	 * @return true if the action changed since the previous frame.
+	*/
+	bool actionChanged() const;
+
+	/**
+	 * @return true on the frame the character goes from a hit/block reaction (stun, knockdown,
+	 * wakeup, tech) straight into a move of its own, with no idle frame in between: a reversal
+	 * on the first actionable frame. That frame is when it became free to act.
+	*/
+	bool leftReactionIntoOwnMove() const;
+
 private:
 	CharData* charData;
 	std::string previousAction;
 	int32_t previousPositionY;
+	bool previousInStun = false;
 };
-
-extern IdleActionToggles idleActionToggles;

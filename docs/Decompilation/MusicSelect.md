@@ -494,6 +494,11 @@ eax and the flags are dead there: the next instructions are `mov ecx,edi; call`.
 it. No restore step is needed, and other readers of entry 0 are untouched. It runs on the loader
 worker, so `s_matchR3` must be written before the scene change (it is: FinishToMatch).
 
+Option A2 is in use since 2026-12-24 for the match's first song (`MusicManager` "The match's
+first song, loaded by the game"): the stub hands the loader the opening song's .pac for whatever
+id esi holds, so the playlist's or the decider's song starts with the round intro instead of
+replacing the game's song after it.
+
 Do **not** use the Jukebox path (`MusicManager::PlayTrackPhysically`) for this. It tears down and
 rebuilds BGM bank 13 mid-match: heavier, and only needed for a change after the load.
 

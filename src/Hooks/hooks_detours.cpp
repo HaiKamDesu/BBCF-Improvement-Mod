@@ -42,6 +42,7 @@ typedef HRESULT(WINAPI* D3DXCreateSprite_t)(LPDIRECT3DDEVICE9 pDevice, LPD3DXSPR
 typedef SteamAPICall_t(__fastcall* RequestLobbyList_t)(ISteamMatchmaking*);
 typedef bool (WINAPI* SteamAPI_Init_t)();
 typedef void (__cdecl* SteamAPI_RunCallbacks_t)();
+typedef void (__cdecl* SteamAPI_WriteMiniDump_t)(uint32 exceptionCode, void* exceptionInfo, uint32 buildId);
 typedef void (__cdecl* SteamAPI_RegisterCallResult_t)(class CCallbackBase* pCallback, SteamAPICall_t hAPICall);
 typedef void (__cdecl* SteamAPI_UnregisterCallResult_t)(class CCallbackBase* pCallback, SteamAPICall_t hAPICall);
 typedef HWND(__stdcall* CreateWindowExW_t)(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName,
@@ -73,6 +74,7 @@ D3DXCreateSprite_t orig_D3DXCreateSprite;
 RequestLobbyList_t orig_RequestLobbyList;
 SteamAPI_Init_t orig_SteamAPI_Init;
 SteamAPI_RunCallbacks_t orig_SteamAPI_RunCallbacks;
+SteamAPI_WriteMiniDump_t orig_SteamAPI_WriteMiniDump;
 SteamAPI_RegisterCallResult_t orig_SteamAPI_RegisterCallResult;
 SteamAPI_UnregisterCallResult_t orig_SteamAPI_UnregisterCallResult;
 CreateWindowExW_t orig_CreateWindowExW;
@@ -2112,6 +2114,24 @@ bool WINAPI hook_SteamAPI_Init()
 	return ret;
 }
 
+// BBCF's SE translator (static 0x0044E740, where hooks_bbcf's SetDumpfileCommentString sits)
+// writes a Steam minidump, bbcf_<build>_crash_<time>.mdmp, into the GAME FOLDER for every crash of
+// the main thread. A hidden Ghost Bots worker copy that crashes is restarted by the copy that
+// started it, so a build whose workers keep crashing left one there every few seconds (Toby
+// 2026-12-22: 534 files after an hour of combo routes). Workers only: the mod's own crash handling
+// still runs for them (one bundle per session, see ClaimWorkerCrashBundle), and the game the
+// player started keeps Steam's dump as before.
+void __cdecl hook_SteamAPI_WriteMiniDump(uint32 exceptionCode, void* exceptionInfo, uint32 buildId)
+{
+	if (BotFarm::IsWorker())
+	{
+		LOG(0, "[Crash] Worker copy: Steam's minidump (code 0x%08X) not written to the game folder\n", exceptionCode);
+		return;
+	}
+	if (orig_SteamAPI_WriteMiniDump)
+		orig_SteamAPI_WriteMiniDump(exceptionCode, exceptionInfo, buildId);
+}
+
 void __cdecl hook_SteamAPI_RunCallbacks()
 {
 	if (!orig_SteamAPI_RunCallbacks)
@@ -2697,6 +2717,11 @@ bool placeHooks_detours()
 	// if (pSteamAPI_ISteamUserStats_FindLeaderboard) orig_SteamAPI_ISteamUserStats_FindLeaderboard = ...
 	orig_SteamAPI_ISteamUserStats_UploadLeaderboardScore = (SteamAPI_ISteamUserStats_UploadLeaderboardScore_t)InstallDetour(pSteamAPI_ISteamUserStats_UploadLeaderboardScore, (LPBYTE)hook_SteamAPI_ISteamUserStats_UploadLeaderboardScore, "SteamAPI_ISteamUserStats_UploadLeaderboardScore");
 	orig_CreateWindowExW = (CreateWindowExW_t)InstallDetour(pCreateWindowExW, (LPBYTE)hook_CreateWindowExW, "CreateWindowExW");
+	if (BotFarm::IsWorker() && hM_steam_api)
+	{
+		PBYTE pSteamAPI_WriteMiniDump = (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_WriteMiniDump");
+		orig_SteamAPI_WriteMiniDump = (SteamAPI_WriteMiniDump_t)InstallDetour(pSteamAPI_WriteMiniDump, (LPBYTE)hook_SteamAPI_WriteMiniDump, "SteamAPI_WriteMiniDump");
+	}
 
 	return true;
 }

@@ -6,7 +6,7 @@
 #     the mute, so sync tests still work);
 #   - everything after this goes through BBCF_IM\testlink_cmd.txt, never input.
 # Usage: tools/testlink/boot_quiet.sh A B      (instances under D:\BBCF_Test)
-# Needs: bbcf-agentctl (BBCFCTL, default /mnt/c/Users/Usuario/bbcf-agentctl/bbcfctl),
+# Needs: bbcfctl (BBCFCTL, default /mnt/c/Users/Usuario/bbcf-agentctl/bbcfctl),
 #        audiosync.exe (AUDIOSYNC, default /mnt/d/Temp/audiosync/audiosync.exe).
 CTL=${BBCFCTL:-/mnt/c/Users/Usuario/bbcf-agentctl/bbcfctl}
 AS=${AUDIOSYNC:-/mnt/d/Temp/audiosync/audiosync.exe}

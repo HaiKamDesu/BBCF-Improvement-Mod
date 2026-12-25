@@ -55,8 +55,7 @@ namespace MainMenu
 
 		Overlays_Hitboxes,
 		Overlays_FrameStep,
-		Overlays_FrameAdvantage,
-		Overlays_FrameHistory,
+		Overlays_FrameHistory,      // the "Frame data" section (frame bar, advantage, gaps)
 		Overlays_HpNumbers,
 		Overlays_InputDisplay,
 		Overlays_ComboData,

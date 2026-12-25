@@ -852,8 +852,8 @@ void DebugWindow::DrawRoomSection()
 
 			const char* name = g_interfaces.pRoomManager->GetPlayerSteamName(member->steamId);
 
-			char buf[128];
-			sprintf_s(buf, "%s##%d", name, i + 1);
+			char buf[160]; // a Steam name is up to 128 bytes
+			_snprintf_s(buf, _TRUNCATE, "%s##%d", name, i + 1);
 
 			if (ImGui::TreeNode(buf))
 			{
@@ -881,8 +881,8 @@ void DebugWindow::DrawRoomSection()
 
 			const char* name = g_interfaces.pRoomManager->GetPlayerSteamName(member->steamId);
 
-			char buf[128];
-			sprintf_s(buf, "%s##%d", player.steamName.c_str(), player.roomMemberIndex);
+			char buf[160]; // a Steam name is up to 128 bytes
+			_snprintf_s(buf, _TRUNCATE, "%s##%d", player.steamName.c_str(), player.roomMemberIndex);
 
 			if (ImGui::TreeNode(buf))
 			{
@@ -906,8 +906,8 @@ void DebugWindow::DrawRoomSection()
 			{
 				const RoomMemberEntry* member = g_interfaces.pRoomManager->GetRoomMemberEntryByIndex(player.roomMemberIndex);
 
-				char buf[128];
-				sprintf_s(buf, "%s##%d", player.steamName.c_str(), player.roomMemberIndex);
+				char buf[160]; // a Steam name is up to 128 bytes
+				_snprintf_s(buf, _TRUNCATE, "%s##%d", player.steamName.c_str(), player.roomMemberIndex);
 
 				if (ImGui::TreeNode(buf))
 				{
@@ -925,8 +925,8 @@ void DebugWindow::DrawRoomSection()
 			{
 				const RoomMemberEntry* member = g_interfaces.pRoomManager->GetRoomMemberEntryByIndex(player.roomMemberIndex);
 
-				char buf[128];
-				sprintf_s(buf, "%s##%d", player.steamName.c_str(), player.roomMemberIndex);
+				char buf[160]; // a Steam name is up to 128 bytes
+				_snprintf_s(buf, _TRUNCATE, "%s##%d", player.steamName.c_str(), player.roomMemberIndex);
 
 				if (ImGui::TreeNode(buf))
 				{

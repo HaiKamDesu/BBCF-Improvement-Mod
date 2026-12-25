@@ -413,8 +413,8 @@ scene step run on the game thread inside the task tick.
 
 ## Verified in-game (2026-11-11)
 
-The mod's automation feed (`src/Core/Automation.cpp`, on only when bbcf-agentctl asks) publishes
-this contract every frame, and `bbcf-agentctl/sections/go-main-menu` + `go-training` drive the whole
+The mod's automation feed (`src/Core/Automation.cpp`, on only when the test control tool bbcfctl asks) publishes
+this contract every frame, and `bbcfctl/sections/go-main-menu` + `go-training` drive the whole
 path with it: cold launch to a live training round in 31 s, every press landing on the first
 ready frame and verified by the field it changes.
 
@@ -446,7 +446,7 @@ ready frame and verified by the field it changes.
   setting and automation boot=2/3 (`src/Core/Automation.cpp` DirectToCharSelect).
 - **Character targeting: works.** Writing the panel's cursor to the recentre point
   `((x+16)*2/3, (y+24)*2/3)` from the portrait table makes the game's own hit-test pick that
-  character on the next tick. Checked for every id 0..34 (bbcf-agentctl `check-css-targets`, 2 s
+  character on the next tick. Checked for every id 0..34 (bbcfctl `check-css-targets`, 2 s
   for all). Id 35 (Jubei) has `css+0x20C[35] == 0` on the dev install: `+0x20C[char]` is the
   unlocked table (the game draws the padlock icon 0x5E over a portrait whose entry is 0 while
   `+0x30C[char]` is set), so the command refuses it, as the game would.

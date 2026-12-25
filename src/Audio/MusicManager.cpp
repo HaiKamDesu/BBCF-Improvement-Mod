@@ -1126,31 +1126,310 @@ void MusicManager::AdoptGameSong(int trackId) {
     m_songPlaybackFrames = 0;
     m_songStartTime = std::chrono::steady_clock::now();
     m_adoptClock = true;
-    LogMusic("MusicManager: the match's song is track %d as the decider hears it (%d frames)\n", trackId, m_currentTrackDurationFrames);
+    LogMusic("MusicManager: the match's song is track %d, loaded by the game (%d frames)\n", trackId, m_currentTrackDurationFrames);
 }
 
 void MusicManager::SetFollowOpener(int (*provider)()) { g_followOpener = provider; }
 
+// ---- The match's first song, loaded by the game ------------------------------------------------
+// The match loader (0x555A20) builds the match song's path from its table entry at 0x5566E4,
+// `push [0x9DC650 + esi*4]` with esi = engine+0x1690 (docs/Decompilation/MusicSelect.md, "option
+// A2"). The game then loads that file into file slot 0x3F and starts cue 0 of it with the round
+// intro (online, on the same netplay frame on both sides). Until 2026-12-24 the mod let it load
+// the game's song and replaced it with PlayTrack once the match was running: once the match's
+// song list was decided (20 frames) or, with music shared, once the intro was over - so the
+// game's song (or this side's replacement of it) was heard first, for a fraction of a second to
+// a whole intro (Kam vs Heythan 12-24, Rayan 12-24 on 9.0: "the first second or so of the vanilla
+// track plays before the replacement track"). The hook hands the loader the opening song's own
+// file instead; every file the Jukebox plays is a BGM .pac whose cue 0 is the song (custom songs
+// carry the 000_btl_rg template, replacements the original's sound bank), so the game plays it
+// as it would its own. engine+0x1690 keeps the game's song id, so nothing the game checks later
+// sees a different song. Published on the game thread, read where the loader runs.
+namespace {
+    int (*g_peekFollowOpener)() = nullptr;
+
+    constexpr uintptr_t kMatchSongPushRva = 0x001566E4;   // push dword [esi*4 + 0x9DC650] (7 bytes)
+    constexpr uintptr_t kMatchSongBackRva = 0x001566EB;   // mov ecx, edi; call 0x45F8D0 (string append)
+    constexpr uintptr_t kBgmTableRva = 0x005DC650;
+
+    struct MatchOpenerShared {
+        int track = -1;                     // -1: the game's own song
+        char entry[200] = {};               // relative to data/sound/BGM/, with .pac
+        char fullPath[MAX_PATH] = {};       // to check it is still there
+        uint8_t skip[kGameSongSlots] = {};  // game songs with a playlist of their own: those stay
+    };
+    SRWLOCK g_openerLock = SRWLOCK_INIT;
+    MatchOpenerShared g_openerShared;
+    char g_openerEntry[200] = {};          // what the loader was handed (it copies it at once)
+    volatile LONG g_openerLoaded = -1;     // the track the loader took for the coming match
+    volatile LONG g_openerLoadedFor = -1;  // the game song slot it stood in for
+    volatile LONG g_openerLoadedTick = 0;
+    uintptr_t g_matchSongBack = 0;
+    bool g_matchSongHooked = false;
+
+    // On the loader's thread: the entry the game reads, or the opening song's in its place.
+    const char* __cdecl MatchSongEntry(int slot) {
+        const char* original = nullptr;
+        __try {
+            original = reinterpret_cast<const char* const*>((uintptr_t)GetModuleHandleA(nullptr) + kBgmTableRva)[slot];
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            original = nullptr;
+        }
+        InterlockedExchange(&g_openerLoaded, -1);
+        if (slot < 0 || slot >= kGameSongSlots) return original;
+        int track = -1;
+        AcquireSRWLockShared(&g_openerLock);
+        if (g_openerShared.track >= 0 && !g_openerShared.skip[slot] && g_openerShared.entry[0] &&
+            GetFileAttributesA(g_openerShared.fullPath) != INVALID_FILE_ATTRIBUTES) {
+            track = g_openerShared.track;
+            strcpy_s(g_openerEntry, g_openerShared.entry);
+        }
+        ReleaseSRWLockShared(&g_openerLock);
+        if (track < 0) return original;
+        InterlockedExchange(&g_openerLoadedFor, slot);
+        InterlockedExchange(&g_openerLoadedTick, (LONG)GetTickCount());
+        InterlockedExchange(&g_openerLoaded, track);
+        LogMusic("MusicManager: the match loader takes track %d (%s) in place of game song %d (%s)\n",
+            track, g_openerEntry, slot, original ? original : "?");
+        return g_openerEntry;
+    }
+
+    void __declspec(naked) MatchSongStub() {
+        __asm {
+            push ecx
+            push edx
+            push esi
+            call MatchSongEntry
+            add esp, 4
+            pop edx
+            pop ecx
+            push eax
+            jmp dword ptr [g_matchSongBack]
+        }
+    }
+
+    void InstallMatchSongHook() {
+        static bool s_tried = false;
+        if (s_tried) return;
+        uint8_t* base = (uint8_t*)GetBbcfBaseAdress();
+        if (!base) return;
+        s_tried = true;
+        bool expected = false;
+        __try {
+            // push dword [esi*4 + table]; mov ecx, edi; call rel32 - the table address relocated.
+            const uint8_t* site = base + kMatchSongPushRva;
+            const uint32_t table = (uint32_t)(uintptr_t)(base + kBgmTableRva);
+            expected = site[0] == 0xFF && site[1] == 0x34 && site[2] == 0xB5 && memcmp(site + 3, &table, 4) == 0 &&
+                site[7] == 0x8B && site[8] == 0xCF && site[9] == 0xE8;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            expected = false;
+        }
+        if (!expected) {
+            LogMusic("MusicManager: the match loader's code is not what was expected; the match's first song replaces the game's once the match runs\n");
+            return;
+        }
+        g_matchSongBack = (uintptr_t)(base + kMatchSongBackRva);
+        uint8_t patch[7] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90 };
+        const int32_t rel = (int32_t)((uintptr_t)&MatchSongStub - (uintptr_t)(base + kMatchSongPushRva + 5));
+        memcpy(patch + 1, &rel, 4);
+        DWORD old = 0;
+        uint8_t* at = base + kMatchSongPushRva;
+        if (!VirtualProtect(at, sizeof(patch), PAGE_EXECUTE_READWRITE, &old)) {
+            LogMusic("MusicManager: the match loader hook could not be placed\n");
+            return;
+        }
+        memcpy(at, patch, sizeof(patch));
+        VirtualProtect(at, sizeof(patch), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), at, sizeof(patch));
+        g_matchSongHooked = true;
+        LogMusic("MusicManager: the match loader loads the match's first song itself\n");
+    }
+
+    // OnMatchInit: what the loader took for this match (-1: the game's own song). A load more
+    // than a minute old, or for another song than the match's, was not this match's.
+    int TakeLoadedOpener(int* gameSlot) {
+        const int track = (int)InterlockedExchange(&g_openerLoaded, -1);
+        *gameSlot = (int)g_openerLoadedFor;
+        if (track < 0) return -1;
+        if (GetTickCount() - (DWORD)g_openerLoadedTick > 60000) {
+            LogMusic("MusicManager: the match loader took track %d over a minute ago: not this match's\n", track);
+            return -1;
+        }
+        int now = -1;
+        __try {
+            now = *(int*)((uintptr_t)GetModuleHandleA(nullptr) + AUDIO_MGR_RVA + BGM_ID_OFFSET);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            now = -1;
+        }
+        if ((now & ~0x300) != *gameSlot) {
+            LogMusic("MusicManager: the match loader took track %d for game song %d, but the match's is %d\n", track, *gameSlot, now);
+            return -1;
+        }
+        return track;
+    }
+}
+
+void MusicManager::SetPeekFollowOpener(int (*provider)()) { g_peekFollowOpener = provider; }
+
+void MusicManager::ClearPublishedOpener() {
+    AcquireSRWLockExclusive(&g_openerLock);
+    g_openerShared.track = -1;
+    g_openerShared.entry[0] = 0;
+    g_openerShared.fullPath[0] = 0;
+    memset(g_openerShared.skip, 0, sizeof(g_openerShared.skip));
+    ReleaseSRWLockExclusive(&g_openerLock);
+}
+
+bool MusicManager::OnVictoryScreen() const {
+    return g_gameVals.pMatchState && *g_gameVals.pMatchState == MatchState_VictoryScreen;
+}
+
+// The song OnMatchInit would open the coming match on, as far as it can be told now; -1 for the
+// game's own song (or one the loader should not be handed).
+int MusicManager::MatchOpenerToLoad() {
+    if (!IsTrackOverrideMode()) return -1;   // versus, online and training only (replays keep theirs)
+    if (g_peekFollowOpener) {
+        const int follow = g_peekFollowOpener();
+        if (follow == -3) return -1;    // listening along, and not by the loader
+        if (follow >= 0) return follow; // the decider's, which OnMatchInit will follow
+    }
+    // This side's own: as OnMatchInit decides it (it takes this very draw).
+    return PredictOpener();
+}
+
+void MusicManager::PublishMatchOpener() {
+    if (!m_initialized) return;
+    InstallMatchSongHook();
+    // Outside a match, and on its victory screen: an offline rematch loads the next match from
+    // there without leaving the match scene.
+    if (!g_matchSongHooked || (IsInMatch() && !OnVictoryScreen())) return;
+    MatchOpenerShared next;
+    memset(&next, 0, sizeof(next));   // compared and copied whole, padding included
+    next.track = -1;
+    const int track = MatchOpenerToLoad();
+    const char* name = track >= 0 ? GetBgmFilename(track) : nullptr;
+    if (name && strlen(name) + 5 <= sizeof(next.entry) - 16) {
+        next.track = track;
+        _snprintf_s(next.entry, _TRUNCATE, "%s.pac", name);
+        if (_snprintf_s(next.fullPath, _TRUNCATE, "%s\\data\\Sound\\BGM\\%s.pac", GetGameDirectory().c_str(), name) < 0)
+            next.track = -1;
+        // A game song with a playlist of its own opens on that (DecideSongList): left to it.
+        if (m_listsSet) {
+            for (int slot = 0; slot < kGameSongSlots; ++slot) {
+                int song = GameSongToTrackId(slot);
+                if (song < 0) continue;
+                if (song == RebellionIII::kBaseTrackId && RebellionIII::Effective()) song = RebellionIII::kTrackId;
+                const auto it = m_songLists.find(song);
+                next.skip[slot] = it != m_songLists.end() && it->second.ids.size() >= 2;
+            }
+        }
+    }
+    if (next.track < 0) { next.entry[0] = 0; next.fullPath[0] = 0; memset(next.skip, 0, sizeof(next.skip)); }
+    AcquireSRWLockShared(&g_openerLock);
+    const bool same = memcmp(&next, &g_openerShared, sizeof(next)) == 0;
+    ReleaseSRWLockShared(&g_openerLock);
+    if (same) return;
+    AcquireSRWLockExclusive(&g_openerLock);
+    memcpy(&g_openerShared, &next, sizeof(next));
+    ReleaseSRWLockExclusive(&g_openerLock);
+    if (next.track >= 0)
+        LogMusic("MusicManager: the next match's first song, for the game to load: track %d (%s)\n", next.track, next.entry);
+    else
+        LogMusic("MusicManager: the next match opens on the game's own song\n");
+}
+
+// OnMatchInit, the loader having loaded `trackId` in place of game song slot `gameSong`: the mod
+// keeps track of it as if it had played it (the playlist, the Jukebox, music sharing), and leaves
+// the banks to the game.
+void MusicManager::AdoptLoadedOpener(int trackId, int gameSong) {
+    const int gameTrack = GameSongToTrackId(gameSong);
+    if (IsNativeGameTrackId(gameTrack)) {
+        m_gameMusicId = gameTrack;
+        m_anchorTrackId = gameTrack;
+    }
+    AdoptGameSong(trackId);
+    m_reclockGameSong = false;
+    // The song playing is this track, whatever the game's song id reads; but the banks are the
+    // game's own (m_modControllingBgm / m_customBgmLoaded stay false: nothing to clear at the
+    // match's end, the confirm dialog or a scene exit, exactly as for the game's own song).
+    m_openerLoaded = true;
+    if (IsTrackOverrideMode())
+        m_lastPlaylistTrackId = trackId;
+    const char* bgmName = GetBgmFilename(trackId);
+    char blocks[96];
+    FormatPlayerSetupBlocks(blocks, sizeof(blocks));
+    char diag[320];
+    sprintf_s(diag, sizeof(diag),
+        "track %d (%s, %s) reason=match opener, loaded by the game online=%d matchState=%d sessionFrame=%d %s",
+        trackId, bgmName ? bgmName : "?", TrackKind(trackId, bgmName ? bgmName : ""),
+        (g_interfaces.pRoomManager && g_interfaces.pRoomManager->IsRoomFunctional()) ? 1 : 0,
+        m_lastMatchState, DesyncDiagnostics::GetSessionFrame(), blocks);
+    LogMusic("[Jukebox] changed to %s\n", diag);
+    DesyncDiagnostics::NoteMusicChange(diag);
+}
+
 int MusicManager::PredictOpener() {
-    if (IsInMatch()) return -1;
+    if (IsInMatch() && !OnVictoryScreen()) return -1;
     // The same question OnMatchInit will ask, asked now. The mode is the match's to be (online
     // or versus), not the menu's, so it is not checked here; OnMatchInit only uses the draw
     // when the match does override its song.
     const bool isRematch = m_rematchPending;
     const MatchTrackChoice choice = isRematch ? m_rematchTrackChoice : m_matchStartTrackChoice;
     if (!m_enabled || choice == MatchTrackChoice::CharacterSelectTrack) { m_predictedOpener = -1; return -1; }
-    if (m_predictedOpener >= 0 && m_predictedRematch == isRematch) return m_predictedOpener;
+    // Drawn once and kept until the match plays it, for as long as the question stays the same.
+    // Keyed on the choice, not on the rematch flag (Scumplank 2026-12-22): switching "Play the
+    // last one" to "Next song" kept the last one's draw, so the match opened on the same song
+    // again; and the flag flipping on the way back to character select drew a second time,
+    // skipping a song of an in-order playlist.
+    // Also keyed on the last song played: going back to character select forgets it, and the
+    // match then starts the list as OnMatchInit would (not "the last one" of the set before).
+    if (m_predictedOpener >= 0 && m_predictedChoice == choice && m_predictedLast == m_lastPlaylistTrackId) return m_predictedOpener;
     int pick = -1;
     const int last = m_lastPlaylistTrackId;
+    UndoPeek();   // the last match's "next song" never played: the list goes on from before it
+    // A draw for the other question (the rematch's, then back to character select) never
+    // played either. Asked only while someone listened along before; asked before every match
+    // now (the match loader hook), so this keeps an in-order list from skipping a song.
+    if (m_predictHeld) { RestoreListState(m_prePredict); m_predictHeld = false; }
+    // The match is over (or this is a menu): drawn the way OnMatchInit draws, from "Every match"
+    // with a fresh deck, not from the last match song's own playlist, which stays active until
+    // the next OnMatchInit (asked from the victory screen now, and after it by music sharing).
+    m_songListActive = false;
+    m_songPos = -1;
+    m_listDeck.clear();
+    m_listDeckUsed = false;
+    m_listDone = false;
     if (choice == MatchTrackChoice::LastPlayedTrack && last >= 0 && GetBgmFilename(last) && IsTrackEnabled(last))
         pick = last;
     else {
         int startFrom = last >= 0 ? last : m_anchorTrackId;
         if (!GetBgmFilename(startFrom)) startFrom = -1;
-        pick = SelectNextTrackAfter(startFrom);
+        m_prePredict = SaveListState();
+        m_predictHeld = true;
+        pick = OpenerAfter(startFrom);
     }
     m_predictedOpener = pick;
-    m_predictedRematch = isRematch;
+    m_predictedChoice = choice;
+    m_predictedLast = last;
+    return pick;
+}
+
+int MusicManager::OpenerAfter(int startFrom) {
+    const int pick = SelectNextTrackAfter(startFrom);
+    if (pick >= 0 || !m_listsSet || m_songListActive || !m_listDone)
+        return pick;
+    // "Every match" set to "then repeat the last" has played to its end: the match opens on that
+    // last song. NextFromList's -1 means "the song goes on" inside a match, but at a match start
+    // it left the game's own song, for every match after the list's end until the game was
+    // restarted (Scumplank 2026-12-22: "it plays the game OST", queuedTrack=-1 with choice=1).
+    const std::vector<int>& ids = m_everyList.ids;
+    if (m_everyPos >= 0 && m_everyPos < (int)ids.size()) {
+        LogMusic("MusicManager: \"Every match\" has played to its end: the match opens on its last song (track %d)\n", ids[m_everyPos]);
+        return ids[m_everyPos];
+    }
     return pick;
 }
 
@@ -1162,6 +1441,14 @@ void MusicManager::OnMatchInit() {
     const MatchTrackChoice choice = isRematch ? m_rematchTrackChoice : m_matchStartTrackChoice;
     const bool overrideTrack = IsTrackOverrideMode() && choice != MatchTrackChoice::CharacterSelectTrack;
     const int lastPlaylistTrack = m_lastPlaylistTrackId;
+    UndoPeek();   // a draw told ahead in the last match whose song never played
+    // PredictOpener's draw for another question (or for a match that plays no opening song)
+    // never plays: the list goes on from before it.
+    const bool predictionFits = overrideTrack && m_predictedOpener >= 0 && m_predictedChoice == choice && m_predictedLast == lastPlaylistTrack;
+    if (m_predictHeld && !predictionFits) {
+        RestoreListState(m_prePredict);
+        m_predictHeld = false;
+    }
     m_matchInitSeen = true;
     m_matchStartMs = JukeboxPlayer::NowClockMs();
     m_rematchPending = false;
@@ -1188,6 +1475,7 @@ void MusicManager::OnMatchInit() {
     // fight's audio bank finishes initializing.
     m_customBgmLoaded = false;
     m_modControllingBgm = false;
+    m_openerLoaded = false;
     // Its id may be the last match's (a rematch: the same characters' song), which the
     // detection below would take for no change and leave on the last match's clock.
     m_reclockGameSong = true;
@@ -1218,7 +1506,7 @@ void MusicManager::OnMatchInit() {
         // cannot find. That matters because the anchor is not always known yet - entering
         // Training directly, the game's track has not been observed even once.
         // Drawn ahead already (music sharing told the listeners): that one, not a new draw.
-        if (m_pendingRematchTrackId < 0 && m_predictedOpener >= 0 && m_predictedRematch == isRematch && GetBgmFilename(m_predictedOpener)) {
+        if (m_pendingRematchTrackId < 0 && predictionFits && GetBgmFilename(m_predictedOpener)) {
             m_pendingRematchTrackId = m_predictedOpener;
             LogMusic("MusicManager: the match opens on track %d, drawn ahead\n", m_predictedOpener);
         }
@@ -1227,11 +1515,13 @@ void MusicManager::OnMatchInit() {
             if (!GetBgmFilename(startFrom)) {
                 startFrom = -1;
             }
-            m_pendingRematchTrackId = SelectNextTrackAfter(startFrom);
+            m_pendingRematchTrackId = OpenerAfter(startFrom);
         }
     }
 
     m_predictedOpener = -1;
+    m_predictHeld = false;   // the draw is this match's now
+    ClearPublishedOpener();  // this match's is loaded; the next one's is published from its victory screen
     // Listening along: the decider's opening song, made ready before the match.
     m_followingOpener = false;
     if (g_followOpener) {
@@ -1245,6 +1535,24 @@ void MusicManager::OnMatchInit() {
             m_pendingRematchTrackId = follow;
             m_followingOpener = true;
             LogMusic("MusicManager: the match opens on the decider's song (track %d)\n", follow);
+        }
+    }
+
+    // The match loader took this match's first song itself (the hook at 0x5566E4): it is what
+    // the game plays from the first moment, so nothing is queued to replace it.
+    {
+        int loadedFor = -1;
+        const int loaded = TakeLoadedOpener(&loadedFor);
+        if (loaded >= 0) {
+            if (m_pendingRematchTrackId < 0 || m_pendingRematchTrackId == loaded) {
+                if (m_pendingRematchTrackId < 0)
+                    LogMusic("MusicManager: the game loaded track %d for this match, which now opens on its own song: track %d stays\n", loaded, loaded);
+                m_pendingRematchTrackId = -1;
+                AdoptLoadedOpener(loaded, loadedFor);
+            } else {
+                LogMusic("MusicManager: the game loaded track %d for this match, but it opens on track %d: that one follows\n",
+                    loaded, m_pendingRematchTrackId);
+            }
         }
     }
 
@@ -1264,7 +1572,7 @@ namespace { int (*g_followNext)() = nullptr; }
 
 void MusicManager::Update() {
     if (!m_initialized) return;
-    if (m_matchInitSeen && !IsInMatch()) m_matchInitSeen = false;
+    if (m_matchInitSeen && !IsInMatch()) { m_matchInitSeen = false; m_openerLoaded = false; }
 
     PollCustomMusicDiscovery();
     PollPlaylistJobs();
@@ -1697,10 +2005,16 @@ void MusicManager::UpdateMusicState() {
 		if (played > 0) {
 			m_songStartTime = std::chrono::steady_clock::now() - std::chrono::milliseconds(played);
 			m_adoptClock = false;
+		} else if (MatchElapsedMs() >= 0.0 && MatchElapsedMs() < 15000.0) {
+			// Not started yet (online it waits for the other side): it is at its start, not
+			// counting the wait, so the Jukebox and music sharing do not read it as further on.
+			m_songStartTime = std::chrono::steady_clock::now();
+		} else {
+			m_adoptClock = false;   // no clock to read: counted from here
 		}
 	}
-	if (m_modControllingBgm || m_followingOpener) m_reclockGameSong = false;
-	if (validTrackId && !m_modControllingBgm && !m_followingOpener && (gameMusicId != m_currentTrackId || m_reclockGameSong)) {
+	if (m_modControllingBgm || m_followingOpener || m_openerLoaded) m_reclockGameSong = false;
+	if (validTrackId && !m_modControllingBgm && !m_followingOpener && !m_openerLoaded && (gameMusicId != m_currentTrackId || m_reclockGameSong)) {
 		m_reclockGameSong = false;
 		m_gameMusicId = gameMusicId;
 		m_currentTrackId = gameMusicId;
@@ -1821,10 +2135,65 @@ void MusicManager::SetFollowNext(int (*provider)()) { g_followNext = provider; }
 int MusicManager::PeekNextTrack() {
 	if (m_repeatSingle) return m_currentTrackId;
 	if (m_peekedNext == -3 || m_peekedFor != m_currentTrackId) {
+		// The last draw told ahead was for a song that is no longer on (picked over by hand,
+		// or the match ended): it never played, so the list does not move past it.
+		UndoPeek();
+		m_prePeek = SaveListState();
+		m_peekHeld = true;
 		m_peekedNext = SelectNextTrack();
 		m_peekedFor = m_currentTrackId;
 	}
 	return m_peekedNext;
+}
+
+// Music sharing tells listeners the next song while the current one plays (PeekNextTrack), and
+// that draw moves the playlist on. Online, every song change in a match (the game's song at
+// load, the opening track, a pick by hand) drew one, so the songs drawn for songs that never
+// ended were skipped: an in-order playlist jumped ahead each match, and one set to "then repeat
+// the last" ran out after a couple of matches (Scumplank 2026-12-22). A draw only counts once
+// its song plays.
+MusicManager::ListState MusicManager::SaveListState() const {
+	ListState st;
+	st.everyPos = m_everyPos;
+	st.songPos = m_songPos;
+	st.deck = m_listDeck;
+	st.deckUsed = m_listDeckUsed;
+	st.done = m_listDone;
+	st.shuffled = m_shuffledPlaylist;
+	st.shuffleIndex = m_shuffleIndex;
+	st.sequentialIndex = m_sequentialIndex;
+	return st;
+}
+
+// The song after this one: the draw told ahead for it (which now counts), else a new draw.
+int MusicManager::TakeNextTrack() {
+	if (m_peekedNext != -3 && m_peekedFor == m_currentTrackId) {
+		const int next = m_peekedNext;
+		m_peekHeld = false;
+		m_peekedNext = -3;
+		return next;
+	}
+	UndoPeek();
+	return SelectNextTrack();
+}
+
+void MusicManager::RestoreListState(const ListState& st) {
+	m_everyPos = st.everyPos;
+	m_songPos = st.songPos;
+	m_listDeck = st.deck;
+	m_listDeckUsed = st.deckUsed;
+	m_listDone = st.done;
+	m_shuffledPlaylist = st.shuffled;
+	m_shuffleIndex = st.shuffleIndex;
+	m_sequentialIndex = st.sequentialIndex;
+}
+
+void MusicManager::UndoPeek() {
+	if (m_peekHeld) {
+		RestoreListState(m_prePeek);
+		m_peekHeld = false;
+	}
+	m_peekedNext = -3;
 }
 
 void MusicManager::ChangeMusicIfNeeded(bool followOnly) {
@@ -1850,7 +2219,7 @@ void MusicManager::ChangeMusicIfNeeded(bool followOnly) {
 			return;
 		}
 		if (follow >= 0) {
-			m_peekedNext = -3;
+			UndoPeek();
 			if (PlayTrack(follow, false, "listen along: the decider's next song"))
 				return;
 		}
@@ -1881,8 +2250,7 @@ void MusicManager::ChangeMusicIfNeeded(bool followOnly) {
 	const PlayList* list = m_listsSet ? ActiveList() : nullptr;
 	int candidates = m_listsSet ? (list ? (int)list->ids.size() : 0) : (int)GetEnabledTracks().size();
 	// The pick told ahead (PeekNextTrack) is the one that plays.
-	int nextTrackId = (m_peekedNext != -3 && m_peekedFor == m_currentTrackId) ? m_peekedNext : SelectNextTrack();
-	m_peekedNext = -3;
+	int nextTrackId = TakeNextTrack();
 	while (nextTrackId >= 0 && candidates-- > 0) {
 		if (PlayTrack(nextTrackId, false, "rotation-track-ended"))
 			return;
@@ -2212,7 +2580,10 @@ static void ResolveBgmLoadName(const char* bgmName, bool mustBeWhatTheGameLoaded
 	char* out, size_t outSize) {
 	const std::string replacement = BgmReplacementManager::GetInstance()
 		.GetActiveReplacementPlayPath(bgmName, mustBeWhatTheGameLoaded);
-	strcpy_s(out, outSize, replacement.empty() ? bgmName : replacement.c_str());
+	// The replacement path is the user's own folder and file names: one too long for the
+	// buffer leaves it empty (the caller then finds no file) instead of ending the process.
+	if (strncpy_s(out, outSize, replacement.empty() ? bgmName : replacement.c_str(), _TRUNCATE) == STRUNCATE)
+		out[0] = '\0';
 }
 
 // Load a .pac off disk as the plain FPAC bytes everything below expects, taking off the
@@ -2333,7 +2704,8 @@ static int GetTrackDurationFramesFromPac(int trackId) {
 	// Anchored to the game folder: CreateFileA resolves a relative path against the working
 	// directory, which is not reliably the install folder (see PlayTrackPhysically).
 	char path[MAX_PATH];
-	sprintf_s(path, "%s\\data\\Sound\\BGM\\%s.pac", GetGameDirectory().c_str(), loadName);
+	if (!loadName[0] || _snprintf_s(path, _TRUNCATE, "%s\\data\\Sound\\BGM\\%s.pac", GetGameDirectory().c_str(), loadName) < 0)
+		return 0; // longer than MAX_PATH: CreateFileA could not open it anyway
 
 	HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
 		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -2527,8 +2899,15 @@ bool MusicManager::PlayTrackPhysically(uintptr_t modBase, int trackId, const cha
 	// Anchored to the game folder: this one is opened with CreateFileA, so a moved working
 	// directory would make it miss. The logical path below stays relative - that one is
 	// handed to the game, which resolves it its own way.
-	sprintf_s(physicalPath, "%s\\data\\Sound\\BGM\\%s.pac", GetGameDirectory().c_str(), bgmName);
-	sprintf_s(logicalPath, "data/sound/BGM/%s.pac", bgmName);
+	//
+	// Both are bounded: bgmName can be a custom song or a replacement in the user's own
+	// folders, and sprintf_s on one too long for the buffer ends the process with no log.
+	if (_snprintf_s(physicalPath, _TRUNCATE, "%s\\data\\Sound\\BGM\\%s.pac", GetGameDirectory().c_str(), bgmName) < 0 ||
+		_snprintf_s(logicalPath, _TRUNCATE, "data/sound/BGM/%s.pac", bgmName) < 0) {
+		LogMusic("MusicManager: BGM path too long to load (over %u characters): %s\n",
+			(unsigned)sizeof(physicalPath) - 1, bgmName);
+		return false;
+	}
 	LogMusic("MusicManager: Loading BGM file: %s (logical: %s)\n", physicalPath, logicalPath);
 
 	// --- STEP 1: Stop the current BGM audio and clear playController references ---
@@ -2905,6 +3284,7 @@ bool MusicManager::PlayTrack(int trackId, bool force, const char* reason) {
 	m_songPlaybackFrames = 0;
 	m_modControllingBgm = true; // the mod is now the authority on the current track
 	m_customBgmLoaded = true;   // we've taken over BGM; needs soft-reset on scene exit
+	m_openerLoaded = false;
 	if (IsTrackOverrideMode()) {
 		m_lastPlaylistTrackId = trackId;
 	}
@@ -3033,8 +3413,8 @@ void MusicManager::PlayNextTrack() {
         LogMusic("MusicManager: PlayNextTrack ignored - nothing of the Jukebox's plays here\n");
         return;
     }
-    // Pick the next track according to the current rotation mode.
-    int nextTrackId = SelectNextTrack();
+    // Pick the next track according to the current rotation mode (the one told ahead, if any).
+    int nextTrackId = TakeNextTrack();
     if (nextTrackId < 0) {
         LogMusic("MusicManager: PlayNextTrack - no enabled tracks\n");
         return;
@@ -3462,6 +3842,18 @@ void MusicManager::LoadPreferences() {
         return;
     }
 
+    // std::stoi threw on a hand-edited or cut-off file ("RotationMode=" or a non-number key),
+    // and nothing catches it on the way to BBCF's WinMain catch(...), which closes the game.
+    // Same numbers as stoi for every value it accepted; false where it threw.
+    auto parseInt = [](const std::string& text, int& out) {
+        const char* begin = text.c_str();
+        char* end = nullptr;
+        const long v = strtol(begin, &end, 10);
+        if (end == begin) return false;
+        out = (int)v;
+        return true;
+    };
+
     std::string line;
     std::string section;
     while (std::getline(file, line)) {
@@ -3488,14 +3880,15 @@ void MusicManager::LoadPreferences() {
             if (!key.empty() && key[0] != ';')
                 m_customTrackVolume[key] = (float)atof(value.c_str());
         } else if (section == "MusicTracks") {
-            int trackId = std::stoi(key);
-            bool enabled = (value == "1");
-            m_trackEnabled[trackId] = enabled;
+            int trackId = 0;
+            if (parseInt(key, trackId))
+                m_trackEnabled[trackId] = (value == "1");
         } else if (section == "Settings") {
             if (key == "Enabled") {
                 m_enabled = (value == "1");
             } else if (key == "RotationMode") {
-                int modeInt = std::stoi(value);
+                int modeInt = 2;
+                parseInt(value, modeInt);
                 if (modeInt == 1) m_rotationMode = MusicRotationMode::Sequential;
                 else m_rotationMode = MusicRotationMode::Shuffle; // 2 (and legacy 0 "Random")
             } else if (key == "RepeatSingle") {
@@ -3511,7 +3904,9 @@ void MusicManager::LoadPreferences() {
 			} else if (key == "RematchTrackMode") {
 				// Legacy key: one setting, covering rematches only, whose values were
 				// 0 = Character Select, 1 = resume the last one, 2 = play the next one.
-				switch (std::stoi(value)) {
+				int legacy = 0;
+				parseInt(value, legacy);
+				switch (legacy) {
 				case 1: m_rematchTrackChoice = MatchTrackChoice::LastPlayedTrack; break;
 				case 2: m_rematchTrackChoice = MatchTrackChoice::NextPlaylistTrack; break;
 				default: m_rematchTrackChoice = MatchTrackChoice::CharacterSelectTrack; break;
@@ -3865,6 +4260,9 @@ void MusicManager::SetPlayLists(const PlayList& everyMatch, const std::map<int, 
     m_listsSet = true;
     if (everyChanged) {
         m_peekedNext = -3;
+        m_peekHeld = false;
+        m_predictedOpener = -1;   // drawn from the list as it was
+        m_predictHeld = false;
         m_everyPos = -1;
         if (!m_songListActive) { m_listDeck.clear(); m_listDeckUsed = false; m_listDone = false; }
     }
@@ -3904,9 +4302,9 @@ void MusicManager::DecideSongList() {
         LogMusic("MusicManager: match song %d has no playlist of its own\n", song);
         return;
     }
+    UndoPeek();   // before the list it was drawn from is set aside
     m_songList = it->second;
     m_songListActive = true;
-    m_peekedNext = -3;
     // The CD the game loaded is where the list stands (a shuffled playlist opens on a random
     // pick of its own, so it is not always the first).
     m_songPos = 0;
@@ -3971,10 +4369,10 @@ void MusicManager::SetExtraSongPaths(const std::vector<std::string>& paths) {
 
 bool MusicManager::PlayPlayListNow(const PlayList& list) {
     if (!IsInMatch() || list.ids.empty()) return false;
+    UndoPeek();   // before the list it was drawn from is set aside
     m_songList = list;
     m_songListActive = true;
     m_songListDecided = true;
-    m_peekedNext = -3;
     m_listDeck.clear();
     m_listDeckUsed = false;
     m_listDone = false;

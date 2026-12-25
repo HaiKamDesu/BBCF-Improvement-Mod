@@ -77,6 +77,7 @@ void OnlinePaletteManager::RecvPaletteInfoPacket(Packet* packet)
 	if (received.decided && received.haveInfo)
 		received = ReceivedPalette(); // the info of the next palette
 	memcpy_s(&received.data.palInfo, sizeof(IMPL_info_t), packet->data, sizeof(IMPL_info_t));
+	TerminatePalInfoStrings(received.data.palInfo);
 	received.haveInfo = true;
 	IdentifySender(received, packet->roomMemberIndex);
 

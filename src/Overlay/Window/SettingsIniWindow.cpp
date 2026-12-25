@@ -9,6 +9,7 @@
 #include "Core/HotkeyManager.h"
 #include "Core/Localization.h"
 #include "Core/logger.h"
+#include "Network/TestLink.h"
 #include "Overlay/imgui_utils.h"
 #include "Overlay/Widget/HotkeyBindWidget.h"
 
@@ -83,6 +84,10 @@ namespace {
 		{ "ProfileSyncRewrite", "Protect your network profile", "Ranked", "When the game cannot download your network profile it says you have none and offers to create a new one, which wipes your real profile. This retries instead, and never lets an empty profile be uploaded over yours. Leave it on." },
 		{ "ProfileBackup", "Back up your network profile", "Ranked", "Keeps an encrypted copy of your network profile, refreshed every time the server confirms it. It is only used if the server ever says it has no profile for you at all. Leave it on." },
 		{ "ProfileSyncTestFailures", "Fail profile downloads (testing)", "Debug", "TESTING ONLY. Makes the next N network profile downloads fail, to check the retries and the retry dialog. Leave at 0." },
+		{ "AsyncResultUpload", "Don't wait for the profile server after a match", "Ranked", "After an online match the Rematch window opens after a short wait even if Arc System Works' profile server is slow. Your result is still uploaded, retried until the server confirms it, and kept on this PC meanwhile, so quitting or a dead server cannot lose it. Off: the window waits for the server like the normal game." },
+		{ "ResultUploadGraceFrames", "Result upload grace (frames)", "Debug", "How long the Rematch window still waits for the profile server before it opens anyway. 150 frames = 2.5 s." },
+		{ "ResultUploadTestFailJobs", "Fail result uploads (testing)", "Debug", "TESTING ONLY. The next N match result uploads fail without being sent, to check the retries, the quit prompt and the recovery at the next launch. Leave at 0." },
+		{ "ResultUploadTestDelayMs", "Delay result uploads (testing)", "Debug", "TESTING ONLY. Holds every match result upload this many milliseconds first, like a slow profile server. Leave at 0." },
 		{ "SignInTestFailures", "Fail profile sign-ins (testing)", "Debug", "TESTING ONLY. Treats the next N sign-ins to the profile server as failed, to check the Retry / Continue question. Leave at 0." },
 		{ "ShowRankedProgress", "Show ranked progress", "Ranked", "Shows a small overlay with your ranked stats while you are in ranked." },
 		{ "ConnectionIcons", "Show connection icons", "Connection icons", "During online matches, shows a small PC icon and a connection icon (Wi-Fi or wired) for each player, green when fine, orange when borderline, red when it is the cause of lag, grey when unknown. Hover one for the numbers. The other player's icons need them to run this mod too." },
@@ -119,6 +124,8 @@ namespace {
 		{ "RankedListNetworkFilter", "Minimum connection quality", "Ranked list", "Hides ranked players whose connection rating to you is below this level. 0 shows everyone. Players whose rating has not been measured yet stay visible until it is." },
 		{ "RankedListMaxPingMs", "Maximum ping (ms)", "Ranked list", "Used instead of the minimum connection quality while connection badges show ms: hides ranked players whose measured ping to you is above this many milliseconds. 0 shows everyone. Players whose ping has not been measured yet stay visible until it is." },
 		{ "HideUnmetRequirementRooms", "Hide rooms you cannot join", "Ranked list", "Hides rooms that demand a better connection than yours, so everything left in the list is actually joinable." },
+		{ "RememberRoomSettings", "Remember room settings", "Player room list", "Player Match > Create room starts with the options of the last room you created (rematches, slots, private slots, rounds, timer and the rest) instead of the game's defaults, even after a restart. It only fills in the menu; you still confirm it, so other players see nothing you could not have picked yourself." },
+		{ "RoomSettingsLast", "Last room settings", "Player room list", "What Remember room settings fills the Create room menu with, saved every time you create a room. Clear it to go back to the game's defaults until you create your next room." },
 		{ "ShowPlayerRoomListFilterWindow", "Show player room list config window", "Player room list", "Shows the small sort and filter window next to the player room list. It keeps its own settings, separate from the ranked list's." },
 		{ "ShowPlayerRoomListHiddenPopup", "Show hidden rooms popup", "Player room list", "Remembers whether the \"hidden rooms\" popup was left open, so it comes back next time." },
 		{ "PlayerRoomListSortMode", "Player room list sort mode", "Player room list", "How the player room list is ordered." },
@@ -127,11 +134,12 @@ namespace {
 		{ "PlayerRoomListHideUnmetRequirement", "Hide rooms you cannot join", "Player room list", "Hides rooms that demand a better connection than yours, so everything left in the list is actually joinable." },
 		{ "LoadForeignPalettesToggleDefault", "Show other players' palettes by default", "Palettes", "Whether custom colours made by other players are shown when you start the game. You can still flip this per session from the palette menu." },
 		{ "OnlineInputDelay", "Online input delay (frames)", "Netcode", "How many frames your own inputs are held back in online matches. The game always uses 2. Raising it gives both you and your opponent less rollback and gives you more input lag, which is the trade worth making on a bad connection. It cannot be set below 2, because a lower number does not speed you up - it makes your inputs reach your opponent later and pushes the rollback onto them and onto anyone spectating. Takes effect on your next online match." },
-		{ "LargeAddressSpace", "4 GB mode", "System", "Run the game with 4 GB of memory instead of 2, which stops the game closing when a match or replay loads late in a long session. The mod sets the large-address-aware flag in BBCF.exe (one bit of its header). Uninstalling the mod clears it, and Steam's \"Verify integrity of game files\" also puts the original back (the mod then sets it again at the next start). \"Ask me in-game\" asks once. Takes effect the next time the game starts: the game restarts itself once." },
+		{ "LargeAddressSpace", "4 GB mode", "System", "Run the game with 4 GB of memory instead of 2, which stops the game closing when a match or replay loads late in a long session. The mod sets the large-address-aware flag in BBCF.exe (one bit of its header). Uninstalling the mod clears it, and Steam's \"Verify integrity of game files\" also puts the original back (the mod then sets it again at the next start). On by default: the first start with the mod turns it on and restarts the game once by itself. Turning it off (or on again) takes effect the next time the game starts, which then restarts itself once. If a start in 4 GB mode fails, the mod turns it off by itself. \"Not chosen\" means on, except under Wine or Proton, where it asks once in-game (Proton already gives the game 4 GB), and on 32-bit Windows, where the mod leaves it off." },
 		{ "AllowPaletteDownloads", "Let others save your palette", "Palettes", "Whether other players can save the custom colours they see you using. \"Not chosen yet\" means the mod will ask you once in-game." },
 		{ "CustomPalettesInCharSelect", "Show custom colours on character select", "Palettes", "Makes the colour preview on the character select screen use your custom palettes, so it matches what you will actually see in the match. The mod writes a modified copy of one of the game's data files into its own folder to do this - nothing the game shipped is changed. Turn it off if you would rather it did not write that file." },
 		{ "PaletteLegacyIndexToggle", "Old palette refresh method", "Palettes", "Uses the old way of making a custom palette appear: switching the character's colour number back and forth. Only turn this on if a character keeps showing its normal colours with a custom palette selected, and report which character." },
 		{ "FixOnlineMirrorColour", "Fix mirror match colours online", "Palettes", "In an online mirror match, the game moves one player to the next colour, and from colour 12 upward it moves them to colour 1 instead. With this on, they move to the next colour as intended. It only does anything when you are the room host, and everyone in the match sees the same result." },
+		{ "PaletteSlotCount", "Colour slots per character", "Palettes", "How many colours character select offers per character. 24 is the game's own. With 48 or 100, the extra colours the game has no palette for look like colour 1 until you give them one of your palettes in the palette manager. Online a colour past 24 is sent as colour 1, so players without it and replays see colour 1 and nobody can desync; mod users still see your palette through palette sharing. Also at the bottom of Manage palettes. Needs a restart." },
 		{ "NewControllerSystem", "New controller system", "Controller", "Every keyboard and controller is assigned to Player 1 or Player 2 on the Controllers page, with hot-plug, names and button mapping per device. Turn off to go back to the game's own controller handling and the older options below." },
 		{ "SwapControllerPos", "Swap player 1 and 2 controllers", "Controller", "Swaps which physical controller counts as player 1 and which as player 2. Currently forced off at startup because it can crash the game; turn it on again during a session if you need it." },
 		{ "EnableControllerHooks", "Controller tools", "Controller", "Powers the mod's controller features (assignment, keyboard separation). Turn it off only if you suspect them of causing trouble." },
@@ -152,21 +160,26 @@ namespace {
 		{ "UploadReplayDataPort", "Replay database port", "Replay Database", "The port on the replay server. Do not change this unless you are running your own replay server." },
 		{ "UploadReplayDataUseTls", "Use a secure connection for replays", "Replay Database", "Turn this on only if your replay server address is a domain name that requires HTTPS. The default server does not; turning it on for that one breaks uploads." },
 		{ "autoArchive", "Auto-archive replays", "Replay Database", "Automatically files away your saved replays. Note that this can silently produce no files at all depending on how the game is set up." },
-		{ "FrameHistoryWidth", "Input display: cell width", "Input history", "How wide each square is in the input history display." },
-		{ "FrameHistoryHeight", "Input display: cell height", "Input history", "How tall each square is in the input history display." },
-		{ "FrameHistorySpacing", "Input display: spacing", "Input history", "How much gap there is between squares in the input history display." },
-		{ "FrameHistoryAutoReset", "Input display: clear automatically", "Input history", "Clears the input history by itself between attempts, so each try starts from a clean slate." },
-		{ "FrameHistoryEnabled", "Show input history", "Input history", "Shows a strip of your recent inputs on screen, one square per frame." },
+		{ "FrameHistoryWidth", "Frame history: box width", "Frame history", "How wide each box of the frame history bar is." },
+		{ "FrameHistoryHeight", "Frame history: box height", "Frame history", "How tall each box of the frame history bar is." },
+		{ "FrameHistorySpacing", "Frame history: spacing", "Frame history", "The gap between the boxes of the frame history bar." },
+		{ "FrameHistoryAutoReset", "Frame history: stop when idle", "Frame history", "On: the bar stops once neither player has done anything for the number of frames below, and starts over at the next thing that happens, so each attempt gets a bar of its own. Off: one continuous bar that never clears, the oldest frames scrolling off the end." },
+		{ "FrameHistoryIdleFramesToStop", "Frame history: idle frames before it stops", "Frame history", "With Stop when idle on, how many idle frames in a row stop the bar. Walking, jumping and falling count as idle, so 1 (how it has always been) starts a new bar at every jump; raise it to keep a whole sequence with short gaps in it, like a fall into a refloat, in one bar." },
+		{ "FrameHistoryEnabled", "Frame data: show frame bar", "Frame history", "Shows the frame bar in training and replays: one column of boxes per frame, for each player, coloured by what they were doing." },
 		{ "MusicShareOn", "Share my music", "Listening party", "Online, when you own the listening party (you pick the stage and song), the others hear the CDs you play: your songs are sent to them. Off: they hear their own." },
 		{ "MusicListenAlong", "Listen along", "Listening party", "Online, when someone else owns the listening party, hear what they play. Their songs arrive in the background and stay in \"Shared with you\"." },
 		{ "MusicShareAsked", "Music sharing question answered", "Listening party", "Whether you have answered the question about sharing music with other players. Set it back to off to be asked again the next time the game starts." },
 		{ "SetupWizardDone", "Setup wizard finished", "System", "Whether you have finished the setup wizard that new players see on their first start. Set it back to off, together with the questions it asks (replay uploads, palette sharing, music sharing, 4 GB mode) left unanswered, to see it again the next time the game starts." },
 		{ "MusicPartyDefaultRole", "Default role in your party", "Listening party", "What players can do in a listening party you own, unless you gave them a role of their own: Listen + Request can ask you to play songs; Listen only cannot ask. DJs are given one by one in the Party window." },
-		{ "FrameHistoryShowAdvantage", "Frame history: advantage and gaps", "Input history", "Shows frame advantage (Adv) and the gap between blocked or hit moves (Gap) for each player at the right end of the frame history. It used to be its own Frame advantage window." },
-		{ "FrameHistoryTimeDirection", "Frame history: time direction", "Input history", "Which way time runs in the frame history bar. Newest on the left is how it has always looked; newest on the right reads like a timeline, oldest first." },
-		{ "FrameHistoryCountEmptyFrames", "Input display: count idle frames", "Input history", "Also counts frames where you pressed nothing. Off makes the display more compact; on makes the timing between inputs literal." },
+		{ "FrameDataShowAdvantage", "Frame data: show advantage", "Frame history", "Shows frame advantage after each exchange for each player, in training and replays: how many frames sooner (+) or later (-) they can act than the other. With the frame bar on it sits at the bar's right end; on its own it is the small Frame advantage window." },
+		{ "FrameDataShowGaps", "Frame data: show gaps", "Frame history", "Shows the gap between two blocked or hit moves of a string for each player, in training and replays. Small gaps are frame traps. With the frame bar on it sits at the bar's right end; on its own it is the small Frame advantage window." },
+		{ "FrameHistoryTimeDirection", "Frame history: time direction", "Frame history", "Which way time runs in the frame history bar. Newest on the left is how it has always looked; newest on the right reads like a timeline, oldest first." },
+		{ "FrameHistoryCountEmptyFrames", "Frame history: show idle frames", "Frame history", "Gives frames where neither player does anything a blank box, so the gaps between moves are drawn at their real length. Off leaves them out for a more compact bar. The idle frames that stop the bar are never kept." },
 		{ "Language", "Language", "Behaviour", "The language the mod's own menus are shown in. This does not change the game's language." },
-		{ "TrainingInputDelay", "Input delay (frames)", "Training", "Holds your own inputs back by this many frames in training mode, so you can practise at the delay online runs at. BBCF online always adds 2 frames of input delay whatever your ping, so 2 is the setting that matches a net match. 0 turns it off, 10 is the most it will take. The dummy is never delayed." },
+		{ "TrainingInputDelay", "Input delay (frames)", "Training", "Holds your own inputs back by this many frames in training mode while the Training tools switch is on (or in every offline mode, see below), so you can practise at the delay online runs at. BBCF online always adds 2 frames of input delay whatever your ping, so 2 is the setting that matches a net match. 0 turns it off, 10 is the most it will take. The dummy is never delayed." },
+		{ "InputDelayAllOfflineModes", "Input delay in every offline mode", "Training", "Applies the Training input delay above (also set on the Training page) in every offline mode - Versus (also against Ghost Bots), Arcade, Score Attack, Speed Star, Story, Abyss and Training - even with the Training tools switch off, so all your offline play runs at online timing. Only your own side is delayed, never the CPU, the dummy, a bot or a TAS playback. Never online, spectating or in replays. On by default; it does nothing while the delay is 0.", true },
+		{ "TrainingToolsRememberSwitch", "Remember the Training tools switch", "Training", "Off: the Training tools switch starts off every time you enter training mode. On: it starts the way you last left it, also after restarting the game.", true },
+		{ "TrainingToolsSwitchLastOn", "Training tools switch was on", "Training", "How you last left the Training tools switch. Only used when Remember the Training tools switch is on.", true },
 		{ "TrainingInputDelayIgnoreWhenFrozen", "Ignore input delay while frozen", "Training", "While the match is frozen with the freeze-frame hotkey, your inputs skip the training input delay above, so holding a button and stepping forward a frame at a time does what you expect. Turn this off to have the delay apply frame by frame as well." },
 		{ "TrainingDummyProximityBlock", "Dummy proximity block", "Training", "When the training dummy is set to block, it guards as soon as an attack is near, the way a player holding back does, instead of only at the moment it is hit. Training mode only, while the Training page's Training tools switch is on. Off by default: the plain game's dummy never does this." },
 		{ "DummyActionMaxRows", "Dummy actions: rows before scrolling", "Training", "How many actions a trigger on the Training page shows before the rest scroll inside the trigger. Six keeps the page compact; raise it if you would rather see a long list whole." },
@@ -181,7 +194,9 @@ namespace {
 		{ "ResetLabDownAction", "Reset positions + Down", "Training", "What happens when you hold Down while pressing the training Reset Positions button. Default is the game's own reset to the middle. Pick Swap sides to make Down the side-swap instead." },
 		{ "ResetLabLeftAction", "Reset positions + Left", "Training", "What happens when you hold Left while pressing the training Reset Positions button. Default is the game's own reset to the left corner (mirrored when you play on the P2 side, as the game does)." },
 		{ "ResetLabRightAction", "Reset positions + Right", "Training", "What happens when you hold Right while pressing the training Reset Positions button. Default is the game's own reset to the right corner (mirrored when you play on the P2 side, as the game does)." },
+		{ "LogBattleInputs", "Log every input the game takes", "Debug", "Writes each change of what the game receives from each player during a match (direction as a numpad number, the buttons, the frame and the time) into DEBUG.txt. Turn it on with Generate debug logs when reporting inputs coming out wrong, then send the DEBUG.txt with a clip of the moment." },
 		{ "LogFrameStalls", "Log frame stalls", "Debug", "Records every frame that took longer than the threshold below, with a breakdown of how much of the delay was the mod's own code and how much was the game, your graphics driver or Windows. Writes to BBCF_IM\\FrameStallIncidents.log, one file per launch. Leave it off unless someone is looking into stuttering on your PC. Requires a restart." },
+		{ "LogAudioTiming", "Log audio timing", "Debug", "For reports of the sound lagging behind the game. Every 2 seconds, DEBUG.txt gets a line about the game's sound engine (how far behind the sound plays, skips, how many sounds play at once, whether it keeps up with real time), how smoothly frames are drawn and how many game ticks ran, plus a line at once whenever something looks wrong. Turn it on, play until the sound lags, then send DEBUG.txt. Takes effect after restarting the game; needs Generate debug logs on. Leave it off otherwise.", true },
 		{ "FrameStallThresholdMs", "Frame stall threshold", "Debug", "How slow a frame has to be, in milliseconds, before it is worth logging as a stall. 33 is about two missed frames at 60fps. Only used while frame stall logging is on." },
 		{ "OverlayAbTestSeconds", "Overlay cost A/B test", "Debug", "Turns the mod's overlay drawing off and on again every this many seconds and logs the framerate for each, so a report can show whether the overlay itself is costing you frames. 0 is off, which is what you want unless you are measuring something. Needs frame stall logging on to be any use." },
 		{ "ReplayLaunchParamPollMs", "Replay link check interval", "Replay Database", "How often, in milliseconds, the mod asks Steam whether it handed the game a replay to open. That only changes when you launch from a replay link, so the default is already far more often than needed. 0 checks every single frame and exists only for testing." },
@@ -322,7 +337,7 @@ namespace {
 		{ "Controller detection",  SPage_Controllers },
 
 		{ "Overlays",              SPage_Overlays },
-		{ "Input history",         SPage_Overlays },
+		{ "Frame history",         SPage_Overlays },
 
 		{ "Training",              SPage_Training },
 		{ "Playback loop",         SPage_Training },
@@ -404,6 +419,13 @@ namespace {
 		{ 540, "9 seconds" },
 	};
 
+	// Same order as the enum comment in settings.def (PaletteSlotCount).
+	static const SettingEnumOption kPaletteSlotCountOptions[] = {
+		{ 24, "24 (the game's own)" },
+		{ 48, "48" },
+		{ 100, "100" },
+	};
+
 	static const SettingEnumOption kPlatinumVoiceChoiceOptions[] = {
 		{ 0, "Default (random)" },
 		{ 1, "Luna" },
@@ -444,8 +466,10 @@ namespace {
 		{ 1, "Player 2 controller" },
 	};
 
-	static const SettingEnumOption kAskOffOnOptions[] = {
-		{ -1, "Ask me in-game" },
+	// 4 GB mode: -1 is on by default (LaaExe::OnProcessAttach saves 1 at the next start) except
+	// under Wine/Proton, where it still asks.
+	static const SettingEnumOption kLargeAddressOptions[] = {
+		{ -1, "Not chosen (default)" },
 		{ 0, "Off" },
 		{ 1, "On" },
 	};
@@ -492,7 +516,14 @@ namespace {
 		{ 2, "Keep aspect ratio" },
 	};
 
+	// enum: 0 = wait like vanilla, 1 = open after the grace (src/Network/ResultUpload.cpp)
+	static const SettingEnumOption kAsyncResultUploadOptions[] = {
+		{ 0, "Wait for the server (like the normal game)" },
+		{ 1, "Open the window after a short wait" },
+	};
+
 	static const SettingEnumMetadata kSettingEnumMetadata[] = {
+		{ "AsyncResultUpload", kAsyncResultUploadOptions, _countof(kAsyncResultUploadOptions) },
 		{ "GameScaleFilter", kGameScaleFilterOptions, _countof(kGameScaleFilterOptions) },
 		{ "GameFit", kGameFitOptions, _countof(kGameFitOptions) },
 		{ "MenuSize", kMenuSizeOptions, _countof(kMenuSizeOptions) },
@@ -502,7 +533,8 @@ namespace {
 		{ "FrameHistoryTimeDirection", kFrameHistoryDirectionOptions, _countof(kFrameHistoryDirectionOptions) },
 		{ "CrashDumpDetail", kCrashDumpDetailOptions, _countof(kCrashDumpDetailOptions) },
 		{ "AllowPaletteDownloads", kAskNoYesOptions, _countof(kAskNoYesOptions) },
-		{ "LargeAddressSpace", kAskOffOnOptions, _countof(kAskOffOnOptions) },
+		{ "PaletteSlotCount", kPaletteSlotCountOptions, _countof(kPaletteSlotCountOptions) },
+		{ "LargeAddressSpace", kLargeAddressOptions, _countof(kLargeAddressOptions) },
 		{ "TakeoverInputSlot", kTakeoverSlotOptions, _countof(kTakeoverSlotOptions) },
 		{ "UploadReplayData", kAskNoYesOptions, _countof(kAskNoYesOptions) },
 		{ "PlatinumVoiceChoice", kPlatinumVoiceChoiceOptions, _countof(kPlatinumVoiceChoiceOptions) },
@@ -671,7 +703,7 @@ namespace {
 			"PrimaryKeyboardDeviceId", "IgnoredKeyboardIds", "KeyboardRenameMap", "KeyboardMappings",
 			"SpectatorSyncHooksEnabled",
 			"D3D9IatFallbackHook", "FixAudioDeviceLossCrash",
-			"LogFrameStalls",
+			"LogFrameStalls", "PaletteSlotCount",
 			nullptr
 		};
 		for (int i = 0; kRestartKeys[i]; ++i)
@@ -701,7 +733,8 @@ namespace {
 		// Prefer relaunching through Steam. Spawning BBCF.exe directly starts it outside
 		// the Steam wrapper, which loses the overlay and Cloud saves; under Proton it also
 		// bypasses the launcher that set the prefix up in the first place.
-		const HINSTANCE viaSteam = ShellExecuteW(
+		// A TestLink copy (developer builds) is not the copy Steam starts: relaunch its own exe.
+		const HINSTANCE viaSteam = TestLink::Active() ? nullptr : ShellExecuteW(
 			nullptr, L"open", L"steam://rungameid/586140", nullptr, nullptr, SW_SHOWNORMAL);
 
 		// ShellExecute reports failure as a value of 32 or less. That happens when the
@@ -794,10 +827,10 @@ void SettingsIniWindow::BuildRows()
 
 bool SettingsIniWindow::RowMatchesFilter(const SettingRow& row) const
 {
-	return m_settingsFilter.PassFilter(row.name.c_str())
-		|| m_settingsFilter.PassFilter(row.displayName.c_str())
-		|| m_settingsFilter.PassFilter(row.category.c_str())
-		|| m_settingsFilter.PassFilter(row.tooltip.c_str());
+	return ImGui::PassFilterLoose(m_settingsFilter, row.name.c_str())
+		|| ImGui::PassFilterLoose(m_settingsFilter, row.displayName.c_str())
+		|| ImGui::PassFilterLoose(m_settingsFilter, row.category.c_str())
+		|| ImGui::PassFilterLoose(m_settingsFilter, row.tooltip.c_str());
 }
 
 int SettingsIniWindow::VisibleRowCount(const char* category) const

@@ -10,7 +10,7 @@
 # song echo); `audiosync.exe mute "BBCF_Test\B" 0` unmutes B, 1 mutes it again.
 # Needs a developer build (TestLink is compiled out of Release): the script puts the last
 # Debug build (bin/Debug's zip) into the copies first. Stop them with:
-#   for n in A B C; do BBCF_INSTANCE=$n /mnt/c/Users/Usuario/bbcf-agentctl/bbcfctl stop; done
+#   for n in A B C; do BBCF_INSTANCE=$n "$CTL" stop; done    (CTL = the bbcfctl script, set below)
 #
 # Things to try:
 #   - On B: double-click a CD in the Jukebox (F10) -> "Ask A to play it". On A: the toast

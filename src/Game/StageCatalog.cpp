@@ -114,8 +114,9 @@ namespace
 		// Every one has its stage files in data/ and loads in a match (checked 2026-12-16 with a
 		// screenshot of each). Only Takemikazuchi has a picture in the game's archive; the others
 		// had borrowed or missing ones, and now have their own: screenshots of the stage with the
-		// characters and the HUD hidden (resource/stages/). Left out: Base (a developer grid; its
-		// id 0 cannot go in the hidden row), test_3..5 (untextured or broken), gate_open 1/2 and
+		// characters and the HUD hidden (resource/stages/). Base (id 0, the developer grid) was
+		// added 2026-12-23 for players who reskin bg_base.pac; "not hidden" is hiddenStageId -1.
+		// Left out: test_3..5 (untextured or broken), gate_open 1/2 and
 		// Adventus -12- (no vertex data; gate_open crashes at load), the old station (files not
 		// shipped), Master Unit (0x16) and gate_open_3 (0x17) (crash at match load,
 		// BBCF.exe+0x57b5a), and Downtown GS (0x5F), which loads Downtown's own files and is
@@ -129,6 +130,7 @@ namespace
 		{ -1, 47, 0, "Downtown (BB version)", "chsele_stg_down.hip", 0x5E, "h_downbb", L"stage_downbb.png" },
 		{ -1, 47, 0, "Hidden Field (prototype)", "chsele_stg_bamb.hip", 0x37, "h_test1", L"stage_test1.png" },
 		{ -1, 47, 0, "Globe (prototype)", "chsele_stg_blus.hip", 0x38, "h_test2", L"stage_test2.png" },
+		{ -1, 47, 0, "Base (developer stage)", "chsele_stg_base.hip", 0x00, "h_base", L"stage_base.png" },
 	};
 	const int kCount = (int)(sizeof(kStages) / sizeof(kStages[0]));
 
@@ -309,10 +311,10 @@ namespace
 
 int FindByStageId(int id)
 {
-	if (id <= 0 || id >= 0x100)
+	if (id < 0 || id >= 0x100)   // 0 is Base, a hidden stage
 		return -1;
 	for (int i = 0; i < kCount; ++i)
-		if (kStages[i].hiddenStageId != 0 && kStages[i].hiddenStageId == id)
+		if (kStages[i].hiddenStageId >= 0 && kStages[i].hiddenStageId == id)
 			return i;
 	if (id == 0x5F)
 		id = 6;   // Downtown (GS) loads Downtown's own files and picture
@@ -321,7 +323,7 @@ int FindByStageId(int id)
 		return -1;
 	const std::string image = std::string("chsele_stg_") + code + ".hip";
 	for (int i = 0; i < kCount; ++i)
-		if (kStages[i].hiddenStageId == 0 && image == kStages[i].image)
+		if (kStages[i].hiddenStageId < 0 && image == kStages[i].image)
 			return i;
 	return -1;
 }
@@ -333,13 +335,13 @@ int MatchStage()
 	if (!ReadMatchStage(&id, &code))
 		return -1;
 	for (int i = 0; i < kCount; ++i)
-		if (kStages[i].hiddenStageId != 0 && kStages[i].hiddenStageId == id)
+		if (kStages[i].hiddenStageId >= 0 && kStages[i].hiddenStageId == id)
 			return i;
 	if (!code || !code[0] || strlen(code) > 8)
 		return -1;
 	const std::string image = std::string("chsele_stg_") + code + ".hip";
 	for (int i = 0; i < kCount; ++i)
-		if (kStages[i].hiddenStageId == 0 && image == kStages[i].image)
+		if (kStages[i].hiddenStageId < 0 && image == kStages[i].image)
 			return i;
 	return -1;
 }
@@ -349,21 +351,23 @@ int Find(int x, int y)
 	if (x == kHiddenRow)
 	{
 		int* row = HiddenRow();
-		const int id = row && row[0] == 1 && row[2] == 1 ? row[3] : 0;
+		// Nothing there unless the row's and the cell's used flags are set (the game zeroes this
+		// row); the id itself can be 0 (Base), so -1 is the empty value.
+		const int id = row && row[0] == 1 && row[2] == 1 ? row[3] : -1;
 		for (int i = 0; i < kCount; ++i)
-			if (kStages[i].hiddenStageId != 0 && kStages[i].hiddenStageId == id)
+			if (kStages[i].hiddenStageId >= 0 && kStages[i].hiddenStageId == id)
 				return i;
 		return -1;
 	}
 	for (int i = 0; i < kCount; ++i)
-		if (kStages[i].hiddenStageId == 0 && kStages[i].x == x && kStages[i].y == y)
+		if (kStages[i].hiddenStageId < 0 && kStages[i].x == x && kStages[i].y == y)
 			return i;
 	return -1;
 }
 
 bool IsHidden(int i)
 {
-	return Get(i).hiddenStageId != 0;
+	return Get(i).hiddenStageId >= 0;
 }
 
 void Pick(int i)
@@ -371,7 +375,7 @@ void Pick(int i)
 	if (!g_gameVals.stageSelect_X || !g_gameVals.stageSelect_Y || i < 0 || i >= kCount)
 		return;
 	const Stage& s = kStages[i];
-	if (s.hiddenStageId != 0)
+	if (s.hiddenStageId >= 0)
 	{
 		int* row = HiddenRow();
 		if (!row)
@@ -457,7 +461,7 @@ void SetDefaultStage(int i)
 int RowFirst(int i)
 {
 	const Stage& s = Get(i);
-	if (s.hiddenStageId != 0)
+	if (s.hiddenStageId >= 0)
 		return i;
 	const int first = Find(s.x, 0);
 	return first >= 0 ? first : i;
@@ -466,11 +470,11 @@ int RowFirst(int i)
 int RowSize(int i)
 {
 	const Stage& s = Get(i);
-	if (s.hiddenStageId != 0)
+	if (s.hiddenStageId >= 0)
 		return 1;
 	int n = 0;
 	for (int j = 0; j < kCount; ++j)
-		n += kStages[j].hiddenStageId == 0 && kStages[j].x == s.x;
+		n += kStages[j].hiddenStageId < 0 && kStages[j].x == s.x;
 	return n;
 }
 

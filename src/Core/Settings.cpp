@@ -5,6 +5,7 @@
 #include "utils.h"
 #include <regex>
 #include "Core/interfaces.h"
+#include "Game/ReplayAi/BotFarm.h"
 #include "D3D9EXWrapper/ScreenScaling.h"
 
 #include <atlstr.h>
@@ -258,7 +259,6 @@ void Settings::applyRuntimeSettings()
 	g_modVals.frame_history_width = Settings::settingsIni.FrameHistoryWidth;
 	g_modVals.frame_history_height = Settings::settingsIni.FrameHistoryHeight;
 	g_modVals.frame_history_spacing = Settings::settingsIni.FrameHistorySpacing;
-	g_modVals.frame_history_auto_reset = Settings::settingsIni.frameHistoryAutoReset;
 	g_modVals.showHudWhenReplayPaused = Settings::settingsIni.showHudWhenReplayPaused ? 1 : 0;
 
 	//CA2W pszwide (host_c_str);
@@ -306,6 +306,11 @@ std::string Settings::readSettingsFilePropertyString(LPCWSTR key, LPCWSTR defaul
 	return pszConvertedAnsiString.m_psz;
 }
 
+
+void Settings::writeEmbeddedConfigFiles()
+{
+	WriteEmbeddedConfigFiles();
+}
 
 bool Settings::loadSettingsFile()
 {
@@ -375,6 +380,23 @@ bool Settings::loadSettingsFile()
                 settingsIni.generateDebugLogs = true;
         }
 
+        // Frame data (9.0.1): advantage used to be a column of the frame history bar, on by
+        // default (FrameHistoryShowAdvantage) but only seen with the bar itself on. An ini
+        // from before keeps showing exactly that (written once as FrameDataShowAdvantage);
+        // one with the bar off gets nothing new.
+        if (IsSettingMissingInIni(L"FrameDataShowAdvantage", strINIPath))
+        {
+                const bool legacyAdv = readSettingsFilePropertyInt(L"FrameHistoryShowAdvantage", L"1", strINIPath) != 0;
+                settingsIni.frameDataShowAdvantage = settingsIni.frameHistoryEnabled && legacyAdv;
+                ForceLog("[Init][Settings] FrameDataShowAdvantage absent: %d from FrameHistoryEnabled=%d FrameHistoryShowAdvantage=%d\n",
+                        settingsIni.frameDataShowAdvantage ? 1 : 0, settingsIni.frameHistoryEnabled ? 1 : 0, legacyAdv ? 1 : 0);
+                // Kept: decided once, from the ini as it was. Recomputed every boot it would flip
+                // as soon as the bar was toggled anywhere that writes only FrameHistoryEnabled
+                // (the Settings window). No ini at all keeps the built-in default and no file.
+                if (GetFileAttributes(strINIPath) != INVALID_FILE_ATTRIBUTES)
+                        changeSetting("FrameDataShowAdvantage", settingsIni.frameDataShowAdvantage ? "1" : "0");
+        }
+
         if (missingCount > 0)
         {
                 ForceLog("[Init][Settings] %d key(s) are not present in settings.ini and fell back "
@@ -395,6 +417,19 @@ bool Settings::loadSettingsFile()
                 LOG(1, "Settings::loadSettingsFile - SwapControllerPos forced off due to a known startup crash issue.\n");
         }
         settingsIni.swapControllerPos = false;
+
+	// A Ghost Bots worker copy draws nothing, but it reads the player's settings.ini: with a custom
+	// rendering size (Viewport 2/3, e.g. RenderingWidth/Height 3840x2304 = 3x) every hidden copy
+	// made its own 4K render targets, several copies ran a GTX card out of video memory and the
+	// copy crashed inside d3d9's CreateRenderTargetEx (Toby 12-22: 174 Steam dumps, all a null
+	// surface there at 0xF00 x 0x900, every ~4 s as each copy was relaunched). Workers use the
+	// game's own size.
+	if (BotFarm::IsWorker() && settingsIni.viewport != 1)
+	{
+		LOG(1, "Settings::loadSettingsFile - worker copy: Viewport %d (%dx%d) -> 1, the game's own size (no drawing here)\n",
+			settingsIni.viewport, settingsIni.renderwidth, settingsIni.renderheight);
+		settingsIni.viewport = 1;
+	}
 
 	MemoryBarrier();
 	settingsFileLoaded = true;

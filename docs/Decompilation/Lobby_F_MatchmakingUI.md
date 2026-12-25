@@ -92,6 +92,9 @@ a plain `ret`. Slot numbers are vtable slots. Widget vtable layout for `CNetwork
 | 0x0053CC30 | CNetworkUIPlayerMatchSearch_Draw | 3373 | L1 | slot 4. "Player Match Settings" (search variant), 6 rows. |
 | 0x0053D970 | CNetworkUIPlayerMatchCreate_Decide | 30 | L2 | slot 1, fastcall(this): calls FUN_00542140(2) (item index lookup, result discarded), +0x14=1, +0x10=0, OK SE. |
 | 0x0053DAB0 | GetPlayerMatchCreateUI | 146 | L2 | cdecl(), ret; singleton DAT_011A7C40 (vtable 0x94D4DC, FUN_00530590 reset). |
+| 0x0053D990 | PlayerMatchCreate_ApplyTypeRules | 287 | L2 | fastcall(ui), ret. Room type rules: clears the lock bits of rows 9/13/14/8, then type 1 locks AutoPass (9) on option 1; types 2/3 lock WinRound (13), RoundTime (14) and Rematch (8) on option 0. Called at the end of Open and when the RoomType picker closes (FUN_0053F600). |
+| 0x0053DC00 | CNetworkUIPlayerMatchCreate_Open | 2830 | L2 | fastcall(ui), ret. Single caller 0x007131A9 (screen 2 first frame). Returns at once if ui+4 (visible) is set. Fills the 15 rows; their option values are set to the defaults only while ui+0x17E0 == 0, which it then sets to 1, so later opens in the same session keep the values (room name too: own persona name on first open). Defaults: type 0, members 6 (8 players), private 0, conn 0, colour 0, continue 0, rematch 0, autopass 0, skip 4, chat 0, rotation 0, rounds 1, time 4. Ends with private-slot count = members+2 (clamped) and ApplyTypeRules. The mod's RoomCreationMemory reroutes this call. |
+| 0x00712CE0 | PlayerMatchCreate_Commit | 1128 | L2 | thiscall(menu, int), ret 4. Single caller 0x007132AE (Create pressed, right after request 1 is pushed). Copies the room name (ui+0x1760, 0x40 bytes) to task+0x10C and maps each row's option index to the task's room-setting ids (+0x14C..+0x188, see GAME_CNetworkTask); +0x180/+0x184 forced 0x44/0x45; ui+0x17A0 (8 dwords) to 0x0181E6F8. The mod's RoomCreationMemory reroutes this call to save the options. |
 | 0x0053DB50 | GetPlayerMatchSearchUI | 146 | L2 | cdecl(), ret; singleton DAT_011A9428 (vtable 0x94D500). |
 | 0x0053DBF0 | CNetworkUISWItemMenu_GetItemCount | 7 | L2 | slot 5, fastcall(this) -> `[ecx+172Ch]`. |
 | 0x0053EC60 | CNetworkUISWItemMenu_SetField174C | 16 | L2 | slot 6, thiscall(this, int v), ret 4: +0x174C = v. |
@@ -275,7 +278,8 @@ The list popups live in a widget pool at `FUN_00643B40()+0x29C4`: 4 slots of 0x1
 | +0x174C | set by slot 6 |
 | +0x1750 | cursor (index into items) |
 
-FUN_00542140(id) returns the item index for an id.
+FUN_00542140(id) returns the item index for an id (first item with enabled != 0 and id match, -1 if none).
+Create menu: item count at +0x172C (15), ui+0x17E0 = "values already initialised this session".
 
 Item ids:
 

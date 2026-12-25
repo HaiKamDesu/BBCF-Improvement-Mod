@@ -122,7 +122,9 @@ bool SteamNetworkingWrapper::GetP2PSessionState(CSteamID steamIDRemote, P2PSessi
 		if (pConnectionState)
 		{
 			memset(pConnectionState, 0, sizeof(*pConnectionState));
-			pConnectionState->m_bConnectionActive = 1;
+			const bool up = TestLink::SessionUp(steamIDRemote.ConvertToUint64());
+			pConnectionState->m_bConnectionActive = up ? 1 : 0;
+			pConnectionState->m_bConnecting = up ? 0 : 1;
 			pConnectionState->m_nBytesQueuedForSend = TestLink::QueuedBytes(steamIDRemote.ConvertToUint64());
 		}
 		return true;

@@ -156,7 +156,7 @@ public:
 
     // True when the mod has taken over BGM (played a custom track via XACT) and
     // thus left non-native state in Bank[13] that scene transitions must clean up.
-    bool IsControllingBgm() const { return m_modControllingBgm || m_customBgmLoaded; }
+    bool IsControllingBgm() const { return m_modControllingBgm || m_customBgmLoaded || (m_openerLoaded && IsInMatch()); }
 
     void SetRotationMode(MusicRotationMode mode) { m_rotationMode = mode; }
     MusicRotationMode GetRotationMode() const { return m_rotationMode; }
@@ -275,6 +275,12 @@ public:
     // loaded, which music sharing pointed at the decider's for this match).
     int PredictOpener();
     static void SetFollowOpener(int (*provider)());
+    // Listening along, before the match: what FollowOpener will answer, without using it up
+    // (-3: an answer the match loader cannot act on). For the match loader hook below.
+    static void SetPeekFollowOpener(int (*provider)());
+    // Every frame on every screen (JukeboxLibrary::Update): the coming match's first song, for
+    // the match loader to load in place of the game's song (see m_openerLoaded).
+    void PublishMatchOpener();
     // True while music is shared with someone (deciding for listeners, or listening along):
     // the match's first song then starts on the first frame of the round intro on both sides
     // (a frame of the battle's own lockstep timeline online), not when each side's load is done.
@@ -515,8 +521,38 @@ private:
     bool m_listDeckUsed = false;    // a full shuffled pass has started
     bool m_listDone = false;        // a list that does not loop has played to its end
     int m_peekedNext = -3;          // PeekNextTrack's draw (-3: none), for m_peekedFor
-    int m_predictedOpener = -1;     // PredictOpener's draw, for a rematch or not
-    bool m_predictedRematch = false;
+    int m_predictedOpener = -1;     // PredictOpener's draw, for the choice it was drawn for
+    MatchTrackChoice m_predictedChoice = MatchTrackChoice::CharacterSelectTrack;
+    int m_predictedLast = -1;       // m_lastPlaylistTrackId when it was drawn
+    int OpenerAfter(int startFrom); // the match's opening track from the playlist (-1: the game's song)
+    // Where the lists stood before PeekNextTrack's draw, put back if its song never plays.
+    struct ListState {
+        int everyPos = -1, songPos = -1;
+        std::vector<int> deck;
+        bool deckUsed = false, done = false;
+        std::vector<int> shuffled;
+        int shuffleIndex = 0, sequentialIndex = 0;
+    };
+    ListState m_prePeek;
+    bool m_peekHeld = false;        // PeekNextTrack's draw has moved the list, its song not played yet
+    ListState SaveListState() const;
+    void UndoPeek();
+    int TakeNextTrack();
+    // The match's first song, loaded by the game itself: the match loader (0x555A20) reads the
+    // match song's table entry at 0x5566E4, where a hook hands it this song's file instead, so the
+    // song is in place before the game starts the match's music (before 2026-12-24 the game's own
+    // song played first and PlayTrack replaced it up to an intro later: "music starts and then
+    // swaps"). Published every frame outside a match (PublishMatchOpener, from JukeboxLibrary's
+    // update: the game-frame hook does not run in menus), taken over by OnMatchInit when the
+    // loader used it (AdoptLoadedOpener).
+    int MatchOpenerToLoad();
+    void ClearPublishedOpener();
+    bool OnVictoryScreen() const;
+    void AdoptLoadedOpener(int trackId, int gameSong);
+    void RestoreListState(const ListState& st);
+    ListState m_prePredict;
+    bool m_predictHeld = false;     // PredictOpener's draw has moved the list, its match not started yet
+    bool m_openerLoaded = false;    // the match plays m_currentTrackId, loaded by the game (AdoptLoadedOpener)
     bool m_followingOpener = false; // this match opens on the decider's song (listening along)
     bool m_matchInitSeen = false;   // OnMatchInit ran, cleared when the match is left
     bool m_adoptClock = false;      // AdoptGameSong: its clock taken from the cue once it plays

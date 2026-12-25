@@ -1,5 +1,6 @@
 #include "MaintenanceDialogs.h"
 
+#include "Core/FirewallMirror.h"
 #include "Core/Localization.h"
 #include "Core/ModUninstall.h"
 #include "Core/Settings.h"
@@ -13,9 +14,33 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 
 namespace
 {
+	// Firewall rules naming BBCF_IM_4GB.exe, the copy 4 GB mode ran from before 9.0. Only those
+	// make the uninstaller ask for admin rights. Counted off the game thread when the Uninstall
+	// popup opens (enumerating every rule can take a moment): -2 not counted yet, -1 the query
+	// failed, otherwise the count.
+	std::atomic<int> g_oldCopyFirewallRules{ -2 };
+	std::atomic<bool> g_firewallCountStarted{ false };
+
+	void StartFirewallCount()
+	{
+		if (g_firewallCountStarted.exchange(true))
+			return;
+		const std::wstring copyPath = GamePathW(L"BBCF_IM_4GB.exe");
+		std::thread([copyPath]()
+		{
+			const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			const int found = FirewallMirror::RemoveFor(copyPath, false, nullptr);
+			if (SUCCEEDED(init))
+				CoUninitialize();
+			g_oldCopyFirewallRules = found;
+		}).detach();
+	}
+
 	// What is checked when the popup first opens. Old save snapshots (a restore option on the
 	// Online page) and caches (cost a slower next launch) have to be picked on purpose.
 	bool DefaultSelected(ModCleanup::Category category)
@@ -188,6 +213,7 @@ void MaintenanceDialogs::DrawModals()
 	}
 	if (m_openUninstall)
 	{
+		StartFirewallCount();
 		ImGui::OpenPopup("###uninstall_modal");
 		m_openUninstall = false;
 	}
@@ -392,8 +418,10 @@ void MaintenanceDialogs::DrawUninstallModal()
 
 	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
 	// Versions before 9.0 ran 4 GB mode from a copy of the game and may have given it firewall
-	// rules; the start that removed the copy cannot remove them (they need admin rights).
-	if (Settings::settingsIni.largeAddressSpace == 1)
+	// rules; the start that removed the copy cannot remove them (they need admin rights). Only
+	// said when such rules exist; if they could not be counted, as before, for 4 GB mode users.
+	const int oldCopyRules = g_oldCopyFirewallRules.load();
+	if (oldCopyRules > 0 || (oldCopyRules == -1 && Settings::settingsIni.largeAddressSpace == 1))
 	{
 		ImGui::Spacing();
 		ColouredWrapped(LabUi::Faint(), L("Windows may ask for administrator permission once, to remove the firewall rules 4 GB mode added."));

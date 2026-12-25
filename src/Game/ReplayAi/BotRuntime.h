@@ -118,6 +118,47 @@ namespace BotRuntime
 
 	Status GetStatus(int bot = 0);
 	bool Active(int bot = 0);
+
+	// What predicts a weaker bot than the one its maker fought, for the Ghost Bots page's status
+	// (each measured or proven in code, 2026-12-23): how much of it loaded and why not all, its
+	// replays against the character it fights, its replay dates, and how often this PC's time
+	// limit cut its searches short. valid is false until a bot is loaded (Ready or Playing).
+	struct Health
+	{
+		bool valid = false;
+		bool playing = false;
+		int replays = 0;          // replays loaded
+		int replaysAll = 0;       // replays the bot has (the most of its frames.bin and its bot.ini list: a cut-short file has fewer)
+		int replaysAway = 0;      // ... left out on purpose: the player was away from the controls
+		bool capped = false;      // more recorded than fits: its matchup's replays first, then the newest
+		bool cutByMemory = false; // the game ran short of memory before all of the chosen ones were in
+		int datesKnown = 0;       // loaded replays whose date is known (dates.tsv)
+		int opponent = -1;        // the character it fights now (-1: not fighting)
+		int vsOpponent = 0;       // ... its loaded replays against that character
+		bool rereading = false;   // reading its recordings again with that matchup first
+		int searches = -1;        // live searches in the last 30 s of fighting (-1: none measured yet)
+		int searchesCut = 0;      // ... of those, cut short by the time limit
+		int searchSeconds = 0;    // ... how many seconds those are (10, 20 or 30)
+		// Its files (File_* bits): not there, there but unreadable, there but made by an older mod.
+		int filesMissing = 0, filesDamaged = 0, filesOld = 0;
+		int filesStale = 0;       // ... there, but older than its recordings (trained before replays were added or taken out)
+		int routeModels = 0;      // route models it plays with (a build makes kRouteModelsMade)
+		int recordingVersion = 0; // the oldest recording version of its replays (BotData::kSegmentVersion now)
+		int networkVersion = 0;   // its network's version, 0 = none read (BotData::kModelVersion now)
+		int variety = 100;        // its Variety setting in use, percent (100 = as its player)
+	};
+	// The files a finished bot plays from (Health::filesMissing ...).
+	enum File
+	{
+		File_Network = 1,      // model.bin: the trained network
+		File_Routes = 2,       // routescore*.bin: its combo route models (bots of BotPipeline::kMinRouteReplays replays or more)
+		File_StepEdges = 4,    // stepedges.tsv: where each step of its combos works
+		File_Moves = 8,        // actions.txt: the names of its moves
+		File_Mechanics = 16,   // mech.bin: its character's mechanics in the recordings
+		File_Recordings = 32,  // frames.bin: the recordings themselves, all there and readable
+	};
+	constexpr int kRouteModelsMade = 5;   // route models a build makes (tools/replayai_routes.py MODELS)
+	Health GetHealth(int bot = 0);
 	// The side (0 = P1) the bot is driving while it plays, -1 when it is not playing.
 	int DrivenSide(int bot = 0);   // loading, ready or playing
 

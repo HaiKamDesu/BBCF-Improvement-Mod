@@ -315,6 +315,10 @@ namespace LocalInput
 				? reinterpret_cast<HidD_GetProductStringFn>(GetProcAddress(hid, "HidD_GetProductString")) : nullptr;
 			if (!getProduct || path.empty())
 				return std::string();
+			// Only HID keyboards have a HID product string. A built-in PS/2 keyboard (\\?\ACPI#...)
+			// was seen answering with another device's name ('Controller (XBOX 360 For Windows)').
+			if (_wcsnicmp(path.c_str(), L"\\\\?\\HID#", 8) != 0)
+				return std::string();
 			HANDLE file = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
 			if (file == INVALID_HANDLE_VALUE)
 				return std::string();

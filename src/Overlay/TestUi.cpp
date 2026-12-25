@@ -271,7 +271,8 @@ void AfterOverlay(IDirect3DDevice9* device)
 	if (g_shotPath.empty() || !device) return;
 	const std::string path = g_shotPath;
 	g_shotPath.clear();
-	LOG(1, "[TestUi] shot %s: %s\n", path.c_str(), SaveBmp(device, path) ? "saved" : "failed");
+	const bool saved = SaveBmp(device, path);
+	LOG(1, "[TestUi] shot %s: %s\n", path.c_str(), saved ? "saved" : "failed");
 }
 }
 #else

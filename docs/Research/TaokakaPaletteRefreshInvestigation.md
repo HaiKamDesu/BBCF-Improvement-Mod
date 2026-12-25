@@ -3,7 +3,7 @@
 **Read this whole document before changing `CharPaletteHandle::UpdatePalette`,
 `ReplacePalData`, `ReplaceSinglePalFile`, `OnMatchInit`, or anything native-refresh-related.**
 Four different approaches have been tried here and each failed in a *different* way. This doc
-exists so nobody (human or agent) re-derives and re-tries an approach we already know is broken.
+exists so nobody re-derives and re-tries an approach we already know is broken.
 
 **STATUS AS OF 2026-08-14: RESOLVED — two separate bugs, both caused by the mod, both fixed. Read
 "Resolution" and "Bug 2" at the bottom of this document before anything else here.** Everything

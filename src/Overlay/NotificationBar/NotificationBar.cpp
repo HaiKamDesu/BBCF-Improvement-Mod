@@ -114,10 +114,19 @@ void NotificationBar::AddNotification(const char* text, ...)
         va_list args;
         va_start(args, text);
 
-        const int size = std::vsnprintf(nullptr, 0, text, args) + 1;
-        std::string msg(size, ' ');
-
-        vsprintf(&msg[0], text, args);
+        // The sizing pass consumes its own copy: reusing one va_list for both passes is
+        // undefined, and a bad size here would turn vsprintf into a stack overrun.
+        va_list sizing;
+        va_copy(sizing, args);
+        const int required = std::vsnprintf(nullptr, 0, text, sizing);
+        va_end(sizing);
+        std::string msg;
+        if (required > 0)
+        {
+                msg.resize(static_cast<size_t>(required) + 1);
+                std::vsnprintf(&msg[0], msg.size(), text, args);
+                msg.resize(static_cast<size_t>(required));
+        }
         va_end(args);
 
         NotificationEntry entry;

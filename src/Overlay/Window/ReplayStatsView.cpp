@@ -98,8 +98,8 @@ namespace
 	std::string Short(long long n)
 	{
 		char buf[32];
-		if (n >= 1000000) sprintf_s(buf, "%.2fM", n / 1e6);
-		else if (n >= 10000) sprintf_s(buf, "%.1fK", n / 1e3);
+		if (n >= 1000000) _snprintf_s(buf, _TRUNCATE, "%.2fM", n / 1e6);
+		else if (n >= 10000) _snprintf_s(buf, _TRUNCATE, "%.1fK", n / 1e3);
 		else return Num(n);
 		return buf;
 	}
@@ -107,7 +107,7 @@ namespace
 	std::string Percent(double rate)
 	{
 		char buf[16];
-		sprintf_s(buf, "%.0f%%", rate * 100.0);
+		_snprintf_s(buf, _TRUNCATE, "%.0f%%", rate * 100.0);
 		return buf;
 	}
 
@@ -2659,7 +2659,7 @@ namespace
 			return std::string();
 		const double top = (std::max)(0.1, 100.0 * (s->Int("higher") + 1) / s->Int("ranked_players"));
 		char pct[16];
-		sprintf_s(pct, top < 1 ? "%.1f" : "%.0f", top);
+		_snprintf_s(pct, _TRUNCATE, top < 1 ? "%.1f" : "%.0f", top);
 		return FormatText(L("Top %s%% of %s ranked players").c_str(), pct, Num(s->Int("ranked_players")).c_str());
 	}
 
@@ -3641,7 +3641,7 @@ namespace
 				const double on = (double)g_over.online / tot;
 				const ImVec2 at = ImGui::GetCursorScreenPos();
 				char lp[16];
-				sprintf_s(lp, "%.1f%%", 100.0 * g_over.local / tot);
+				_snprintf_s(lp, _TRUNCATE, "%.1f%%", 100.0 * g_over.local / tot);
 				ImGui::PushFont(nullptr, Em() * 1.6f);
 				const std::string big = Percent(on), big2 = lp;
 				const float bw = ImGui::CalcTextSize(big.c_str()).x, b2w = ImGui::CalcTextSize(big2.c_str()).x;
@@ -3680,7 +3680,7 @@ namespace
 			if (all > 0)
 			{
 				char sp[16];
-				sprintf_s(sp, "%.1f%%", 100.0 * st / all);
+				_snprintf_s(sp, _TRUNCATE, "%.1f%%", 100.0 * st / all);
 				TextColoured(Pal().text, L("Stylish controls"));
 				ImGui::SameLine(0, Em() * 0.6f);
 				TextSized(1.25f, Pal().text, sp);
@@ -3726,7 +3726,7 @@ namespace
 					CharacterIcon::Draw(d2, s.c, ImVec2(at.x, mid - icon * 0.5f), ImVec2(at.x + icon, mid + icon * 0.5f), false, Em() * 0.55f);
 					DrawFitted(d2, ImVec2(at.x + icon + 8, mid - Em() * 0.5f), xBar - icon - 16, Pal().text, CharName(s.c));
 					char pc[16];
-					sprintf_s(pc, "%.1f%%", 100.0 * s.r);
+					_snprintf_s(pc, _TRUNCATE, "%.1f%%", 100.0 * s.r);
 					const float pw = ImGui::CalcTextSize(pc).x;
 					d2->AddRectFilled(ImVec2(at.x + xBar, mid - 4), ImVec2(at.x + xBar + barW, mid + 4), Col(Pal().barTrack), 4);
 					d2->AddRectFilled(ImVec2(at.x + xBar, mid - 4), ImVec2(at.x + xBar + (std::max)(8.0f, barW * (float)(s.r / top)), mid + 4), Col(Pal().accent), 4);
@@ -3793,7 +3793,7 @@ namespace
 				draw->AddRectFilled(ImVec2(bx, mid - 4), ImVec2(bx + barW, mid + 4), Col(Pal().barTrack), 4);
 				draw->AddRectFilled(ImVec2(bx, mid - 4), ImVec2(bx + barW * (float)s.second / top, mid + 4), Col(Pal().accent), 4);
 				char pc[16];
-				sprintf_s(pc, "%.1f%%", tot ? 100.0 * s.second / tot : 0.0);
+				_snprintf_s(pc, _TRUNCATE, "%.1f%%", tot ? 100.0 * s.second / tot : 0.0);
 				draw->AddText(ImVec2(at.x + cw - ImGui::CalcTextSize(pc).x - 4, mid - Em() * 0.5f), Col(Pal().textSoft), pc);
 				if (hovered)
 				{
@@ -3873,7 +3873,7 @@ namespace
 					for (size_t i = 0; i < order.size() && i < 5; ++i)
 					{
 						char pc[16];
-						sprintf_s(pc, "%.1f%%", 100.0 * order[i].first / tot);
+						_snprintf_s(pc, _TRUNCATE, "%.1f%%", 100.0 * order[i].first / tot);
 						rows.push_back(PlainRow(ColourNameOf(order[i].second), pc));
 					}
 					RichTip(CharName(c), c, L("Most picked colours"), rows, { L("Click: their replays") });
@@ -4295,7 +4295,7 @@ namespace
 				EndCard();
 			};
 			char pct[16];
-			sprintf_s(pct, "%.1f%%", rate * 100);
+			_snprintf_s(pct, _TRUNCATE, "%.1f%%", rate * 100);
 			tile("t0", sel >= 0 ? FormatText(L("Games as %s").c_str(), CharName(sel).c_str()) : L("Games"), Num(games), Pal().text,
 				sel >= 0 ? FormatText(L("%s of all %s").c_str(), Percent(allGames ? (double)games / allGames : 0).c_str(), Num(allGames).c_str()) : L("in the database"), 0);
 			ImGui::SameLine(0, gap);
@@ -4821,6 +4821,7 @@ bool RankPicker(const char* id, int& rank, const char* anyText, float width)
 	if (rank > 0)
 		ImGui::PopStyleColor();
 	typed = buf;
+	const bool edited = ImGui::IsItemEdited();
 	const bool active = ImGui::IsItemActive();
 	const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
 	if (ImGui::IsItemActivated())
@@ -4851,6 +4852,16 @@ bool RankPicker(const char* id, int& rank, const char* anyText, float width)
 	};
 	if (entered)
 		choose(t.empty() || matches.empty() ? 0 : matches[0]);
+	// What is typed counts as soon as it names a rank (the one Enter would take, first in the
+	// list), so leaving the box any way keeps it: 9.0 kept it only on Enter or a pick, and
+	// typing "ruler" then pressing Apply searched for any rank. Text naming no rank changes
+	// nothing (the box shows the rank again when left).
+	else if (edited)
+	{
+		const int r = t.empty() ? 0 : matches.empty() ? rank : matches[0];
+		changed |= r != rank;
+		rank = r;
+	}
 
 	ImGui::SetNextWindowPos(ImVec2(min.x, max.y + 2));
 	ImGui::SetNextWindowSizeConstraints(ImVec2((std::max)(max.x - min.x, ImGui::GetFontSize() * 8), 0), ImVec2(FLT_MAX, ImGui::GetFontSize() * 18));
@@ -4859,6 +4870,12 @@ bool RankPicker(const char* id, int& rank, const char* anyText, float width)
 	if (ImGui::BeginPopup("##ranks", ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
 		ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings))
 	{
+		// On top of the window the box is in. The list does not take focus (typing goes on in
+		// the box), so ImGui does not raise it when it opens again: a new window starts on top,
+		// a reused one keeps its old place, under a parent drawn later (More filters, opened
+		// again). It was open, invisible and swallowing clicks from the second time on.
+		if (ImGui::IsWindowAppearing())
+			ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
 		if (t.empty() && ImGui::Selectable(anyText, rank == 0))
 		{
 			choose(0);

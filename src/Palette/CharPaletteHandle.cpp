@@ -2,12 +2,39 @@
 
 #include "Core/logger.h"
 #include "Core/Settings.h"
+
+#include <map>
 #include "Core/utils.h"
 #include "Game/GhidraDefs.h"
+#include "Palette/PaletteSlots.h"
 
 #include <cstring>
 
 #define BLOOM_PALETTE_INDEX 21
+
+// The last colour index this session: 23, or 47/99 with more colour slots (PaletteSlots).
+static int MaxPalIndex()
+{
+	return PaletteSlots::Count() - 1;
+}
+
+// True when the owner's container holds at least the game's 24 colours (so it finished loading)
+// but none for `colour`.
+static bool IsPastContainerEnd(const char* owner, int colour)
+{
+	if (owner == nullptr)
+		return false;
+	__try
+	{
+		const uint32_t ownerCount = *reinterpret_cast<const uint32_t*>(owner + OFFSET_PlayerRes_PaletteCount);
+		return ownerCount >= (uint32_t)PaletteSlots::kVanillaCount * TOTAL_PALETTE_FILES &&
+			(uint32_t)(colour + 1) * TOTAL_PALETTE_FILES > ownerCount;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		return false;
+	}
+}
 
 char* palFileNames[TOTAL_PALETTE_FILES] =
 {
@@ -69,7 +96,7 @@ bool CharPaletteHandle::TryGetPalObject(int palIndex, int fileID, char** ppPalOb
 
 	*ppPalObj = nullptr;
 
-	if (palIndex < 0 || palIndex > MAX_PAL_INDEX || fileID < 0 || fileID >= TOTAL_PALETTE_FILES)
+	if (palIndex < 0 || palIndex > MaxPalIndex() || fileID < 0 || fileID >= TOTAL_PALETTE_FILES)
 		return false;
 
 	char* const container = GetLiveContainer();
@@ -211,22 +238,47 @@ bool CharPaletteHandle::OnMatchInit()
 
 	// The game wrote this before the battle loaded (character select offline, the network records
 	// online) and nothing of ours has touched it since: the mod no longer writes it.
+	// Retried every frame by the caller: the two "never going to work" cases below are said once
+	// per player and colour, not 60 times a second.
+	static std::map<const void*, int> s_lastLogged;
+	const auto firstTimeFor = [this](int colour) {
+		auto logged = s_lastLogged.find(this);
+		if (logged != s_lastLogged.end() && logged->second == colour)
+			return false;
+		s_lastLogged[this] = colour;
+		return true;
+	};
+
 	const int rawIndex = *m_pCurPalIndex;
-	if (rawIndex < 0 || rawIndex > MAX_PAL_INDEX)
+	if (rawIndex < 0 || rawIndex > MaxPalIndex())
 	{
-		LOG(1, "CharPaletteHandle::OnMatchInit: colour %d out of range\n", rawIndex);
+		// A BBCF.exe patched for 48/100 colours with PaletteSlotCount left at 24 sends indexes past
+		// 23 for the whole match.
+		if (firstTimeFor(rawIndex))
+			LOG(1, "CharPaletteHandle::OnMatchInit: colour %d out of range (custom palettes off for this player this match)\n", rawIndex);
 		return false;
 	}
 
 	m_origPalIndex = rawIndex;
-	m_legacySwitchIndex = rawIndex == MAX_PAL_INDEX ? rawIndex - 1 : rawIndex + 1;
+	m_legacySwitchIndex = rawIndex == MaxPalIndex() ? rawIndex - 1 : rawIndex + 1;
 	m_legacyToggled = false;
 	m_initGeneration = m_loadGeneration;
 
 	if (!IsPaletteDataReady())
 	{
-		LOG(1, "CharPaletteHandle::OnMatchInit: colour %d cannot be resolved in the container yet\n", rawIndex);
 		m_initGeneration = 0;
+
+		// The container is complete but has no entries for this colour (an extra colour whose fill
+		// did not happen): the game draws it with sub 0, and there is nothing of ours to write into.
+		const bool pastTheEnd = IsPastContainerEnd(m_pOwner, rawIndex);
+		if (!pastTheEnd)
+		{
+			LOG(1, "CharPaletteHandle::OnMatchInit: colour %d cannot be resolved in the container yet\n", rawIndex);
+		}
+		else if (firstTimeFor(rawIndex))
+		{
+			LOG(1, "CharPaletteHandle::OnMatchInit: colour %d is past this battle's palette container (custom palettes off for this player this match)\n", rawIndex);
+		}
 		return false;
 	}
 
@@ -299,6 +351,7 @@ const IMPL_info_t& CharPaletteHandle::GetCurrentPalInfo() const
 void CharPaletteHandle::SetCurrentPalInfo(IMPL_info_t* pPalInfo)
 {
 	memcpy_s(&m_currentPalData.palInfo, sizeof(IMPL_info_t), pPalInfo, sizeof(IMPL_info_t));
+	TerminatePalInfoStrings(m_currentPalData.palInfo);
 }
 
 const IMPL_data_t& CharPaletteHandle::GetCurrentPalData()

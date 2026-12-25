@@ -1,7 +1,7 @@
 # Ranked List Connection Filter — Progress Log
 
 Read this before touching `RankedListConnectionFilter.*` / `RankedListFilterWindow.*` /
-ranked-list sorting. It exists so agents don't re-discover the same dead ends. Update it
+ranked-list sorting. It exists so nobody re-discovers the same dead ends. Update it
 every time you try something and learn whether it worked — append, don't rewrite history.
 
 ## Goal (unchanged, still the target)
@@ -190,7 +190,7 @@ measurably improve what the user sees within a couple of refreshes - **but is st
 "real time" in the sense the user wants** (reorder the instant a probe lands, without waiting
 for the game's own refresh timer).
 
-**RE agent findings (2026-07-11, background investigation) on the genuine live delay source —
+**RE findings (2026-07-11, background investigation) on the genuine live delay source —
 inconclusive, needs a follow-up pass:**
   - The dead row container (`DAT_00a5d270`/`FUN_004AAAD0`) has an RTTI-recovered class name per
     Ghidra decompile: `CNetworkLobbyData`. A flat global-symbol keyword search for
@@ -208,8 +208,8 @@ inconclusive, needs a follow-up pass:**
     active match, not the pre-match list - likely a different underlying mechanism, but worth
     a quick check of whether the same `netcolor`-style live field exists for lobby-list entries
     too (i.e. is there a lobby-side equivalent of `netUserData`, polled the same way).
-  - Full agent report/transcript reference: this doc is the durable record - the agent's raw
-    transcript is not preserved, so treat the bullets above as the complete transferable
+  - Full report reference: this doc is the durable record - the raw notes from that pass
+    are not preserved, so treat the bullets above as the complete transferable
     findings, not a pointer to more detail elsewhere.
   - New Ghidra scripts from this pass (kept for reuse):
     `ghidra_scripts/DecompileRankedListScreenDiscriminator.py`,
@@ -473,13 +473,13 @@ without new contradicting evidence.
 Two concrete asks, both now acted on:
 
 1. **"The metric should be what is internally used to tag the connections as 4 to 0 ... this
-   was already reverse engineered before."** A background RE agent is running to trace this -
+   was already reverse engineered before."** A background RE pass is running to trace this -
    see the next section for a promising lead already found this session
    (`RANK_RTT_FILTER`/`net_col_A..G.hip`/`HOST_NETCOLOR` strings from the pre-existing
    `RankedDelayGhidraReport.txt`, and the already-implemented `netcolor` byte read in
    `src/Overlay/Window/NetworkSquareColorWindow.cpp`). **Not resolved yet as of this writing** -
-   whoever picks this up next should check whether that agent's findings landed in a section
-   below this one (it was instructed to append its own findings here) before starting fresh.
+   whoever picks this up next should check whether that pass's findings landed in a section
+   below this one (they were to be appended here) before starting fresh.
 
 2. **"In the perfect system, we live-update the order of the UI so that without a refresh we
    see it reorder itself as the probes finish."** Implemented this session, independent of the
@@ -517,7 +517,7 @@ See the "RESULT: `AASTEAM_CNetworker` candidate confirmed DEAD" section above - 
 from the codebase this session (diagnostic function, call site, and constants), build verified
 clean after removal.
 
-## RE follow-up on the `netcolor` lead (2026-07-11, background agent, this session)
+## RE follow-up on the `netcolor` lead (2026-07-11, background pass, this session)
 
 Picked up the exact lead flagged in the "User's explicit new direction" section above: trace
 where the already-implemented `netcolor` byte (`src/Overlay/Window/NetworkSquareColorWindow.cpp`,
@@ -1495,7 +1495,7 @@ under `docs/Research/ghidra_scripts/`, matching `run_ghidra_rankedlist_*.cmd` /
 Tried the obvious first move: take the live-confirmed `rankedListMgrDiag` values from an
 earlier session (`mgr=0x0438E480 vtable=0x00CFC3A4`) and look up `0x00CFC3A4` directly as a
 Ghidra address, on the assumption (stated as fact earlier in this doc and in
-`bbcf-re-workflow`'s SKILL.md: *"Image base is 0x00400000... maps directly to Ghidra address
+the old RE workflow notes: *"Image base is 0x00400000... maps directly to Ghidra address
 0x00400000 + 0xXXXXXX"*) that this game's module always loads at a fixed base. **Reading that
 exact address in the static Ghidra project returns all zero bytes** - not a plausible vtable.
 Checked the actual PE header of `BBCF.exe` to confirm:
@@ -1713,7 +1713,7 @@ that mutation was not located.
 
 Per user request, attempted live CDB attach to find an identity field on the ENTRY object (see
 previous section's next-step #1), since static RE alone couldn't resolve it. Full writeup for
-future agents:
+whoever picks this up next:
 
 **Setup that worked fine, repeatedly, with zero issues:**
 - `cdb.exe` (x86, from Windows Kits 10 Debugging Tools) requires elevation (SeDebugPrivilege) to
@@ -1796,7 +1796,7 @@ logged RVA, not for reviving the broken sort-by-tier feature.
 Ghidra decompile pass (`0x00400000 + RVA` = Ghidra address) to identify the entry's concrete class
 and thoroughly examine ALL its fields/other vtable slots (not just slot 7) for anything
 identity-shaped (a steamId, lobbyId, or similar) - this is the same investigation the previous RE
-agent attempted but couldn't complete, because it never had a live vtable address to anchor the
+pass attempted but couldn't complete, because it never had a live vtable address to anchor the
 search (only a stale, ASLR-invalidated one from an old log). This directly answers whether the
 tag-based filter/sort feature is truly a dead end or has one more viable path.
 
@@ -2306,12 +2306,12 @@ that a truly old reading (e.g. a player who left and reappeared minutes later) e
 back to being treated as unknown again. The unconditional wipe in `OnLobbyListResultDelivered` was
 removed entirely. Build verified clean (Debug|Win32). **Not yet live-tested.**
 
-**Still open, pending the RE agent's report:** whether the raw 0-7 tier value the mod reads is
+**Still open, pending the RE pass's report:** whether the raw 0-7 tier value the mod reads is
 genuinely the same thing the game's delay column visually distinguishes, or whether it needs a
 transformation (clamp, bucket, or a different meaning for the upper bits) that the mod isn't
 currently applying - see the dispatched background investigation referenced above.
 
-## RE agent report: icon-selection code path fully resolved - NO clamp exists, and the tier byte's real source is `HOST_NETCOLOR` Steam lobby metadata, not a live per-viewer ping (2026-07-12, new session)
+## RE report: icon-selection code path fully resolved - NO clamp exists, and the tier byte's real source is `HOST_NETCOLOR` Steam lobby metadata, not a live per-viewer ping (2026-07-12, new session)
 
 This is the background RE pass referenced in the section above. Investigated whether the
 icon-selection code clamps/buckets the raw 0-7 byte before picking a sprite, and what actually
@@ -2497,7 +2497,7 @@ steps):**
 
 ## MAJOR SIMPLIFICATION: switched to reading `HOST_NETCOLOR` directly as Steam lobby metadata, replacing the entire vtable/entry-walk chain (2026-07-12, same day)
 
-Acting on the RE agent's finding immediately above (the tier is `HOST_NETCOLOR`, a plain Steam
+Acting on the RE finding immediately above (the tier is `HOST_NETCOLOR`, a plain Steam
 lobby-metadata string, not something requiring the mgr/vtable/`FUN_004a5450`/entry-walk chain at
 all): rewired the mod to read it the same simple way `ownerName` and `RANK_HOST_LEVEL` are already
 read, directly in `OnLobbyListResultDelivered`'s per-lobby loop
@@ -2527,7 +2527,7 @@ Build verified clean (Debug|Win32). **Not yet live-tested** - this is a genuinel
 simpler code path (direct metadata read, never exercised before), not just a variant of what was
 already tested. The user's original "Brullar not sorting correctly" and "only see tags 0-4"
 reports should both get a fresh, clean test against this implementation - the second question
-(whether 5-7 are visually distinct) remains open per the RE agent's report and is unrelated to
+(whether 5-7 are visually distinct) remains open per the RE report and is unrelated to
 this code change; this change only affects HOW the mod obtains the tier value, not what the game
 itself renders for values 5-7.
 
@@ -3032,7 +3032,7 @@ Build verified clean (Debug|Win32). **Not yet live-tested.**
 
 ## Testing protocol reminder
 
-User builds/deploys manually via Visual Studio ("Release Deploy" config) — Claude never
+User builds/deploys manually via Visual Studio ("Release Deploy" config) — nothing
 deploys automatically. Before trusting any `DEBUG.txt` analysis, verify the deployed
 `dinput8.dll` md5sum matches the freshly built one for the config the user actually used
 (check `bin/Release/dinput8.dll`, not just `bin/Debug/`) to avoid diagnosing stale-build

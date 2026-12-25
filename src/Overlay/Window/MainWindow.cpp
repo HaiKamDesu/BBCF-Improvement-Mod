@@ -356,6 +356,10 @@ void MainWindow::DrawNavHotkeyHints() const
 		ImGui::PopStyleColor();
 		ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 4.0f * LabUi::Em());
 	}
+	// Close the last nudge with an item. With a menu font under 13 px, 4 em is less than the
+	// item spacing, so the cursor still ends below the column's content and ImGui 1.92 shows
+	// "Code uses SetCursorPos() to extend window/parent boundaries" at EndChild.
+	ImGui::Dummy(ImVec2(0.0f, 0.0f));
 }
 
 void MainWindow::DrawFooter()
@@ -518,9 +522,9 @@ void MainWindow::DrawSearchResults()
 		const GlobalAction& action = kGlobalActions[i];
 		const std::string label = L(action.label);
 
-		if (!m_featureFilter.PassFilter(action.label)
-			&& !m_featureFilter.PassFilter(label.c_str())
-			&& !m_featureFilter.PassFilter(action.keywords))
+		if (!ImGui::PassFilterLoose(m_featureFilter, action.label)
+			&& !ImGui::PassFilterLoose(m_featureFilter, label.c_str())
+			&& !ImGui::PassFilterLoose(m_featureFilter, action.keywords))
 			continue;
 
 		++matches;
@@ -549,9 +553,9 @@ void MainWindow::DrawSearchResults()
 		const MainMenu::PageInfo& info = MainMenu::GetPage(page);
 		const std::string label = L(info.label);
 
-		if (!m_featureFilter.PassFilter(info.label)
-			&& !m_featureFilter.PassFilter(label.c_str())
-			&& !m_featureFilter.PassFilter(info.keywords))
+		if (!ImGui::PassFilterLoose(m_featureFilter, info.label)
+			&& !ImGui::PassFilterLoose(m_featureFilter, label.c_str())
+			&& !ImGui::PassFilterLoose(m_featureFilter, info.keywords))
 			continue;
 
 		++matches;
@@ -575,10 +579,10 @@ void MainWindow::DrawSearchResults()
 		// deliberately includes the pre-8.5 names ("states", "framedata", "scr") so muscle
 		// memory still lands somewhere useful.
 		const std::string label = L(info.label);
-		const bool hit = m_featureFilter.PassFilter(info.label)
-			|| m_featureFilter.PassFilter(label.c_str())
-			|| m_featureFilter.PassFilter(info.keywords)
-			|| m_featureFilter.PassFilter(page.label);
+		const bool hit = ImGui::PassFilterLoose(m_featureFilter, info.label)
+			|| ImGui::PassFilterLoose(m_featureFilter, label.c_str())
+			|| ImGui::PassFilterLoose(m_featureFilter, info.keywords)
+			|| ImGui::PassFilterLoose(m_featureFilter, page.label);
 
 		if (!hit)
 			continue;

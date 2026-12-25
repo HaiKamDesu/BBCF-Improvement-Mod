@@ -2,6 +2,7 @@
 #include "Input/LocalInputManager.h"
 #include "Audio/BgmReplacementManager.h"
 #include "Audio/AudioDeviceLossFix.h"
+#include "Audio/AudioTimingDiag.h"
 #include "crashdump.h"
 #include "info.h"
 #include "BuildInfo.autogen.h"
@@ -382,6 +383,11 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	// Before the game creates its XACT engine (seconds from now): the game otherwise crashes
 	// a few seconds after its audio device is lost. Needs settings (FixAudioDeviceLossCrash).
 	AudioDeviceLossFix::Install();
+	// Same moment: notes which XAudio2 engine is the game's, for LogAudioTiming (records pointers only).
+	// Only when LogAudioTiming is on: it patches XAudio2_7.dll, a Windows system DLL, and nothing but
+	// that diagnostic uses it, so players who never turn it on get no system-DLL hook at all.
+	if (Settings::settingsIni.logAudioTiming)
+		AudioTimingDiag::Install();
 
 	// How the process ends: PostQuitMessage/DestroyWindow/MessageBox/ExitProcess/BBCF's
 	// exit(). A crash that happens while the game is already closing is otherwise
@@ -420,9 +426,11 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	// the title or main menu (InitManagers), not here: here they competed with the game's own
 	// boot loading on a hard drive.
 
-	// Reads the same controller objects the SystemInputWrite hook captures, so it is only
-	// useful under the same gate.
-	if (IsControllerHooksRuntimeAllowed() && !InstallTrainingResetDirectionHook())
+	// Not behind the controller-tools gate: it reads the held direction through the game's own
+	// controller wrapper (FUN_0047E7B0 / FUN_00464170), none of the mod's controller hooks.
+	// Gated, Up+reset (swap sides) and the per-direction reset actions silently did nothing for
+	// anyone with "Controller tools" (EnableControllerHooks) off (hacker0k2k 2026-12-23).
+	if (!InstallTrainingResetDirectionHook())
 	{
 	LOG(2, "BBCF_IM_Start: InstallTrainingResetDirectionHook failed; reset-direction remap disabled.\n");
 	ForceLog("[Init] InstallTrainingResetDirectionHook failed; Up/Down reset remap unavailable.\n");

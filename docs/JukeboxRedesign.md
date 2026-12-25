@@ -119,6 +119,63 @@ side confirms the music: the rest of character select, the VS screen and the mat
 chunks wanted), `MusicChunk` (the hash, the chunk index, up to 1150 bytes) and `MusicDecline`.
 Older builds never receive them: they are gated on the capability bit.
 
+### Fast sync (2026-12-22)
+
+Report: Scumplank 12-21/22, "his plays at 10 s, theirs 20 s later". The logs (his friend's
+10 MB songs, in a match) showed the listener joining 9 s to a minute late, or never: a listener
+joins a song where the decider is, but the song came from its start, at the match's flat
+40 KB/s (1.22x the 32 KB/s the song plays at), and joining waited for everything up to that
+point plus 8 s. Owners also waited up to 10 s (from the pick) for the opponent.
+
+- **Where it is needed first.** The listener asks for the header (one piece), then from the
+  decider's position plus a lead (enough to fill the start buffer at the expected rate) to the
+  end, then the start (the loop). Every build's sender takes a `Want` for the song it is
+  sending as "go on from there", so this is steered by the listener alone (`SteerIncoming`) and
+  works with 9.0 senders. Pieces land where they belong (`Ranges`); pieces of an old range
+  still on their way are kept, never re-asked.
+- **Adaptive start.** Playback starts once `BufferNeeded` seconds are ready where it starts:
+  ~0.8 s when the song arrives well faster than it plays, +0.5 s under 1.5x, +0.5 s under
+  1.15x, plus twice the round trip (jitter), plus the shortfall when slower than it plays.
+  The rate is measured by the clock (250 ms windows) and remembered per player.
+- **Rates.** Out of a match: up to 1.5 MB/s in all, the queue to each player kept under
+  24 KB (12 KB on the versus screen), so a re-steered fetch starts within a fraction of a
+  second. In a match: from 40 KB/s, +8 KB/s per calm half second up to 128 KB/s, only for the
+  song playing now; down x0.6 (floor 36 KB/s) as soon as more than 1.2 KB is queued to that
+  player or the round trip (pinged every 0.5 s while sending) rises 25 ms over the lowest
+  recent one. The queue to a player is kept under 3 KB, so a match packet waits behind at
+  most ~3 pieces. Fetched-ahead songs stay at 40 KB/s.
+- **Owner.** Waits for the first "ready" of the waited listeners (the opponent in a match;
+  in a room every listener whose build sends `Msg_Caps` with `kCapRoomReady`), at most 3 s
+  after announcing (10 s from the pick if the song is not ready here). Late listeners join.
+- **Kept.** A fetch interrupted for another song is set aside with what came (6 kept), the
+  current song's included; nothing that came is fetched twice. Cache keys are unchanged.
+- **Compatibility.** `Msg_Caps` ("MSFe", read at any length >= 4) is new; older builds drop
+  its tag. Message version stays 7, no struct changed.
+- **Logs.** Listener: `asking for it from N s on (why)`, `playable from N s, X s ready there
+  (needs Y s at R KB/s, Kx its rate), T s after asking`, `first sound of <song>: J s into
+  <decider>'s song, H s after hearing of it`, `all of <song> here: N KB in T s`. Owner:
+  `<player> is ready for <song> T s after it was announced`, `match send rate to <player>`.
+- **Not done.** The decider still makes a first-time song ready (decode + ADPCM, 2.5-5 s for
+  an mp3 in Nidori's log) before anyone can fetch it; songs the plan, the opener and character
+  select predict are made ready ahead, a song picked out of the blue is not.
+- **Measured (TestLink 12-23, 150 KB/s link, 60 ms each way, A-only mp3s of 6.8-10.5 MB = 9-19 MB
+  shared, Debug builds).** Time until the listener hears the song, 9.0.1 (50a848ec) vs this:
+
+  | Case | 9.0.1 | fast sync |
+  |---|---|---|
+  | Room, both start a new song together | 3.3 s | 1.6 s |
+  | Room, listener joins a song 60 s in | 21.9 s | 1.3 s |
+  | Match, a playlist's first song (11 MB) | 41 s | 3.2 s |
+  | Room, the next song when it starts | ready 99 s before | ready 143 s before |
+  | Match, the next song (fetched ahead at 40 KB/s) | - | started at 0.6 s with 344 s of it here |
+
+  Fixed while measuring: a song being stored was fetched a second time (11 MB, both builds); a
+  join steered the sender to the old cue's position; a join in a match on the frame the stream
+  began failed silently and came 3 s later. In a match the send rate stayed at 35-45 KB/s: on
+  TestLink the queue (pieces paced behind each other) and the round trip (frame-polled pings,
+  125-156 ms) both trip the "too fast" rules, so it never climbs toward 128 KB/s. Still ahead
+  of a song playing (32 KB/s); not tuned without a real link to measure.
+
 ## Files, upgrading and downgrading (2026-12-15, tested with TestLink copies and the v8.9.3 release DLL)
 
 ### Jukebox files (`.bbcfim-jukebox`)

@@ -12,6 +12,11 @@ namespace ImGui
 	IMGUI_API bool IsVirtualKeyPressed(int virtualKey, bool repeat = true);
 	IMGUI_API bool IsVirtualKeyDown(int virtualKey);
 
+	// A search box match that also ignores spaces: "4gb" finds "4 GB mode", "framebar" finds
+	// "frame bar" (Tornillo 12-21: searching 4gb found nothing). Falls back to plain PassFilter
+	// for the filter's own syntax (commas, "-exclude").
+	IMGUI_API bool PassFilterLoose(const ImGuiTextFilter& filter, const char* text);
+
 	// Faux bold. No bold face is bundled and neither stb_truetype nor ImGui synthesizes weight,
 	// so bold is an overdraw whose offset scales with the current font size (a fixed 1px reads
 	// as bold at body size and as nothing at heading size).

@@ -37,7 +37,12 @@
 // (LargeAddressSpace=1 carries over). Firewall rules made for the copy need admin rights to
 // remove; they name a file that no longer exists and do nothing. Uninstall removes them.
 //
-// Fallbacks, all ending in the stock 2 GB game with the mod: no consent, 32-bit Windows, BBCF.exe
+// On by default since 9.0.1: a player who never chose (LargeAddressSpace missing or -1) gets it
+// turned on by the first start, which flags BBCF.exe and restarts once, with no question. It is
+// still a setting (Settings > 4 GB mode) and 0 is kept. Under Wine/Proton the old behaviour stays
+// (Proton already gives 4 GB; plain Wine is asked).
+//
+// Fallbacks, all ending in the stock 2 GB game with the mod: turned off, 32-bit Windows, BBCF.exe
 // cannot be written, or a 4 GB start died before it showed a window (then LargeAddressSpace is
 // set to 0 and the flag cleared). Every decision goes to BBCF_IM\LargeAddressSpace.log.
 namespace LaaExe
@@ -54,7 +59,8 @@ namespace LaaExe
 	// the old BBCF_IM_4GB.exe (its NVIDIA profile entry: nvapi.dll cannot load from DllMain).
 	void LogSummary();
 
-	// The consent prompt: a supported stock exe on 64-bit Windows, LargeAddressSpace still -1.
+	// The in-game question: only under plain Wine (a stock exe without 4 GB from the platform on
+	// 64-bit, LargeAddressSpace still -1). Everywhere else a missing choice means on.
 	bool ShouldAsk();
 
 	// Accept: set the flag in BBCF.exe, save LargeAddressSpace=1, and close the game so the updater

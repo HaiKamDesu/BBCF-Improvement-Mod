@@ -18,6 +18,7 @@
 #include "Palette/PngPalette.h"
 #include "Palette/NativePalettes.h"
 #include "Palette/PaletteManager.h"
+#include "Palette/PaletteSlots.h"
 #include "Palette/PaletteThumbnails.h"
 
 #include "imgui_internal.h"
@@ -458,18 +459,20 @@ const IMPL_data_t* PaletteEditorModal::NativeColour(int charIndex, int colorInde
 	if (m_nativeChar != charIndex)
 	{
 		m_nativeChar = charIndex;
-		m_nativeColours.assign(NativePalettes::kColorCount, IMPL_data_t());
-		m_nativeLoaded.assign(NativePalettes::kColorCount, false);
+		const int count = NativePalettes::ColorCount();
+		m_nativeColours.assign(count, IMPL_data_t());
+		m_nativeLoaded.assign(count, false);
 		m_nativeError.clear();
 
-		for (int i = 0; i < NativePalettes::kColorCount; i++)
+		for (int i = 0; i < count; i++)
 		{
 			std::string error;
 			if (NativePalettes::Load(charIndex, i, m_nativeColours[i], error))
 			{
 				m_nativeLoaded[i] = true;
 			}
-			else if (m_nativeError.empty())
+			// Colours 25/26 (more colour slots only) are not in every pac: skipped quietly.
+			else if (m_nativeError.empty() && i < PaletteSlots::kVanillaCount)
 			{
 				m_nativeError = error;
 				g_imGuiLogger->Log("[error] Palette editor: %s\n", error.c_str());
@@ -1313,7 +1316,7 @@ bool PaletteEditorModal::DrawBaseChooser(const char* id, const ImVec2& size, Bas
 
 	{
 		CellFlow flow(cellWidth);
-		for (int i = 0; i < NativePalettes::kColorCount; i++)
+		for (int i = 0; i < (int)m_nativeColours.size(); i++)
 		{
 			const IMPL_data_t* native = NativeColour(m_charIndex, i);
 			if (!native)

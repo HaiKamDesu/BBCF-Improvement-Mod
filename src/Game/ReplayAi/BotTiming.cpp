@@ -52,7 +52,7 @@ void Measured(Phase phase, double seconds, int replays)
 	// a couple of builds without one odd build swinging it.
 	const double now = had ? (before + perReplay) * 0.5 : perReplay;
 	wchar_t buf[64];
-	swprintf_s(buf, L"%.3f", now);
+	_snwprintf_s(buf, _TRUNCATE, L"%.3f", now);
 	CreateDirectoryW(GamePathW(L"BBCF_IM\\ReplayAI").c_str(), nullptr);
 	WritePrivateProfileStringW(L"Timing", kKeys[phase], buf, File().c_str());
 	LOG(1, "[BotTiming] %ls: %.0f s for %d replays = %.2f s each; now %.2f\n", kKeys[phase], seconds, replays, perReplay, now);

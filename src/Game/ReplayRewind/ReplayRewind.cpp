@@ -2,6 +2,7 @@
 #include "ReplayRewind.h"
 #include "Core/interfaces.h"
 #include "Game/gamestates.h"
+#include "Game/ReplayPauseHud.h"
 #include "Game/CharData.h"
 #include "Core/Settings.h"
 
@@ -282,14 +283,17 @@ void ReplayRewind::rewind_to_nearest() {
     int pos = ReplayRewind::find_nearest_checkpoint(frame_checkpoints_clipped)[0];
     if (pos != -1) {
         auto bbcf_base_adress = GetBbcfBaseAdress();
+        // Paused with the game's own pause (state 1): the rewind keeps it paused on the
+        // checkpoint, so exact spots can be found. Read before the snapshot load.
+        const bool wasPaused = ReplayPauseHud::PlaybackState() == 1;
         snap_apparatus_replay_rewind->load_snapshot_index(pos);
         // A frame step taken before the rewind would otherwise play the replay on to the
         // frame it was aimed at; a frozen replay stays frozen on the checkpoint instead.
         g_gameVals.framesToReach = 0;
 
-        //starts the replay
+        // Playback state (ReplayPauseHud's field): playing, unless it was paused before.
         char* replay_theather_speed = bbcf_base_adress + 0x11C0350;
-        *replay_theather_speed = 0;
+        *replay_theather_speed = wasPaused ? 1 : 0;
         this->rewind_pos = pos;
     }
 }

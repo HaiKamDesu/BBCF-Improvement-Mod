@@ -48,7 +48,7 @@ If `BBCF.exe` changes, the ignored project folder is missing, or the project mus
 
 The import helper runs full Ghidra analysis and can take several minutes. The decompile/caller/helper reports use `-noanalysis` after the project exists and should finish much faster.
 
-## Notes for agents
+## Notes
 
 - Do not add `docs/Research/BBCF-Ghidra-Project/` to Git. It contains generated binary Ghidra database files over GitHub's normal file limit.
 - If Git reports files under `BBCF-Ghidra-Project/`, check `.gitignore` first and remove them from the index with `git rm --cached -r docs/Research/BBCF-Ghidra-Project` if they were staged before the ignore rule existed.

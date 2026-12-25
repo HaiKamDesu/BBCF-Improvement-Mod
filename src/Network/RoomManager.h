@@ -48,6 +48,9 @@ public:
 
 	void SendAcknowledge(Packet* packet);
 	void AcceptAcknowledge(Packet* packet);
+	// Any other mod message from a room member we have no handshake with proves they run the mod:
+	// take them as one and ask for their acknowledge (their handshake reply was lost on the way).
+	void OnModPacketFromUnknown(Packet* packet);
 	void JoinRoom(Room* pRoom);
 	// Every frame: members in our room table who have not answered as mod users get an announce of
 	// their own, so discovery no longer rests on one message per join (dedlad, 2026-11-21).
@@ -107,16 +110,28 @@ private:
 	PendingFeature m_pendingFeature[MAX_PLAYERS_IN_ROOM];
 	void SyncOwnFeatures();
 	void ApplyPendingFeatures();
+	// Developer builds: TestLink's test room ("room.*" commands, docs/TestLink.md). A room table
+	// made from the copies in testlink.ini, so the handshake runs between them for real.
+	void TestRoomTick();
 	void SendAnnounce();
-	void SendAnnounceTo(uint64_t steamId, int memberIndex, const char* why);
+	void SendAnnounceTo(uint64_t steamId, int memberIndex, const char* why, bool matchStart = false);
 	// Per room-table slot: whom it holds, how many extra announces they got, when the next may go.
 	struct Discovery
 	{
 		uint64_t steamId = 0;
 		int sent = 0;
 		unsigned long long nextMs = 0;
+		int matchSent = 0;            // announces at match start once the quick ones were used up
+		bool waitLogged = false;      // "session still connecting" said once
+		// We answered their announce asking for their acknowledge back; until it comes the
+		// question is asked again (they are a mod user, so this never reaches a vanilla game).
+		bool ackWanted = false;
+		int ackSent = 0;
+		unsigned long long ackNextMs = 0;
 	};
 	Discovery m_discovery[MAX_PLAYERS_IN_ROOM];
+	Discovery* DiscoveryFor(int memberIndex, uint64_t steamId);
+	void WantAcknowledgeFrom(uint64_t steamId);
 	void OnIMPlayerAdded(uint64_t steamId, bool wasKnown);
 	void SendAcknowledgeTo(const CSteamID& to, bool replyWanted);
 	static void ApplyModVersionInfo(const Packet* packet, IMPlayer* player);

@@ -138,9 +138,15 @@ public:
     FrameHistory();
     ~FrameHistory();
 
-    // Update history with new data
-    // Overwrites old history if both players have been previously idle
-    void updateHistory(bool resetting, bool countEmptyFrames, int maxHistoryFrames);
+    // Update history with new data. A frame is idle when neither player is doing anything
+    // (idle state, no invul, no trigger marker).
+    //   stopWhenIdle: the bar stops after idleFramesToStop idle frames in a row and starts
+    //     over at the next thing that happens; off = one continuous bar that never clears.
+    //   showIdleFrames: idle frames get a column of their own (a gap shows as blank boxes);
+    //     off = they are left out and the bar just waits for the next non-idle frame.
+    // An idle run that stops the bar is never kept: the stopped bar ends on its last
+    // non-idle frame whatever showIdleFrames says, as it always has.
+    void updateHistory(bool stopWhenIdle, int idleFramesToStop, bool showIdleFrames, int maxHistoryFrames);
 
     StatePairQueue& read();
     // void updateJonBMaps();
@@ -153,7 +159,12 @@ public:
 
 private:
     StatePairQueue queue;
+    // The bar has stopped (idle run reached the limit): the next non-idle frame clears it.
     bool is_old = false;
+    // Idle frames in a row so far, and how many of them were pushed as columns (the tail
+    // dropped if the run ends up stopping the bar).
+    int m_idleRun = 0;
+    int m_idleShown = 0;
     // Counts every column produced (kept or not), for the marker-distance log lines.
     int m_columnSerial = 0;
 

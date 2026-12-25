@@ -1416,6 +1416,91 @@ static bool TryGetRecentLogs(std::string* out)
 
 static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDialog);
 
+// Hidden Ghost Bots worker copies (BotFarm) keep ONE crash bundle per session of the copy that
+// started them. A build where the workers keep crashing (one every ~4 s for an hour, Toby
+// 2026-12-22) otherwise writes a full dump per crash - seconds each, so the restart comes later -
+// and every bundle prunes an older one, so a crash loop in the workers wiped the player's own
+// crash reports from CrashReports. Later worker crashes of the same session only count in
+// BBCF_IM\CrashReports\WorkerCrashes.txt and leave one line (code + module+offset) in the worker's
+// own log, which BotFarm keeps as DEBUG_worker<k>_try<n>.txt.
+//
+// Returns true when this crash should write its bundle. Stack buffers and plain file calls only:
+// this runs on the crash path.
+static bool ClaimWorkerCrashBundle(const char* reason, PEXCEPTION_POINTERS ExPtr)
+{
+        wchar_t parentText[16] = {};
+        const DWORD parentLen = GetEnvironmentVariableW(L"BBCF_IM_WORKER_PARENT", parentText, 16);
+        const unsigned long parent = parentLen > 0 && parentLen < 16 ? wcstoul(parentText, nullptr, 10) : 0;
+
+        wchar_t path[MAX_PATH] = {};
+        const std::wstring root = GetCrashRootDirectory();
+        EnsureDirectory(root);
+        if (_snwprintf_s(path, _TRUNCATE, L"%ls\\WorkerCrashes.txt", root.c_str()) < 0) // a long install folder: no fast fail on the crash path
+                return true;
+
+        // Two workers can crash in the same moment: the file is opened unshared, so the second waits.
+        HANDLE file = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 40 && file == INVALID_HANDLE_VALUE; ++attempt)
+        {
+                file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file == INVALID_HANDLE_VALUE)
+                        Sleep(25);
+        }
+        if (file == INVALID_HANDLE_VALUE)
+                return true;   // no ledger: better one bundle too many than none
+
+        char text[128] = {};
+        DWORD read = 0;
+        ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
+        text[read < sizeof(text) ? read : sizeof(text) - 1] = '\0';
+        unsigned long seenParent = 0;
+        long seenCrashes = 0;
+        if (sscanf_s(text, "session %lu crashes %ld", &seenParent, &seenCrashes) != 2 || seenParent != parent)
+                seenCrashes = 0;   // a new session of the main copy: its first worker crash gets a bundle
+        const long crashes = seenCrashes + 1;
+
+        char line[128] = {};
+        const int length = sprintf_s(line, "session %lu crashes %ld\r\n", parent, crashes);
+        SetFilePointer(file, 0, nullptr, FILE_BEGIN);
+        DWORD written = 0;
+        if (length > 0)
+                WriteFile(file, line, (DWORD)length, &written, nullptr);
+        SetEndOfFile(file);
+        CloseHandle(file);
+
+        if (crashes == 1)
+                return true;
+
+        // The one line kept for this crash: where it happened.
+        DWORD code = 0;
+        uintptr_t address = 0;
+        if (ExPtr != nullptr && !IsBadReadPtr(ExPtr, sizeof(EXCEPTION_POINTERS)) &&
+                ExPtr->ExceptionRecord != nullptr && !IsBadReadPtr(ExPtr->ExceptionRecord, sizeof(EXCEPTION_RECORD)))
+        {
+                code = ExPtr->ExceptionRecord->ExceptionCode;
+                address = reinterpret_cast<uintptr_t>(ExPtr->ExceptionRecord->ExceptionAddress);
+        }
+        char moduleName[MAX_PATH] = "?";
+        uintptr_t moduleBase = 0;
+        HMODULE module = nullptr;
+        if (address != 0 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(address), &module) && module != nullptr)
+        {
+                moduleBase = reinterpret_cast<uintptr_t>(module);
+                char full[MAX_PATH] = {};
+                if (GetModuleFileNameA(module, full, MAX_PATH) > 0)
+                {
+                        const char* slash = strrchr(full, '\\');
+                        strcpy_s(moduleName, slash ? slash + 1 : full);
+                }
+        }
+        CrashProgress("[Crash] Worker copy crash %ld of this session (%s): code=0x%08X at %s+0x%x. No bundle: "
+                      "the first worker crash of a session keeps the only one (WorkerCrashes.txt counts the rest).\n",
+                      crashes, reason ? reason : "unknown", code, moduleName,
+                      moduleBase ? static_cast<unsigned>(address - moduleBase) : static_cast<unsigned>(address));
+        return false;
+}
+
 // Deliberately holds no object with a destructor: __try is not allowed in a function that
 // needs unwinding, and this wrapper exists so that a fault anywhere in the bundle writer
 // still leaves a decision the caller can act on instead of taking the process down.
@@ -1432,6 +1517,27 @@ void WriteCrashBundle(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDi
         // it notices it is gone and starts another.
         if (GetEnvironmentVariableW(L"BBCF_IM_WORKER_HIDE", nullptr, 0) > 0)
                 showDialog = false;
+
+        // ...and keeps one bundle per session of that copy (ClaimWorkerCrashBundle). A skipped
+        // one still counts as handled: the handlers then end the copy quietly, as after a
+        // written bundle, instead of handing it to Windows' crash dialog.
+        if (BotFarm::IsWorker())
+        {
+                bool writeBundle = true;
+                __try
+                {
+                        writeBundle = ClaimWorkerCrashBundle(reason, ExPtr);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                        writeBundle = true;
+                }
+                if (!writeBundle)
+                {
+                        g_crashBundleOk.store(true);
+                        return;
+                }
+        }
         CrashProgress("[Crash] WriteCrashBundle invoked (reason=%s, showDialog=%d)\n",
                       reason ? reason : "<null>", showDialog ? 1 : 0);
 
@@ -1554,7 +1660,7 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                         if (!win)
                         {
                                 CrashProgress("[Crash] MiniDumpWriteDump failed err=%lu\n", GetLastError());
-                                wsprintf(messageBuffer, _T("MiniDumpWriteDump failed. Error: %u\n%ls"), GetLastError(), dumpPath.c_str());
+                                _snwprintf_s(messageBuffer, _TRUNCATE, L"MiniDumpWriteDump failed. Error: %u\n%ls", GetLastError(), dumpPath.c_str());
                         }
                         else
                         {
@@ -1562,7 +1668,7 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                                 // The dump is what makes a crash solvable, so this is what
                                 // decides whether the handlers may swallow the crash.
                                 g_crashBundleOk.store(true);
-                                wsprintf(messageBuffer, _T("Crash bundle created:\n%ls"), crashDir.c_str());
+                                _snwprintf_s(messageBuffer, _TRUNCATE, L"Crash bundle created:\n%ls", crashDir.c_str());
                         }
                         CloseHandle(hFile);
                 }
@@ -1570,12 +1676,12 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                 {
                         const DWORD err = GetLastError();
                         CrashProgress("[Crash] CreateFileW failed for dump path %s (err=%lu)\n", ToUtf8(dumpPath).c_str(), err);
-                        wsprintf(messageBuffer, _T("Could not create dump file at:\n%ls\nError: %lu"), dumpPath.c_str(), err);
+                        _snwprintf_s(messageBuffer, _TRUNCATE, L"Could not create dump file at:\n%ls\nError: %lu", dumpPath.c_str(), err);
                 }
         }
         else
         {
-                wsprintf(messageBuffer, _T("Could not load dbghelp; crash context saved at:\n%ls"), crashDir.c_str());
+                _snwprintf_s(messageBuffer, _TRUNCATE, L"Could not load dbghelp; crash context saved at:\n%ls", crashDir.c_str());
         }
 
         CrashProgress("[Crash] Bundle written to %s (dump ok=%d)\n",

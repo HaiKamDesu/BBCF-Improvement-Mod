@@ -5,7 +5,7 @@ from ghidra.util.task import ConsoleTaskMonitor
 # Goal: identify the ranked-list MGR's concrete class (via the LIVE vtable address logged
 # by DiagnosticLogRankedListMgrSlot(): mgr=0x0438E480 vtable=0x00CFC3A4 - a real runtime
 # pointer, but since this game's module loads at a fixed 0x00400000 base with no ASLR
-# (per bbcf-re-workflow SKILL.md), 0x00CFC3A4 is directly a valid Ghidra static address -
+# (per the old RE workflow notes), 0x00CFC3A4 is directly a valid Ghidra static address -
 # it points at the module's own .rdata vtable, not a heap allocation), dump its full vtable,
 # and try to locate the ENTRY (per-row) class's vtable/constructor by tracing where the
 # intrusive linked list (head at listStruct+0xae0, next/prev at node+4/+8) actually gets

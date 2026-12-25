@@ -399,7 +399,7 @@ Verified:
   where the old build pinned them all to the local player's slot. Palettes that arrived during
   loading were shown right after our match init. A mid-match palette change from the opponent
   was received and shown. The player saw the custom palettes on screen.
-- **Offline, automated (bbcf-agentctl, training).** The palette was checked by counting pixels of
+- **Offline, automated (bbcfctl, training).** The palette was checked by counting pixels of
   a pure-magenta test palette (~27,600 px when shown, 0 when not):
   - the palettes.ini palette is shown at match start;
   - it survives position resets, which recreate the characters;
@@ -410,6 +410,62 @@ Verified:
 
 Not yet seen: the mirror-wrap patch acting as room host on colour 12+, a spectator joining
 mid-set, story mode file-7 overrides.
+
+## More colour slots (2026-12-22, src/Palette/PaletteSlots.cpp)
+
+Setting `PaletteSlotCount` = 24 (vanilla, nothing written), 48 or 100. The game's limit is
+immediates, the same ones Geo's "Increase Palette Limit" exe patch changes; the mod writes them in
+memory at boot after checking every original byte (any mismatch: nothing is written, 24 colours,
+one `[PaletteSlots] refused` line). No branch in the image lands inside any patched byte (scanned
+direct branches and dwords, 2026-12-22); none of the 68 signature patterns overlap a site.
+
+| VA | Original | Written (N = 48 / 100) | What it is |
+|---|---|---|---|
+| 0x0060CB76 | `83 F8 17` cmp eax,17h | imm8 = N-1 | CssUi_ColourCursor: last colour before wrapping to 0 |
+| 0x0060CC2B | `C7 84 BE 14 0A 00 00 17 00 00 00` | imm32 = N-1 | CssUi_ColourCursor: 0 - 1 wraps to it |
+| 0x0061116E | `6A 18` push 18h | imm8 = N | CssDotPaletteBake: bake container capacity (one sub per colour) |
+| 0x006111FD | `81 FF C0 00 00 00` cmp edi,0C0h | imm32 = N*8 | CssDotPaletteBake: loop end over pac entry colour*8 |
+| 0x004B9C7C | `33 C0` xor eax,eax | `B0 01` mov al,1 | FUN_004B9A00 colour unlock: colours >= 24 (only path here: `jne` at 0x004B9C30) now unlocked; EAX holds the colour (< 256), so the result is non-zero |
+
+Geo's 100 variant instead rewrites 0x004B9C2D `cmp eax,17h / jne` to `cmp eax,64h / jge`, which
+ties every extra colour to colour 24's unlock; the mod uses the 48 variant's `mov al,1` for both.
+
+Battle side (hooks only installed when N > 24):
+- **Capacity**: the existing GetPalBaseAddresses hook (0x005B6372) sees PaletteContainerLoad's
+  capacity argument already pushed for `FUN_00411FB0` (`[esp]`); for P1/P2 owners whose request
+  is whole colours and >= 24 (the pac's 208), it is raised to N*8.
+- **Fill**: hook at 0x00567F83 (`8D 8D 1C FD FF FF`, right after LoadCharResources' AddEntry loop;
+  EDI = owner, `[ebp-0x2DC]` = the pal.pac reader, still open for the story loop). For every sub
+  from owner+0x18 to N*8 it calls `PaletteContainerAddEntry(owner, name, FpacGetEntryPtr(reader,
+  sub % 8), 1)`, i.e. colour 1 file for file, exactly as the game adds a pac entry. Stops if the
+  container is full (`FUN_00412050` would refuse and AddEntry would PalObjCopy into null).
+  After this every lookup of an extra colour resolves to its own sub, and CharPaletteHandle can
+  write a palettes.ini palette into it like any other colour.
+- **CSS preview**: the CssDotPaletteFetch hook stands in entry 0 (colour 1) when the pac has no
+  entry for an extra colour (FpacGetEntryPtr returns 0 past its count), then substitutes the
+  assigned custom palette as for colours 1..24.
+- **Online** (changed 2026-12-24): an extra colour never goes on the wire. Hook at
+  Room_SendCharSelect's entry (0x0049DD90, `55 8B EC 83 EC 18`; stdcall, `[esp+4]` side,
+  `[esp+0xC]` colour; every msg 0x13 goes through it: player room / lobby confirm, ranked state
+  0x33 and its rematch re-send) rewrites a colour >= 24 to 0 and remembers it for that side. So
+  msg 0x13 is exactly what a vanilla player on colour 1 sends: the authority's mirror check
+  (0x0049A2F0 / 0x004989E0) sees colour 1 and bumps as it would for two colour 1s, every member
+  and spectator gets records <= 23, and no peer of any version reads an out-of-range colour. At
+  match init (online only) a local colour 0 with a remembered pick uses that slot's palettes.ini
+  entry; the palette sync sends the palette's data (never an index), so mod opponents and
+  spectators see it whatever their own slot count, vanilla ones see colour 1. If the mirror check
+  moved us to colour 2 the pick is ignored (the game's de-dupe wins). Cleared on entering
+  character select. Before this the mod hooked the clamp in Desc_ApplyToLiveSlots (0x0069DEE5,
+  `cmp [eax+8],18h`, which turns any colour >= 24 into 0 on every client) and sent the raw colour;
+  that clamp still makes a raw extra colour from an older build harmless, but the vanilla mirror
+  check then compared 30 against 0 and let a vanilla colour-1 opponent and the extra-colour player
+  look identical on vanilla screens.
+  Dev check: TestLink `pal.sendcs <side> <colour>` calls Room_SendCharSelect through the hook
+  (offline it returns before sending).
+- **Replays**: offline matches record the raw colour in the header (Desc_CaptureFromLiveSlots);
+  playback goes through the same clamp, so an extra colour plays as colour 1.
+- Pac: 26 colours x 8 files. Colours 25/26 (index 24/25) are real pac data the vanilla CSS
+  never offers; with N > 24 they are selectable and show those palettes.
 
 ## Open questions
 

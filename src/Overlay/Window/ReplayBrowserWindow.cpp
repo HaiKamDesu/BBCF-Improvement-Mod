@@ -8,10 +8,12 @@
 #include "Core/Settings.h"
 #include "Core/info.h"
 #include "Core/interfaces.h"
+#include "Core/logger.h"
 #include "Core/utils.h"
 #include "Game/ReplayFiles/ReplayFileManager.h"
 #include "Game/ReplayAi/ReplayBrowser.h"
 #include "Game/ReplayAi/ReplayDb.h"
+#include "Game/ReplayAi/ConnectionTest.h"
 #include "Game/ReplayAi/BotBuilder.h"
 #include "Game/ReplayAi/BotData.h"
 #include "Game/ReplayAi/BotList.h"
@@ -228,7 +230,7 @@ namespace
 		LabUi::DrawIcon(draw, icon, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.6f, tint);
 		ImGui::Dummy(ImVec2(side, side));
 		ImGui::SameLine(0, 10.0f * em);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.15f);
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.15f);   // (not GetFontSize: scaled twice at a Mod GUI scale other than 1)
 		ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (side - ImGui::GetFontSize()) * 0.5f);
 		ImGui::TextUnformatted(title.c_str());
 		ImGui::PopFont();
@@ -314,13 +316,15 @@ namespace
 		}
 		if (entered)
 		{
+			// Enter searches the replays (as the Search button), and with a name typed also looks
+			// the name up, so the list under the bar offers the accounts that used it. 9.0 only
+			// looked it up, so Enter in a name box never searched.
 			if (database && strlen(text) >= 2 && !steam)
 			{
-				ReplayBrowser::Search(text);   // look the name up; the list shows the results
+				ReplayBrowser::Search(text);   // the list shows the results
 				wantList = true;
 			}
-			else
-				enterPressed = true;
+			enterPressed = true;
 		}
 		ImGui::PopID();
 		return changed;
@@ -716,6 +720,192 @@ void ReplayBrowserWindow::Draw()
 		if (m_page != kPageReplays && !m_pageForced)   // a link to the replays or bots wins over the page's own choice
 			m_page = next;
 	}
+	DrawConnectionTest();
+	ImGui::PopFont();
+}
+
+// "Test connection": every server the mod uses, whether it answered, one screenshot's worth.
+void ReplayBrowserWindow::DrawConnectionTest()
+{
+	const char* id = "##conntest_dialog";
+	if (m_connTestOpen)
+	{
+		ImGui::OpenPopup(id);
+		m_connTestOpen = false;
+	}
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	const float em = LabUi::Em();
+	// The window's text size (Draw: GetFontSize() * kScale) has the Mod GUI scale in it twice;
+	// this dialog takes it once, so all of it (the buttons too) fits on the screen at a large scale.
+	const float guiScale = ImGui::GetStyle().FontScaleMain > 0.0f ? ImGui::GetStyle().FontScaleMain : 1.0f;
+	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase / guiScale);
+	ImGui::SetNextWindowSize(ImVec2((std::min)(620.0f * em, display.x - 40), 0), ImGuiCond_Always);
+	ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, display.y - 20));
+	ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	ImGui::SetNextWindowBgAlpha(1.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * em, 14.0f * em));
+	ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10.0f * em);
+	const bool open = ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+		ImGuiWindowFlags_NoScrollbar);
+	ImGui::PopStyleVar(2);
+	if (!open)
+	{
+		ImGui::PopFont();
+		return;
+	}
+	namespace CT = ConnectionTest;
+	const CT::Snapshot snap = CT::Get();
+	int failed = 0;
+	for (const CT::Row& row : snap.rows)
+		failed += row.state == CT::State_Failed || row.state == CT::State_Skipped;
+	const bool done = snap.done;
+	const bool allGood = done && failed == 0;
+
+	DialogTitle(LabUi::Icon_Refresh, L("Connection test"), Col(kAccent));
+	ImDrawList* draw = ImGui::GetWindowDrawList();
+	const float line = ImGui::GetTextLineHeight();
+	const float right = ImGui::GetWindowContentRegionMax().x;
+	// what and when, so a screenshot says it by itself
+	ImGui::TextColored(kTextFaint, "%s", FormatText(L("BBCF Improvement Mod %s  -  tested %s").c_str(), MOD_VERSION, snap.when.c_str()).c_str());
+	if (snap.simulated)
+		ImGui::TextColored(kGold, "%s", L("(simulated failures: conntest_fail.txt)").c_str());
+	ImGui::Dummy(ImVec2(0, 4.0f * em));
+
+	// the verdict, big
+	// still running: neutral (the accent is red in some looks, which would read as a failure)
+	const ImVec4 tone = !done ? kTextSoft : allGood ? kGood : kBad;
+	LabUi::BeginBanner("##conntest_verdict", Col(tone, !done ? 0.08f : 0.16f));
+	{
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float big = ImGui::GetFontSize() * 1.25f;
+		const float r = big * 0.42f;
+		const ImVec2 c(p.x + r + 2.0f * em, p.y + big * 0.5f + 1.0f * em);
+		if (!done)
+		{
+			const float a0 = (float)ImGui::GetTime() * 6.0f;
+			draw = ImGui::GetWindowDrawList();
+			draw->PathArcTo(c, r, a0, a0 + 4.4f, 24);
+			draw->PathStroke(Col(tone), ImDrawFlags_None, 2.5f * em);
+		}
+		else
+		{
+			draw = ImGui::GetWindowDrawList();
+			draw->AddCircleFilled(c, r, Col(tone), 24);
+			const ImU32 ink = Col(kWindowBg);
+			if (allGood)
+			{
+				draw->PathLineTo(ImVec2(c.x - r * 0.45f, c.y + r * 0.02f));
+				draw->PathLineTo(ImVec2(c.x - r * 0.1f, c.y + r * 0.38f));
+				draw->PathLineTo(ImVec2(c.x + r * 0.5f, c.y - r * 0.35f));
+				draw->PathStroke(ink, ImDrawFlags_None, 2.4f * em);
+			}
+			else
+			{
+				draw->AddLine(ImVec2(c.x - r * 0.38f, c.y - r * 0.38f), ImVec2(c.x + r * 0.38f, c.y + r * 0.38f), ink, 2.4f * em);
+				draw->AddLine(ImVec2(c.x + r * 0.38f, c.y - r * 0.38f), ImVec2(c.x - r * 0.38f, c.y + r * 0.38f), ink, 2.4f * em);
+			}
+		}
+		ImGui::SetCursorScreenPos(ImVec2(p.x + r * 2.0f + 12.0f * em, p.y + 1.0f * em));
+		ImGui::BeginGroup();
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.25f);
+		ImGui::TextColored(done ? tone : kText, "%s", (!done ? L("Testing your connection...") : allGood ? L("All good - everything answered")
+			: L("Some services can't be reached from your connection")).c_str());
+		ImGui::PopFont();
+		ImGui::PushTextWrapPos(0);
+		ImGui::TextColored(kTextSoft, "%s", (!done ? L("Each server gets up to 10 seconds. Nothing is sent or changed.")
+			: allGood ? L("The replay database, uploads, downloads and updates all work from here.")
+			: L("If you're in a country that blocks these servers, a VPN may be needed. Send a screenshot of this window to the mod's Discord.")).c_str());
+		ImGui::PopTextWrapPos();
+		ImGui::EndGroup();
+	}
+	LabUi::EndBanner();
+	ImGui::Dummy(ImVec2(0, 4.0f * em));
+
+	// one row per server: dot, name, the time or why not; below, what it is for (or the reason)
+	LabUi::BeginCard("##conntest_rows", 0.0f, 0.0f, -1.0f, true);
+	{
+		draw = ImGui::GetWindowDrawList();
+		const float subSize = ImGui::GetFontSize() * 0.86f;
+		const float rowH = line + subSize + 10.0f * em;
+		const float cardRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+		for (int i = 0; i < CT::Check_Count; ++i)
+		{
+			const CT::Row& row = snap.rows[i];
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float r = line * 0.3f;
+			const ImVec2 c(p.x + r + 2.0f * em, p.y + line * 0.5f);
+			switch (row.state)
+			{
+			case CT::State_Ok: draw->AddCircleFilled(c, r, Col(kGood), 16); break;
+			case CT::State_Failed: draw->AddCircleFilled(c, r, Col(kBad), 16); break;
+			case CT::State_Skipped: draw->AddCircle(c, r, Col(kTextFaint), 16, 1.5f * em); break;
+			case CT::State_Running:
+			{
+				const float a0 = (float)ImGui::GetTime() * 6.0f + i;
+				draw->PathArcTo(c, r, a0, a0 + 4.4f, 16);
+				draw->PathStroke(Col(kTextSoft), ImDrawFlags_None, 2.0f * em);
+				break;
+			}
+			default: draw->AddCircle(c, r, Col(kTextFaint, 0.5f), 16, 1.2f * em); break;
+			}
+			const float textX = p.x + r * 2.0f + 14.0f * em;
+			// right: the time, or the state
+			std::string result;
+			ImVec4 resultCol = kTextSoft;
+			switch (row.state)
+			{
+			case CT::State_Ok: result = FormatText(L("%d ms").c_str(), row.ms); resultCol = kGood; break;
+			case CT::State_Failed: result = L("Failed"); resultCol = kBad; break;
+			case CT::State_Skipped: result = L("Skipped"); resultCol = kTextFaint; break;
+			case CT::State_Running: result = L("Testing..."); resultCol = kTextSoft; break;
+			default: result = L("Waiting..."); resultCol = kTextFaint; break;
+			}
+			const float resultW = ImGui::CalcTextSize(result.c_str()).x;
+			draw->AddText(ImVec2(cardRight - resultW, p.y), Col(resultCol), result.c_str());
+			LabUi::TextEllipsis(draw, ImVec2(textX, p.y), cardRight - resultW - 10.0f * em, L(CT::CheckName((CT::Check)i)).c_str(), Col(kText));
+			const bool showReason = row.state == CT::State_Failed || row.state == CT::State_Skipped;
+			const std::string sub = showReason ? CT::ReasonText(row, true) : L(CT::CheckWhat((CT::Check)i));
+			ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+			LabUi::TextEllipsis(draw, ImVec2(textX, p.y + line + 1.0f * em), cardRight,
+				sub.c_str(), Col(showReason && row.state == CT::State_Failed ? kBad : kTextFaint));
+			ImGui::PopFont();
+			ImGui::Dummy(ImVec2(cardRight - p.x, rowH - ImGui::GetStyle().ItemSpacing.y));
+			if (showReason)
+				LabUi::RowTip(("##conntest_tip" + std::to_string(i)).c_str(), p, rowH, L(CT::CheckWhat((CT::Check)i)).c_str());
+			if (i + 1 < CT::Check_Count)
+			{
+				const float ly = p.y + rowH - ImGui::GetStyle().ItemSpacing.y * 0.5f - 3.0f * em;
+				draw->AddLine(ImVec2(textX, ly), ImVec2(cardRight, ly), Col(kLine, 0.6f), 1.0f);
+			}
+		}
+	}
+	LabUi::EndCard();
+	ImGui::Dummy(ImVec2(0, 6.0f * em));
+
+	// Copy results, Test again, Close
+	const std::string copy = L("Copy results"), again = L("Test again"), close = L("Close");
+	const float padX = ImGui::GetStyle().FramePadding.x * 2, gapB = 6.0f * em;
+	const float w1 = ImGui::CalcTextSize(copy.c_str()).x + padX, w2 = ImGui::CalcTextSize(again.c_str()).x + padX, w3 = ImGui::CalcTextSize(close.c_str()).x + padX;
+	if (!m_connTestNotice.empty() && ImGui::GetTime() < m_connTestNoticeUntil)
+	{
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(kGood, "%s", m_connTestNotice.c_str());
+		ImGui::SameLine();
+	}
+	ImGui::SetCursorPosX(right - w1 - w2 - w3 - gapB * 2);
+	if (LabUi::Button((copy + "##conntest_copy").c_str(), false, !done))
+	{
+		ImGui::SetClipboardText(CT::ResultsText().c_str());
+		m_connTestNotice = L("Copied");
+		m_connTestNoticeUntil = ImGui::GetTime() + 2.5;
+	}
+	ImGui::SameLine(0, gapB);
+	if (LabUi::Button((again + "##conntest_again").c_str(), false, !done))
+		CT::Start();
+	ImGui::SameLine(0, gapB);
+	if (LabUi::Button((close + "##conntest_close").c_str(), true) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+		ImGui::CloseCurrentPopup();
+	ImGui::EndPopup();
 	ImGui::PopFont();
 }
 
@@ -925,43 +1115,102 @@ void ReplayBrowserWindow::DrawHeader()
 		ImGui::Dummy(ImVec2(titleEnd - top.x, mark));
 	}
 
-	// Right side: uploading my replays (a switch), the database's website, close (an x).
+	// Right side: uploading my replays (a switch, its words kept so it is plain whether it is on),
+	// then icon buttons with tooltips - my profile, the connection test, the database's website -
+	// and close (an x). Icons keep the row short enough for the title and the look's centrepiece.
 	const std::string uploads = L("Upload my replays");
-	const std::string site = L("Open the website");
 	const float h = ImGui::GetFrameHeight();
 	const float closeW = h;
-	const float siteW = 42.0f * em + ImGui::CalcTextSize(site.c_str()).x;
-	const float uploadsW = 34.0f * em + 8.0f * em + ImGui::CalcTextSize(uploads.c_str()).x;
 	const float gap = 16.0f * em;
+	const float iconGap = 6.0f * em;
 	const float right = ImGui::GetWindowContentRegionMax().x;
+	const float iconsW = h * 3 + iconGap * 2;
+	// when its words would run into the title (a big Mod GUI scale), the switch keeps an upload
+	// icon in front of it instead, and its name moves into the tooltip
+	const float uploadIconW = h * 0.8f;
+	float uploadsW = 34.0f * em + 8.0f * em + ImGui::CalcTextSize(uploads.c_str()).x;
+	const bool uploadsCompact = right - closeW - iconsW - uploadsW - gap * 2 < titleEnd - ImGui::GetWindowPos().x + gap;
+	if (uploadsCompact)
+		uploadsW = uploadIconW + 4.0f * em + 34.0f * em;
 	const float y = ImGui::GetCursorStartPos().y + (mark - h) * 0.5f - fs * 0.45f;
 	// the look's centrepiece (tree, egg basket, cake, pumpkins) in the space between, as the site's
 	{
-		const float x0 = titleEnd + fs, x1 = ImGui::GetWindowPos().x + right - closeW - siteW - uploadsW - gap * 3;
+		const float x0 = titleEnd + fs, x1 = ImGui::GetWindowPos().x + right - closeW - iconsW - uploadsW - gap * 3;
 		if (Seasonal::Active() && x1 - x0 > mark * 1.6f)
 			Seasonal::DrawCentrepiece(draw, Seasonal::Current(), ImVec2((x0 + x1) * 0.5f, top.y + mark + 2.0f * em), mark * 1.12f);
 	}
-	ImGui::SameLine(right - closeW - siteW - uploadsW - gap * 2);
+	ImGui::SameLine(right - closeW - iconsW - uploadsW - gap * 2);
 	ImGui::SetCursorPosY(y);
 	{
 		// The same setting the first-run question and the settings ask about (UploadReplayData).
 		bool on = Settings::settingsIni.uploadReplayData == 1;
 		ImGui::BeginGroup();
-		if (SwitchLabel("##uploads", uploads, &on))
+		bool changed = false;
+		if (uploadsCompact)
+		{
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			ImGui::Dummy(ImVec2(uploadIconW, h));
+			LabUi::DrawIcon(draw, LabUi::Icon_Upload, ImVec2(p.x + uploadIconW * 0.5f, p.y + h * 0.5f), (std::min)(16.0f * em, h * 0.62f),
+				on ? LabUi::Text() : LabUi::Faint());
+			ImGui::SameLine(0, 4.0f * em);
+			ImGui::SetCursorPosY(y);
+			changed = LabUi::Switch("##uploads", &on);
+		}
+		else
+			changed = SwitchLabel("##uploads", uploads, &on);
+		if (changed)
 		{
 			Settings::changeSetting("UploadReplayData", std::to_string(on ? 1 : 0));
 			Settings::settingsIni.uploadReplayData = on ? 1 : 0;
 			g_modVals.uploadReplayData = on ? 1 : 0;
 		}
 		ImGui::EndGroup();
-		LabUi::ItemTip(L("Sends the replays of your online matches to the community replay database, so they can be searched, watched and learned from here. A match is not sent when your opponent turned this off.").c_str());
+		const std::string uploadsTip = L("Sends the replays of your online matches to the community replay database, so they can be searched, watched and learned from here. A match is not sent when your opponent turned this off.");
+		LabUi::ItemTip((uploadsCompact ? uploads + "\n" + uploadsTip : uploadsTip).c_str());
 	}
+	// an icon button's tooltip: its name, then what it does
+	auto tip = [](const std::string& name, const std::string& what) {
+		LabUi::ItemTip((name + "\n" + what).c_str());
+	};
 	ImGui::SameLine(0, gap);
 	ImGui::SetCursorPosY(y);
-	// the site's "Download the mod" place: the accent button
-	if (LabUi::IconTextButton("##site", LabUi::Icon_OpenOut, site.c_str(), true))
+	{
+		// my own page among the Players: the same profile a click on a player opens (the
+		// "nothing on the database" state when I have no replays there)
+		const uint64_t me = g_interfaces.pSteamUserWrapper ? g_interfaces.pSteamUserWrapper->GetSteamID().ConvertToUint64() : 0;
+		if (LabUi::IconButton("##myprofile", LabUi::Icon_Person, h, LabUi::Text(), nullptr, true, me == 0))
+		{
+			ReplayStatsView::OpenProfile(me, -1);
+			m_page = ReplayStatsView::Page_Profile;
+			m_pageForced = true;
+			LOG(1, "[ReplayBrowser] My profile: opening %llu\n", (unsigned long long)me);
+		}
+		tip(L("My profile"), L("Your own page on the replay database: your characters, ranks, matchups and replays, the same page a click on a player in Players opens."));
+	}
+	ImGui::SameLine(0, iconGap);
+	ImGui::SetCursorPosY(y);
+	if (LabUi::IconButton("##conntest", LabUi::Icon_Refresh, h, LabUi::Text(), nullptr))
+	{
+		ConnectionTest::Start();
+		m_connTestOpen = true;
+	}
+	tip(L("Test connection"), L("Checks that every server the mod uses answers from your connection (the replay database, its uploads and downloads, the update check, the game's own server). Nothing is sent or changed."));
+	ImGui::SameLine(0, iconGap);
+	ImGui::SetCursorPosY(y);
+	// the site's "Download the mod" place: filled with the accent
+	bool siteClicked = false;
+	{
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		siteClicked = ImGui::InvisibleButton("##site", ImVec2(h, h));
+		draw->AddRectFilled(p, ImVec2(p.x + h, p.y + h), Col(ImGui::IsItemHovered() ? kAccentHover : kAccent), 5.0f * em);
+		LabUi::DrawIcon(draw, LabUi::Icon_OpenOut, ImVec2(p.x + h * 0.5f, p.y + h * 0.5f), (std::min)(16.0f * em, h * 0.62f), Col(DbTheme::P().accentText));
+	}
+	if (siteClicked)
+	{
+		LOG(1, "[ReplayBrowser] Open the website\n");
 		ShellExecuteW(nullptr, L"open", ReplayDb::WebsiteUrl().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-	LabUi::ItemTip(L("The community replay database's own page, in your web browser").c_str());
+	}
+	tip(L("Open the website"), L("The community replay database's own page, in your web browser"));
 	ImGui::SameLine(0, gap);
 	ImGui::SetCursorPosY(y);
 	if (LabUi::IconButton("##close", LabUi::Icon_Close, closeW, LabUi::Soft(), L("Close").c_str(), false))
@@ -971,7 +1220,9 @@ void ReplayBrowserWindow::DrawHeader()
 		const std::string credits = L("Page by HaiKamDesu  -  Hosted by libreoffice");
 		ImGui::PushFont(nullptr, fs * 0.82f);
 		const ImVec2 cs = ImGui::CalcTextSize(credits.c_str());
-		draw->AddText(ImVec2(ImGui::GetWindowPos().x + right - cs.x, ImGui::GetWindowPos().y + y + h + fs * 0.45f - ImGui::GetScrollY()), Col(kTextFaint), credits.c_str());
+		// left out when it would run into the title
+		if (ImGui::GetWindowPos().x + right - cs.x > titleEnd + gap)
+			draw->AddText(ImVec2(ImGui::GetWindowPos().x + right - cs.x, ImGui::GetWindowPos().y + y + h + fs * 0.45f - ImGui::GetScrollY()), Col(kTextFaint), credits.c_str());
 		ImGui::PopFont();
 	}
 	ImGui::SetCursorPosY(ImGui::GetCursorStartPos().y + mark + 8.0f * em);
@@ -1876,21 +2127,6 @@ void ReplayBrowserWindow::DrawTabs()
 	ImGui::Dummy(ImVec2(0, 10));
 }
 
-void ReplayBrowserWindow::StartSearch()
-{
-	ReplayLibrary::DbQuery query;
-	query.characterA = m_charA;
-	query.characterB = m_charB;
-	query.player = m_player;
-	query.playerB = m_playerB;
-	query.steamA = m_steamA;
-	query.steamB = m_steamB;
-	std::string why;
-	m_message.clear();
-	if (!ReplayLibrary::SearchDatabase(query, why))
-		m_message = why;
-}
-
 namespace
 {
 	// ---- the filter bar's pieces (the website's #/replays bar: app.js pageReplays) ----
@@ -2019,7 +2255,7 @@ namespace
 		if (s_list.empty())
 		{
 			std::set<int> seen;
-			for (int id = 1; id < 0x100; ++id)
+			for (int id = 0; id < 0x100; ++id)
 			{
 				const int i = StageCatalog::FindByStageId(id);
 				if (i >= 0 && seen.insert(i).second)
@@ -2064,6 +2300,45 @@ namespace
 	}
 }
 
+// The database search the filters describe, every filter included (the Search button, Enter, a
+// pick, Apply, and the newest replays the tab opens on all run this one).
+ReplayLibrary::DbQuery ReplayBrowserWindow::BuildDbQuery() const
+{
+	const bool serverFilters = ReplayDb::V2State() == 1;
+	ReplayLibrary::DbQuery query;
+	query.characterA = m_charA;
+	query.characterB = m_charB;
+	query.player = SideName(m_player, m_steamA);
+	query.playerB = SideName(m_playerB, m_steamB);
+	query.steamA = m_steamA;
+	query.steamB = m_steamB;
+	query.winner = m_winner;
+	query.minLevelA = m_minLevelA;
+	query.minLevelB = m_minLevelB;
+	query.dateFrom = DateKeyOf(m_dateFrom);
+	query.dateTo = DateKeyOf(m_dateTo);
+	// The order the sort box shows. Newest upload (the default) is the version 2 database's
+	// own; before the browser knows whether the database has version 2 (the first search of a
+	// session asks), it is asked for anyway: an older database ignores it.
+	const int sort = m_sort == 4 && ReplayDb::V2State() != 0 ? 4 : SortShown();
+	query.sort = sort == 1 ? 1 : sort == 4 ? 2 : 0;
+	if (serverFilters && ReplayStatsView::ServerCapability("match_settings") == 1)
+	{
+		query.stage = m_stage;
+		query.netplay = m_netplay;
+		query.roundsToWin = m_rounds;
+	}
+	if (serverFilters && ReplayStatsView::ServerCapability("replay_filters") >= 2)
+	{
+		query.roundTime = m_roundTime;
+		query.stylish = m_stylish;
+		query.uploadedFrom = DateKeyOf(m_upFrom);
+		query.uploadedTo = DateKeyOf(m_upTo);
+		query.recorderName = m_recorder;
+	}
+	return query;
+}
+
 // The filter bar (the website's, app.js pageReplays): one row of who against whom (a name box and
 // a character chip per side), More filters with how many are on, the order and Search; under it,
 // every other filter that is on as a chip that removes it, and Clear all. The other filters are
@@ -2098,8 +2373,9 @@ void ReplayBrowserWindow::DrawFilters()
 		struct Chip { std::string label; std::function<void()> remove; bool coloured; ImVec4 colour; };
 		std::vector<Chip> chips;
 		{
-			const std::string left = m_charA >= 0 ? CharName(m_charA) : m_player[0] ? std::string(m_player) : L("Left side");
-			const std::string right = m_charB >= 0 ? CharName(m_charB) : m_playerB[0] ? std::string(m_playerB) : L("Right side");
+			const std::string nameA = SideName(m_player, m_steamA), nameB = SideName(m_playerB, m_steamB);
+			const std::string left = m_charA >= 0 ? CharName(m_charA) : !nameA.empty() ? nameA : L("Left side");
+			const std::string right = m_charB >= 0 ? CharName(m_charB) : !nameB.empty() ? nameB : L("Right side");
 			auto range = [](const char* a, const char* b) {
 				return a[0] && b[0] ? FormatText(L("%s to %s").c_str(), a, b) : a[0] ? FormatText(L("from %s").c_str(), a) : FormatText(L("until %s").c_str(), b);
 			};
@@ -2154,6 +2430,7 @@ void ReplayBrowserWindow::DrawFilters()
 		const float fixed = chipW * 2 + vsW + moreW + sortW + goW + gap * (items - 1);
 		const float playerW = (std::max)(7.0f * fs, (avail - fixed) * 0.5f);
 		bool enter = false;
+		bool moreOpen = false;   // More filters is open (this frame)
 		bool listA = false, listB = false;
 		float x = g_fieldX;
 		auto at = [&](float w) { ImGui::SetCursorPos(ImVec2(x, rowY)); x += w + gap; };
@@ -2215,6 +2492,7 @@ void ReplayBrowserWindow::DrawFilters()
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 16));
 			ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
 			ImGui::SetNextWindowBgAlpha(1.0f);   // solid, not see-through
+			moreOpen = ImGui::IsPopupOpen("##more_filters");
 			if (ImGui::BeginPopup("##more_filters"))
 			{
 				if (DrawMoreFilters(database, serverFilters, matchSettings, moreSettings))
@@ -2270,12 +2548,26 @@ void ReplayBrowserWindow::DrawFilters()
 		{
 			at(goW);
 			const auto listing = ReplayLibrary::Get(m_source);
+			// Search pressed while More filters is open: ImGui gives that click to closing the
+			// panel (it blocks the window under an open popup), so the button never saw it and
+			// the panel's changes were thrown away. It applies them and searches, as the
+			// website does.
+			const ImVec2 goAt = ImGui::GetCursorScreenPos();
+			const bool throughPanel = moreOpen && !listing->loading && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+				ImGui::IsMouseHoveringRect(goAt, ImVec2(goAt.x + goW, goAt.y + h), false);
+			if (throughPanel)
+			{
+				ApplyDraft();
+				changed = true;
+			}
 			if (listing->loading)
 				ImGui::BeginDisabled();
-			if (PrimaryButton(L("Search").c_str(), ImVec2(goW, 0)) || (enter && !listing->loading))
+			if (PrimaryButton(L("Search").c_str(), ImVec2(goW, 0)) || (enter && !listing->loading) || throughPanel)
 			{
-				m_searchPending = false;
-				StartSearch();
+				// The search below builds the query with every filter, More filters included. The
+				// button used to send only the people and characters, so it dropped a rank, dates,
+				// stage etc. that were on and showed every replay (9.0, Kam's Ruler search).
+				m_searchPending = true;
 			}
 			if (listing->loading)
 				ImGui::EndDisabled();
@@ -2346,6 +2638,16 @@ void ReplayBrowserWindow::DrawFilters()
 	ImGui::PopStyleColor();
 	if (changed)
 		m_filtersChanged = true;
+	// The filters are shared by every tab. Changed on a tab of this PC's replays (Clear all
+	// there, a name typed), the database's list is from the old ones: it was left showing the
+	// old list, count and no chips. It is searched again when its tab is next shown.
+	if (changed && !database)
+		m_databaseStale = true;
+	if (database && m_databaseStale)
+	{
+		m_databaseStale = false;
+		m_searchPending = true;
+	}
 	// A person counts as picked when one was chosen or the box was emptied, not when typing
 	// over a chosen one turned it back into text.
 	auto picked = [](uint64_t before, uint64_t now, const char* text) { return before != now && (now != 0 || !text[0]); };
@@ -2356,33 +2658,7 @@ void ReplayBrowserWindow::DrawFilters()
 	// seconds it wants between searches (the refusal says so; the search stays pending).
 	if (database && m_searchPending && !ReplayLibrary::Get(m_source)->loading)
 	{
-		ReplayLibrary::DbQuery query;
-		query.characterA = m_charA;
-		query.characterB = m_charB;
-		query.player = m_player;
-		query.playerB = m_playerB;
-		query.steamA = m_steamA;
-		query.steamB = m_steamB;
-		query.winner = m_winner;
-		query.minLevelA = m_minLevelA;
-		query.minLevelB = m_minLevelB;
-		query.dateFrom = DateKeyOf(m_dateFrom);
-		query.dateTo = DateKeyOf(m_dateTo);
-		query.sort = SortShown() == 1 ? 1 : SortShown() == 4 ? 2 : 0;
-		if (serverFilters && ReplayStatsView::ServerCapability("match_settings") == 1)
-		{
-			query.stage = m_stage;
-			query.netplay = m_netplay;
-			query.roundsToWin = m_rounds;
-		}
-		if (serverFilters && ReplayStatsView::ServerCapability("replay_filters") >= 2)
-		{
-			query.roundTime = m_roundTime;
-			query.stylish = m_stylish;
-			query.uploadedFrom = DateKeyOf(m_upFrom);
-			query.uploadedTo = DateKeyOf(m_upTo);
-			query.recorderName = m_recorder;
-		}
+		const ReplayLibrary::DbQuery query = BuildDbQuery();
 		std::string why;
 		if (ReplayLibrary::SearchDatabase(query, why))
 		{
@@ -2414,8 +2690,9 @@ bool ReplayBrowserWindow::DrawMoreFilters(bool database, bool serverFilters, boo
 		ImGui::TextColored(kTextFaint, "%s", upper.c_str());
 		ImGui::PopFont();
 	};
-	const std::string sideA = m_charA >= 0 ? CharName(m_charA) : m_player[0] ? std::string(m_player) : L("the left side");
-	const std::string sideB = m_charB >= 0 ? CharName(m_charB) : m_playerB[0] ? std::string(m_playerB) : L("the right side");
+	const std::string nameA = SideName(m_player, m_steamA), nameB = SideName(m_playerB, m_steamB);
+	const std::string sideA = m_charA >= 0 ? CharName(m_charA) : !nameA.empty() ? nameA : L("the left side");
+	const std::string sideB = m_charB >= 0 ? CharName(m_charB) : !nameB.empty() ? nameB : L("the right side");
 	const float x0 = ImGui::GetCursorPosX();
 	float rowY = ImGui::GetCursorPosY();
 	int column = 0;
@@ -2532,6 +2809,13 @@ bool ReplayBrowserWindow::DrawMoreFilters(bool database, bool serverFilters, boo
 		ImGui::EndDisabled();
 	if (!apply)
 		return false;
+	ApplyDraft();
+	return true;
+}
+
+// More filters' draft becomes the filters (Apply, or Search pressed while the panel is open).
+void ReplayBrowserWindow::ApplyDraft()
+{
 	m_winner = m_draft.winner;
 	m_minLevelA = m_draft.minLevelA;
 	m_minLevelB = m_draft.minLevelB;
@@ -2545,7 +2829,13 @@ bool ReplayBrowserWindow::DrawMoreFilters(bool database, bool serverFilters, boo
 	memcpy(m_upFrom, m_draftDates + 32, sizeof(m_upFrom));
 	memcpy(m_upTo, m_draftDates + 48, sizeof(m_upTo));
 	memcpy(m_recorder, m_draftRecorder, sizeof(m_recorder));
-	return true;
+}
+
+std::string ReplayBrowserWindow::SideName(const char* text, uint64_t steam) const
+{
+	if (!steam && m_source == ReplayLibrary::Source_Database && strlen(text) < 2)
+		return std::string();   // V2Params does not send it either
+	return text;
 }
 
 // The order in use: newest upload is the database's (version 2) own; elsewhere it is newest played.
@@ -2558,36 +2848,87 @@ int ReplayBrowserWindow::SortShown() const
 void ReplayBrowserWindow::Refilter(const ReplayLibrary::Listing& listing)
 {
 	m_rows.clear();
-	const std::string player = Lower(m_player), playerB = Lower(m_playerB);
+	const std::string player = Lower(SideName(m_player, m_steamA)), playerB = Lower(SideName(m_playerB, m_steamB));
 	const bool database = m_source == ReplayLibrary::Source_Database;
-	for (int i = 0; i < (int)listing.items.size(); ++i)
+	// The database's own API (version 2) searched with these filters itself. With no player,
+	// name or character on either side its sides are the recorded ones (a rank "at least" and
+	// the winner are side 1's / side 2's), so the rows keep them: turning a row round would
+	// put a Ruler found on side 1 on the right, under "Left side: Ruler+".
+	const bool serverSearch = database && ReplayDb::V2State() == 1;
+	const bool sided = m_steamA || m_steamB || !player.empty() || !playerB.empty() || m_charA >= 0 || m_charB >= 0;
+	const int orientations = serverSearch && !sided ? 1 : 2;
+	// A typed name: the server matched it against every name the account ever used, so a
+	// replay recorded under another of its names is a match too (9.0 hid those: "354 (32 shown
+	// here)"). Pass 0 matches the name as recorded; pass 1 the accounts known to have it (found
+	// by pass 0 or by the name's lookup), so the person still goes left in a replay recorded
+	// under another name; pass 2 keeps what is left, the name not deciding the sides.
+	const int passes = serverSearch && (!player.empty() || !playerB.empty()) ? 3 : 1;
+	std::vector<int> flipOf(listing.items.size(), -1);
+	std::set<uint64_t> namedA, namedB;   // the accounts with the typed names: found by pass 0, or by the name's lookup
+	if (passes > 1)
 	{
-		const ReplayLibrary::Item& item = listing.items[i];
-		// Left = the side the first filter describes: as recorded, or the other way round. A
-		// bot's training replay shows the side it learned on the left when the filters allow.
-		for (int k = 0; k < 2; ++k)
-		{
-			const int flip = item.learnedSide == 1 ? 1 - k : k;
-			const int a = flip, b = 1 - flip;
-			// A chosen player is matched by Steam ID (every name they had); typed text by name.
-			if (m_steamA ? item.steam[a] != m_steamA : (!player.empty() && Lower(item.name[a]).find(player) == std::string::npos)) continue;
-			if (m_steamB ? item.steam[b] != m_steamB : (!playerB.empty() && Lower(item.name[b]).find(playerB) == std::string::npos)) continue;
-			if (m_charA >= 0 && item.character[a] != m_charA) continue;
-			if (m_charB >= 0 && item.character[b] != m_charB) continue;
-			if (m_winner == 1 && item.winner != a) continue;
-			if (m_winner == 2 && item.winner != b) continue;
-			if (!database)
+		// The accounts the player lookup (Enter in the box) found for a typed name: what the
+		// server matched, whatever name each replay was recorded under.
+		const ReplayBrowser::Players found = ReplayBrowser::GetSearch();
+		if (found.state == ReplayBrowser::State::Ready && !found.bySteamId)
+			for (const ReplayDb::PlayerMatch& p : found.players)
 			{
-				if (m_minLevelA > 0 && item.level[a] < m_minLevelA) continue;
-				if (m_minLevelB > 0 && item.level[b] < m_minLevelB) continue;
-				const long long day = item.when / 1000000;   // yyyymmdd
-				if (DateKeyOf(m_dateFrom) && day < DateKeyOf(m_dateFrom)) continue;
-				if (DateKeyOf(m_dateTo) && day > DateKeyOf(m_dateTo)) continue;
+				if (!player.empty() && !m_steamA && Lower(found.query) == player)
+					namedA.insert(p.steamId);
+				if (!playerB.empty() && !m_steamB && Lower(found.query) == playerB)
+					namedB.insert(p.steamId);
 			}
-			m_rows.push_back({ i, flip == 1 });
-			break;
-		}
 	}
+	for (int pass = 0; pass < passes; ++pass)
+		for (int i = 0; i < (int)listing.items.size(); ++i)
+		{
+			if (flipOf[i] >= 0)
+				continue;
+			const ReplayLibrary::Item& item = listing.items[i];
+			// Left = the side the first filter describes: as recorded, or the other way round. A
+			// bot's training replay shows the side it learned on the left when the filters allow.
+			for (int k = 0; k < orientations; ++k)
+			{
+				const int flip = item.learnedSide == 1 ? 1 - k : k;
+				const int a = flip, b = 1 - flip;
+				// A typed name, by the pass: as recorded, by the accounts found with it, or not at all.
+				auto nameFits = [&](const std::string& typed, const std::set<uint64_t>& named, int side) {
+					if (typed.empty() || pass == 2)
+						return true;
+					if (pass == 1)
+						return named.empty() || named.count(item.steam[side]) > 0;
+					// Names over 14 characters are recorded cut, so a longer typed name is cut the same way.
+					return Lower(item.name[side]).find(ReplayDb::RecordedName(typed)) != std::string::npos;
+				};
+				// A chosen player is matched by Steam ID (every name they had); typed text by name.
+				if (m_steamA ? item.steam[a] != m_steamA : !nameFits(player, namedA, a)) continue;
+				if (m_steamB ? item.steam[b] != m_steamB : !nameFits(playerB, namedB, b)) continue;
+				if (m_charA >= 0 && item.character[a] != m_charA) continue;
+				if (m_charB >= 0 && item.character[b] != m_charB) continue;
+				if (m_winner == 1 && item.winner != a) continue;
+				if (m_winner == 2 && item.winner != b) continue;
+				if (!database)
+				{
+					if (m_minLevelA > 0 && item.level[a] < m_minLevelA) continue;
+					if (m_minLevelB > 0 && item.level[b] < m_minLevelB) continue;
+					const long long day = item.when / 1000000;   // yyyymmdd
+					if (DateKeyOf(m_dateFrom) && day < DateKeyOf(m_dateFrom)) continue;
+					if (DateKeyOf(m_dateTo) && day > DateKeyOf(m_dateTo)) continue;
+				}
+				flipOf[i] = flip;
+				if (pass == 0 && passes > 1)
+				{
+					if (!player.empty() && !m_steamA && item.steam[a])
+						namedA.insert(item.steam[a]);
+					if (!playerB.empty() && !m_steamB && item.steam[b])
+						namedB.insert(item.steam[b]);
+				}
+				break;
+			}
+		}
+	for (int i = 0; i < (int)listing.items.size(); ++i)
+		if (flipOf[i] >= 0)
+			m_rows.push_back({ i, flipOf[i] == 1 });
 	const auto& items = listing.items;
 	std::stable_sort(m_rows.begin(), m_rows.end(), [&](const Row& x, const Row& y) {
 		const ReplayLibrary::Item& a = items[x.item];
@@ -2606,22 +2947,34 @@ void ReplayBrowserWindow::Refilter(const ReplayLibrary::Listing& listing)
 void ReplayBrowserWindow::DrawList()
 {
 	// The database tab with nothing searched yet shows the newest replays, as the website
-	// does: one search with no filters (kept ten minutes like any other).
+	// does: one search (kept ten minutes like any other).
 	if (m_source == ReplayLibrary::Source_Database && !m_newestAsked)
 	{
 		const auto shown = ReplayLibrary::Get(m_source);
 		if (!shown->loading && shown->matches < 0 && shown->items.empty())
 		{
 			std::string why;
-			if (ReplayLibrary::SearchDatabase(ReplayLibrary::DbQuery(), why))
+			// with the filters and order shown (the sort box says Newest uploads; this asked for
+			// the newest matches with no filters, 9.0)
+			if (ReplayLibrary::SearchDatabase(BuildDbQuery(), why))
 				m_newestAsked = true;
 		}
 		else
 			m_newestAsked = true;   // something is already listed
 	}
 	const auto listing = ReplayLibrary::Get(m_source);
-	if (m_filtersChanged || m_rowsSerial != listing->serial || m_rowsSource != m_source)
+	// A name's lookup that finished picks the sides of the replays recorded under the account's
+	// other names (Refilter), so the rows are made again when it does.
+	static std::string s_rowsLookup;
+	std::string lookup;
+	if (m_source == ReplayLibrary::Source_Database)
 	{
+		const ReplayBrowser::Players found = ReplayBrowser::GetSearch();
+		lookup = found.query + "|" + std::to_string((int)found.state) + "|" + std::to_string(found.players.size());
+	}
+	if (m_filtersChanged || m_rowsSerial != listing->serial || m_rowsSource != m_source || lookup != s_rowsLookup)
+	{
+		s_rowsLookup = lookup;
 		if (m_filtersChanged || m_rowsSource != m_source)
 			m_localPage[m_source] = 0;   // new filters: back to the first page
 		Refilter(*listing);
@@ -2650,7 +3003,10 @@ void ReplayBrowserWindow::DrawList()
 			const std::string empty = listing->loading
 				? (m_source == ReplayLibrary::Source_Database ? (ReplayDb::V2State() == 1 ? L("Asking the online database...") : L("Asking the online database (about 10 seconds)...")) : L("Reading the folder..."))
 				: listing->items.empty()
-				? (m_source == ReplayLibrary::Source_Database ? L("Choose what to look for and press Search.")
+				// the database: a search that found nothing says so (it read "Choose what to look
+				// for" as if nothing had been searched), one that failed says why
+				? (m_source == ReplayLibrary::Source_Database ? (!listing->error.empty() ? listing->error
+					: listing->matches >= 0 ? L("No replay matches these filters.") : L("Choose what to look for and press Search."))
 					: m_source == ReplayLibrary::Source_Archive ? L("The archive is empty. Copy your replays to it from \"My replays\".")
 					: m_source == ReplayLibrary::Source_Favorites ? L("No favourites yet. Press the star on a replay to keep it here for good.")
 					: L("No replays yet: play a match and it will be here."))

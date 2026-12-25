@@ -25,15 +25,16 @@ How the mod's stage picker (`src/Game/StageCatalog.*`, `src/Overlay/Widget/Stage
 ## Uncertain / open
 - **Index 78 = {47,0}**: there is no row 47. The game builds 47 rows (X 0..46), and the mod's block ends inside row 46 (3536 bytes = 44.2 rows from row 2). Row 47 is zeroed by `FUN_0060b6d0`, so confirming it would select stage id 0 (`BG_BASE`, "Base", data/BG/cmn/bg_base.pac). It has no thumbnail, so the panel would probably look blank. It looks like an off-by-one in `stages[]` (79 entries vs 78 real cells).
   In-game check: in Versus, set X=47, Y=0 from the F1 stage picker, screenshot the stage select, confirm, and see which stage loads. Expect Base or a blank/odd panel. The likely fix is to drop that entry.
+  Separate from that entry: the mod's hidden stages use row 47 too. `StageCatalog::Pick` writes it (row used, key 0x7F, cell 0 used with the stage id), so Base is picked there as a used cell holding id 0, never as a zeroed row. The game (`CssUi_GetChosenStage`, `CSS_FinishToMatch`, Msg 0x16, `Battle_SetupOnline`) has no special case for stage 0; only 0x100/0x200 are special.
 - In vanilla, without the mod's overwrite, locked conditional rows/columns are missing. Then rows after X=29 shift (the conditional keys 0x2C/0x2F/0x2E/0x27/0x2D/0x2A/0x2B), and row 30 can lose 0x2F/0x31. The mapping above assumes the mod's block is applied, which happens in Online, Training and Versus.
 - The 0x5E/0x5F "Downtown" BB/GS variants cannot be reached through X/Y. Stage 6 picks them from css+0xA48.
 
 ## Hidden stages, checked in game (2026-12-16)
-Each id was loaded with the agent tool's teleport (`teleport:versus:...:<stage id>`) on the test copy, and photographed with the dev command `stage.clean 1` (src/Overlay/TestUi.cpp: HUD hidden, both characters at scale 0, so only the stage shows). File evidence = md5 of `data/BG/<dir>/bg_<name>{,_img,_vtx}.pac`; the load path is `FUN_00485640` (directory by id range; 0x5F, and 0x5E unless its last argument is set, load stage 6's `downtown` files).
+Each id was loaded with bbcfctl's teleport (`teleport:versus:...:<stage id>`) on the test copy, and photographed with the dev command `stage.clean 1` (src/Overlay/TestUi.cpp: HUD hidden, both characters at scale 0, so only the stage shows). File evidence = md5 of `data/BG/<dir>/bg_<name>{,_img,_vtx}.pac`; the load path is `FUN_00485640` (directory by id range; 0x5F, and 0x5E unless its last argument is set, load stage 6's `downtown` files).
 
 | id | name | verdict | evidence |
 |---|---|---|---|
-| 0x00 | Base | distinct, not offered | developer grid with old placeholder art; id 0 cannot go in the mod's hidden row (0 = empty) |
+| 0x00 | Base | distinct, offered since 2026-12-23 as "Base (developer stage)" | developer grid with old placeholder art; players reskin `data/BG/cmn/bg_base.pac`. The hidden row is empty by its used flags (row +0x00, cell +0x08), not by id 0, and the catalogue marks normal stages with hiddenStageId -1. Checked in game 2026-12-23: picked from the F1 picker at the training character select (the game's panel reads "Base"), match, F2 card "this match's stage"; versus round 2 and rematch stay on it; the versus replay (header stage 0) plays on Base in vanilla BBCF (mod DLL removed), the same descriptor path an online match takes |
 | 0x15 | Takemikazuchi | distinct | own files; the game ships its thumbnail (`chsele_stg_take`) |
 | 0x16 / 0x17 | Master Unit / gate_open_3 | not offered | crash at match load (BBCF.exe+0x57b5a) |
 | 0x27 | Sight of Gods (2) | near-copy of 0x26 | same textures as 0x30 (`_img` md5 equal), different from 0x26; differs from 0x26 in the side pillars and clouds |

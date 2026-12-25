@@ -1,4 +1,4 @@
-# Keep ripgrep/Codex scans small. Use --no-ignore for explicit tasks.
+# Keep ripgrep scans small. Use --no-ignore for explicit tasks.
 
 /.git/
 /.vs/
@@ -8,7 +8,6 @@
 
 # Vendored code; inspect only for dependency-specific work.
 /depends/*
-!/depends/AGENTS.md
 
 # Large research/disassembly artifacts.
 docs/Research/RankedProgress.md

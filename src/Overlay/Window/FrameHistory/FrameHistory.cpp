@@ -396,7 +396,7 @@ std::string attributeToString(Attribute attr) {
 
 /// update the history queue with the new player states. Only call after the
 /// game time has moved and by NO MORE than 1 frame
-void FrameHistory::updateHistory(bool resetting, bool countEmptyFrames, int maxHistoryFrames) {
+void FrameHistory::updateHistory(bool stopWhenIdle, int idleFramesToStop, bool showIdleFrames, int maxHistoryFrames) {
     CharData* p1 = g_interfaces.player1.GetData();
     CharData* p2 = g_interfaces.player2.GetData();
 
@@ -521,27 +521,47 @@ void FrameHistory::updateHistory(bool resetting, bool countEmptyFrames, int maxH
                  && (states[1].kind == FrameKind::Idle && states[1].invul == Attribute::N)
                  && !states[0].HasTriggerMarks() && !states[1].HasTriggerMarks();
 
+    if (idleFramesToStop < 1) idleFramesToStop = 1;
+    // Switched to continuous while stopped: carry on from the bar as it is.
+    if (!stopWhenIdle) is_old = false;
+
+    auto push = [&]() {
+        while (!queue.empty() && queue.size() >= (size_t)maxHistoryFrames) {
+            queue.pop_front();
+        }
+        queue.push_back(states);
+    };
+
     if (bothIdle) {
-        is_old = true;
-        if (countEmptyFrames) {
-            while (queue.size() >= (size_t)maxHistoryFrames) {
-                queue.pop_front();
+        // Once stopped, further idle frames change nothing until something happens.
+        if (!is_old) {
+            ++m_idleRun;
+            if (showIdleFrames) {
+                push();
+                ++m_idleShown;
             }
-            queue.push_back(states);
+            if (stopWhenIdle && m_idleRun >= idleFramesToStop) {
+                // Stop. The idle run that did it is not part of the sequence: drop the columns
+                // it got, so the stopped bar ends on its last non-idle frame. With the default
+                // of 1 this is exactly the old "reset after an idle frame" behaviour.
+                while (m_idleShown > 0 && !queue.empty()) {
+                    queue.pop_back();
+                    --m_idleShown;
+                }
+                is_old = true;
+            }
         }
     }
     else {
-        // if something is happening, push the info. But not before clearing out
-        if (is_old && resetting) {
+        // Something is happening: a stopped bar starts over, otherwise it carries on (an idle
+        // gap shorter than the limit stays in, as blank columns when they are shown).
+        if (is_old) {
             queue.clear();
         }
-
-        while (queue.size() >= (size_t)maxHistoryFrames) {
-            queue.pop_front();
-        }
-
-        queue.push_back(states);
+        push();
         is_old = false;
+        m_idleRun = 0;
+        m_idleShown = 0;
     }
     // after doing updates, store this information for later.
     backupChars();
@@ -615,7 +635,12 @@ void FrameHistory::loadCharData() {
         p1_StateMap.size(), p2_StateMap.size());
 }
 
-void FrameHistory::clear() { queue.clear(); }
+void FrameHistory::clear() {
+    queue.clear();
+    is_old = false;
+    m_idleRun = 0;
+    m_idleShown = 0;
+}
 
 FrameHistory::FrameHistory() {
     queue = std::deque<StatePair>();

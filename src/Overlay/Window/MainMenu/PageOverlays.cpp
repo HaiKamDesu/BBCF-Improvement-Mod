@@ -31,6 +31,9 @@ namespace MainMenu
 {
 	namespace
 	{
+		// The most idle frames the frame history's "Stop when idle" count goes to (10 seconds).
+		constexpr int kMaxIdleFramesToStop = 600;
+
 		// How many frames one press of the step hotkey (or the button) moves forward. File
 		// scope rather than a static inside the draw function, because the hotkeys are
 		// polled from WindowManager whether this page is on screen or not.
@@ -297,47 +300,103 @@ namespace MainMenu
 			Anchor(Overlays_FrameHistory);
 			LabUi::BeginCard("##frame_history");
 			ImGui::BeginDisabled(!usable);
-			LabUi::CardTitle(L("Frame history").c_str(), usable ? nullptr : L("in a match, in training or a replay").c_str());
-			const float side = ImGui::GetFrameHeight();
-			LabUi::SameLineRight(side + 8.0f * em + 28.0f * em);
-			if (LabUi::IconButton("##fh_size", LabUi::Icon_Settings, side, LabUi::Soft(), L("Box width, height and spacing").c_str(), false, !usable))
-				ImGui::OpenPopup("##fh_size_popup");
-			const ImVec2 gearMax = ImGui::GetItemRectMax();
-			ImGui::SameLine(0.0f, 8.0f * em);
-			ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (side - 15.0f * em) * 0.5f);
-			bool isOpen = Settings::settingsIni.frameHistoryEnabled;
-			if (LabUi::Switch("##fh_on", &isOpen, 28.0f / 34.0f))
-			{
-				Settings::settingsIni.frameHistoryEnabled = isOpen;
-				Settings::changeSetting("FrameHistoryEnabled", isOpen ? "1" : "0");
-			}
-			LabUi::ItemTip(Messages.FrameHistory_help());
+			// "Frame data" (Kam 12-23): three independent parts of one readout. Each part's own
+			// options sit under it, indented, and only while it is on. Everything here writes
+			// settingsIni, which both windows read every frame - no copy to sync, no restart.
+			LabUi::CardTitle(L("Frame data").c_str(), usable ? nullptr : L("in a match, in training or a replay").c_str());
+			const float nameW = 130.0f * em;
+			const float childIndent = 22.0f * em;
+			bool showBar = Settings::settingsIni.frameHistoryEnabled;
+			bool showAdv = Settings::settingsIni.frameDataShowAdvantage;
+			bool showGaps = Settings::settingsIni.frameDataShowGaps;
+			ImVec2 gearMax(0.0f, 0.0f);
 
-			if (LabUi::OptionCheck("##fh_reset", &frameHistWin->resetting, L("Auto reset").c_str(),
-					L("after each idle frame").c_str(), Messages.FrameHistory_auto_reset_help(), 130.0f * em))
+			if (LabUi::OptionCheck("##fd_bar", &showBar, L("Show frame bar").c_str(),
+					L("what each player does, frame by frame").c_str(), Messages.FrameHistory_help(), nameW))
+				SetFrameDataShown(showBar, showAdv, showGaps);
+			if (showBar)
 			{
-				Settings::settingsIni.frameHistoryAutoReset = frameHistWin->resetting;
-				Settings::changeSetting("FrameHistoryAutoReset", frameHistWin->resetting ? "1" : "0");
+				ImGui::Indent(childIndent);
+				// When the bar stops, then whether idle frames get a box.
+				{
+					const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+					const std::string stopName = L("Stop when idle");
+					const float childNameW = nameW - childIndent;
+					bool stopWhenIdle = Settings::settingsIni.frameHistoryAutoReset;
+					if (LabUi::OptionCheck("##fh_reset", &stopWhenIdle, stopName.c_str(), "",
+							Messages.FrameHistory_auto_reset_help(), childNameW))
+					{
+						Settings::settingsIni.frameHistoryAutoReset = stopWhenIdle;
+						Settings::changeSetting("FrameHistoryAutoReset", stopWhenIdle ? "1" : "0");
+					}
+					const ImVec2 rowEnd = ImGui::GetCursorScreenPos();
+					// Where OptionCheck would put its description: the idle-frame count, or what off means.
+					const float rowH = 24.0f * em;
+					const float descX = rowStart.x + 14.0f * em + 8.0f * em
+						+ (std::max)(ImGui::CalcTextSize(stopName.c_str()).x, childNameW) + 8.0f * em;
+					ImGui::SetCursorScreenPos(ImVec2(descX, rowStart.y + (rowH - 22.0f * em) * 0.5f));
+					if (stopWhenIdle)
+					{
+						int idleFrames = (std::max)(1, (std::min)(kMaxIdleFramesToStop, Settings::settingsIni.frameHistoryIdleFramesToStop));
+						ImGui::AlignTextToFramePadding();
+						ImGui::TextDisabled("%s", L("after").c_str());
+						ImGui::SameLine(0.0f, 6.0f * em);
+						if (LabUi::Stepper("##fh_idle_frames", &idleFrames, 1, kMaxIdleFramesToStop, "%df"))
+						{
+							Settings::settingsIni.frameHistoryIdleFramesToStop = idleFrames;
+							Settings::changeSetting("FrameHistoryIdleFramesToStop", std::to_string(idleFrames));
+						}
+						ImGui::SameLine(0.0f, 6.0f * em);
+						ImGui::AlignTextToFramePadding();
+						ImGui::TextDisabled("%s", L("idle in a row").c_str());
+					}
+					else
+					{
+						ImGui::AlignTextToFramePadding();
+						ImGui::TextDisabled("%s", L("never: one continuous bar").c_str());
+					}
+					ImGui::SetCursorScreenPos(rowEnd);
+				}
+				bool showIdle = Settings::settingsIni.frameHistoryCountEmptyFrames;
+				if (LabUi::OptionCheck("##fh_empty", &showIdle, L("Show idle frames").c_str(),
+						L("blank boxes, so gaps show").c_str(), Messages.FrameHistory_count_empty_frames_help(), nameW - childIndent))
+				{
+					Settings::settingsIni.frameHistoryCountEmptyFrames = showIdle;
+					Settings::changeSetting("FrameHistoryCountEmptyFrames", showIdle ? "1" : "0");
+				}
+				// Box size: the gear opens the sliders, the current size beside it.
+				{
+					const float side = ImGui::GetFrameHeight();
+					const float rowH = 24.0f * em;
+					const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+					ImGui::SetCursorScreenPos(ImVec2(rowStart.x, rowStart.y + (rowH - side) * 0.5f));
+					if (LabUi::IconButton("##fh_size", LabUi::Icon_Settings, side, LabUi::Soft(), L("Box width, height and spacing").c_str(), false, !usable))
+						ImGui::OpenPopup("##fh_size_popup");
+					gearMax = ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
+					ImGui::SameLine(0.0f, 8.0f * em);
+					ImGui::AlignTextToFramePadding();
+					ImGui::TextUnformatted(L("Box size").c_str());
+					ImGui::SameLine(0.0f, 8.0f * em);
+					ImGui::AlignTextToFramePadding();
+					ImGui::TextDisabled("%.0f x %.0f px, %s %.0f px", frameHistWin->width, frameHistWin->height,
+						Messages.spacing(), frameHistWin->spacing);
+					ImGui::SetCursorScreenPos(ImVec2(rowStart.x, rowStart.y + rowH));
+					ImGui::Dummy(ImVec2(0.0f, 0.0f));
+				}
+				ImGui::Unindent(childIndent);
 			}
-			if (LabUi::OptionCheck("##fh_empty", &frameHistWin->countEmptyFrames, L("Count empty frames").c_str(),
-					L("so gaps show").c_str(), Messages.FrameHistory_count_empty_frames_help(), 130.0f * em))
-			{
-				Settings::settingsIni.frameHistoryCountEmptyFrames = frameHistWin->countEmptyFrames;
-				Settings::changeSetting("FrameHistoryCountEmptyFrames", frameHistWin->countEmptyFrames ? "1" : "0");
-			}
-			// What the Frame advantage window showed, now a column at the bar's right end.
-			Anchor(Overlays_FrameAdvantage);
-			bool showAdv = Settings::settingsIni.frameHistoryShowAdvantage;
-			if (LabUi::OptionCheck("##fh_adv", &showAdv, L("Advantage and gaps").c_str(),
-					L("Adv at the right end").c_str(),
-					L("Frame advantage after each exchange (Adv: + you act first) and the gap between blocked or hit moves (Gap), per player, at the right end of the bar. Rest the mouse on them for what each means.").c_str(), 130.0f * em))
-			{
-				Settings::settingsIni.frameHistoryShowAdvantage = showAdv;
-				Settings::changeSetting("FrameHistoryShowAdvantage", showAdv ? "1" : "0");
-			}
-			if (showAdv)
-				LabUi::OptionCheck("##stagger", &idleActionToggles.ukemiStaggerHit, L("Stagger hits too").c_str(), L("also shows Gap").c_str(),
-					Messages.Advantage_stagger_hit_tooltip(), 130.0f * em);
+
+			// Advantage and gaps: what the Frame advantage window showed. A stagger recovery counts
+			// as free for advantage by itself now (PlayerExtendedData.cpp, the idle list), so the
+			// "Stagger hits too" child of 9.0 is gone.
+			if (LabUi::OptionCheck("##fd_adv", &showAdv, L("Show advantage").c_str(),
+					L("who can act first after each exchange").c_str(),
+					L("Frame advantage after each exchange, per player: how many frames sooner (+) or later (-) each one can act than the other. At the frame bar's right end with the bar on; on its own, the small Frame advantage window.").c_str(), nameW))
+				SetFrameDataShown(showBar, showAdv, showGaps);
+			if (LabUi::OptionCheck("##fd_gaps", &showGaps, L("Show gaps").c_str(),
+					L("frames between blocked or hit moves").c_str(),
+					L("The gap between two blocked or hit moves of the last string, per player (30 at most). Small gaps are frame traps; a gap lets the defender act. At the frame bar's right end with the bar on; on its own, the small Frame advantage window.").c_str(), nameW))
+				SetFrameDataShown(showBar, showAdv, showGaps);
 
 #ifdef BBCF_DEV_TOOLS
 			// "overlays.ui fhsize": the box size popup, for screenshots of it (TestLink copies).
@@ -350,9 +409,9 @@ namespace MainMenu
 			}
 			if (s_devOpen) { s_devOpen = false; ImGui::OpenPopup("##fh_size_popup"); }
 #endif
-			// Under the gear, its right edge on the gear's: a small panel of three labelled
+			// Under the gear, its left edge on the gear's: a small panel of three labelled
 			// sliders and a preview of one box at the size set (2026-12-16 restyle).
-			ImGui::SetNextWindowPos(ImVec2(gearMax.x, gearMax.y + 4.0f * em), ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+			ImGui::SetNextWindowPos(ImVec2(gearMax.x, gearMax.y + 4.0f * em), ImGuiCond_Appearing, ImVec2(0.0f, 0.0f));
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * em, 10.0f * em));
 			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);   // solid over the page, whatever the overlay's see-through setting
 			ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel()));
@@ -404,14 +463,6 @@ namespace MainMenu
 			}
 			ImGui::EndDisabled();
 			LabUi::EndCard();
-
-			if (usable)
-			{
-				if (Settings::settingsIni.frameHistoryEnabled)
-					frameHistWin->Open();
-				else
-					frameHistWin->Close();
-			}
 		}
 
 		// A window tile; out of its mode faded, with the "where it works" note right of its name
@@ -493,7 +544,8 @@ namespace MainMenu
 			TestLink::RegisterCommand("freeze.trace", [](const std::string& on) { s_trace = on != "0"; });
 			TestLink::RegisterCommand("freeze.probe", [](const std::string&) { s_probe = true; });
 			TestLink::RegisterCommand("replay.pause", [](const std::string& on) {
-				LOG(1, "[FreezeTrace] replay.pause %s: %d\n", on.c_str(), ReplayPauseHud::SetPaused(on != "0") ? 1 : 0);
+				const bool paused = ReplayPauseHud::SetPaused(on != "0");
+				LOG(1, "[FreezeTrace] replay.pause %s: %d\n", on.c_str(), paused ? 1 : 0);
 			});
 			TestLink::RegisterCommand("replay.watch", [](const std::string& path) {
 				std::string whyNot;

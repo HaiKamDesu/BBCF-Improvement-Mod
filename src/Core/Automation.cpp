@@ -14,6 +14,8 @@
 #include "utils.h"
 
 #include "Game/GhidraDefs.h"
+#include "Game/CaretTextGuard.h"
+#include "Game/LongNameCopyGuard.h"
 #include "Audio/MusicManager.h"
 #include "Game/ReplayAi/ReplaySim.h"
 #include "Game/ReplayAi/BotBuilder.h"
@@ -27,6 +29,7 @@
 #include <deque>
 #include "Game/ReplayAi/ReplayDb.h"
 #include "Palette/CharSelectPalettes.h"
+#include "Palette/PaletteSlots.h"
 #include "Palette/PaletteManager.h"
 
 #include <Windows.h>
@@ -272,9 +275,10 @@ void InstallGamePatches()
 	if (!base)
 		return;
 	g_bootTick = (BootTickFn)(base + ADDR_BootSequenceTick);
+	const bool bootPatched = PatchBootCall(base);   // outside LOG: LOG skips its arguments when debug logs are off
 	LOG(1, "[Automation] %s: boot skip %s, boot into %d, hurry %d, shared memory %s\n",
 		automation ? "on" : "off (BootInto setting only)",
-		PatchBootCall(base) ? "installed" : "NOT installed (call site does not match this build)",
+		bootPatched ? "installed" : "NOT installed (call site does not match this build)",
 		g_bootInto, g_hurry ? 1 : 0, g_shared ? "Local\\BBCF_IM_Automation" : "none");
 }
 
@@ -521,7 +525,7 @@ namespace
 	{
 		if (s.screen != Screen_CharSelect)
 			return -2;
-		if (p < 0 || p > 1 || colour < 0 || colour > 23)
+		if (p < 0 || p > 1 || colour < 0 || colour >= PaletteSlots::Count())
 			return -1;
 		if (s.cursor[1] != p || s.sub != CssPhase_Colour)
 			return 0;
@@ -622,7 +626,7 @@ namespace
 			const int ch = specs[side] & 0xFF;
 			const int colour = (specs[side] >> 8) & 0xFF;
 			const int variant = At<int32_t>(kEngine, 0x118 + side * 0x710 + 4);
-			if (ch > 40 || colour > 23 || !selectable(roster, ch, variant))
+			if (ch > 40 || colour >= PaletteSlots::Count() || !selectable(roster, ch, variant))
 				return -4;
 		}
 		uint32_t& flags = *(uint32_t*)(css + 0x954);
@@ -747,6 +751,40 @@ namespace
 			return -3;
 		*(int32_t*)p = args[1];
 		LOG(1, "[Automation] poke 0x%08X = %d\n", (unsigned)va, args[1]);
+		return 1;
+	}
+
+	// GAMESTEAM_VirtualKeyboard singleton (VA 0x00A64DB8, vtable 0x0089E09C): +4 open, +0x220 step
+	// (0 waiting to show, 1 typing, 2 closing, 3 waiting for its input focus to come back), +0x14
+	// the text (UTF-16). vtbl+4 opens it from a narrow initial string, as room chat does
+	// (Task9_InLobby 0x004AB841: controller id, out buffer, max 0x1F, "", 0, 1).
+	wchar_t g_textBoxOut[64];   // what the box hands back when it closes (its out buffer)
+	int TextBox(const int32_t* args)
+	{
+		uint8_t* const vk = (uint8_t*)(0x00A64DB8 + g_rebase);
+		if (*(uintptr_t*)vk != 0x0089E09C + g_rebase)
+			return -2;
+		const int32_t open = *(int32_t*)(vk + 4);
+		if (args[0] == 1)
+		{
+			if (open)
+				return -4;
+			g_textBoxOut[0] = 0;
+			using OpenFn = void(__thiscall*)(void*, int, wchar_t*, int, const char*, int, int);
+			const OpenFn openFn = (*(OpenFn**)vk)[1];
+			const int controller = At<int32_t>(0x00C929A0);
+			openFn(vk, controller, g_textBoxOut, 0x1F, "", 0, 1);
+			LOG(1, "[Automation] text box opened (controller id %d)\n", controller);
+			return 1;
+		}
+		const char* focus = At<int32_t>(kFocusOverride) != 0
+			? (const char*)(0x01463DDC + g_rebase)
+			: (const char*)(0x01415A28 + g_rebase + (uintptr_t)(At<int32_t>(kFocusDepth) & 0xFF) * 0x20);
+		char out[64] = {};
+		for (int i = 0; i < 63 && g_textBoxOut[i]; ++i)
+			out[i] = g_textBoxOut[i] < 0x80 ? (char)g_textBoxOut[i] : '?';
+		LOG(1, "[Automation] text box: open %d, step %d, input focus \"%.31s\" (depth %d), sent text \"%s\"\n",
+			open, *(int32_t*)(vk + 0x220), focus, At<int32_t>(kFocusDepth), out);
 		return 1;
 	}
 
@@ -949,6 +987,17 @@ namespace
 				ok ? "started" : total <= 0 ? "no replays asked for" : error.c_str());
 			return ok ? 1 : -4;
 		}
+		if (text.compare(0, 6, "retry ") == 0)
+		{
+			// "retry <bot key> <char>": the build window's "Try again" on a job that stopped.
+			unsigned long long steam = 0;
+			int ch = -1;
+			if (sscanf_s(text.c_str() + 6, "%llu %d", &steam, &ch) < 2)
+				return -3;
+			const bool ok = BotPipeline::Retry(steam, ch, error);
+			LOG(1, "[Automation] try again %llu_%d: %s\n", steam, ch, ok ? "started" : error.c_str());
+			return ok ? 1 : -4;
+		}
 		if (text.compare(0, 8, "rescore ") == 0)
 		{
 			// "rescore <bot key> <char>": the bot menu's "Rescore" (a new test and scorecard).
@@ -1104,6 +1153,9 @@ namespace
 			case Cmd_SetHurry: g_hurry = s.cmdArgs[0] != 0; result = 1; break;
 			case Cmd_SetRound: result = SetRound(s, s.cmdArgs); break;
 			case Cmd_Poke: result = Poke(s.cmdArgs); break;
+			case Cmd_TextBox: result = TextBox(s.cmdArgs); break;
+			case Cmd_TextWidth: result = CaretTextGuard_MeasureSample(s.cmdArgs[0]); break;
+			case Cmd_LongNameCopy: result = LongNameCopyGuard_RunSample(s.cmdArgs[0], s.cmdArgs[1] == 1); break;
 			case Cmd_ReplayAiPackage: result = RunReplayAiPackage(); break;
 			case Cmd_ReplayAiEval: result = StartReplayAiEval(); break;
 			case Cmd_OpenWindow: result = OpenOverlayWindow(s.cmdArgs[0], s.cmdArgs[1]); break;

@@ -44,6 +44,7 @@
 #include "Overlay/Window/SetupWizardWindow.h"
 #include "Overlay/Window/DisplayConfirm.h"
 #include "Overlay/Window/ProfileRollbackPrompt.h"
+#include "Network/ResultUpload.h"
 #include "Overlay/Window/InterfaceSettingsPage.h"
 #include "Game/gamestates.h"
 #include "Game/FrameStallDiagnostics.h"
@@ -1094,14 +1095,22 @@ void WindowManager::Render()
 	ReplayLinks::DrawPrompt();   // a replay link from the website asking what to do (over everything)
 	DisplayConfirm::Draw();      // after a display-settings restart: keep them, or they go back
 	ProfileRollbackPrompt::Draw(); // the network profile came back wiped or rolled back: restore or keep
+	ResultUpload::DrawQuitPrompt(); // closing while a match result is still being saved
 	Seasonal::DrawGreeting();    // Dec 25 / Jan 1: a one-time greeting (popup on menus, notification elsewhere)
 	g_notificationBar->DrawNotifications();
+
+	// While a Ghost Bot build plays replays the game flashes through them at high speed: the
+	// screen behind the build window is darkened (flashing is rough for people with epilepsy,
+	// Toby 12-21). The background list is drawn under every window and over the game.
+	const bool buildPlaysReplays = BotBuilder::Busy();
+	if (buildPlaysReplays)
+		ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, IM_COL32(0, 0, 0, 235));
 
 	ImGui::Render();
 	// During a Replay AI build only its window is shown: the game is just a tool playing
 	// replays at high speed then. Everything was updated and laid out as always; the other
 	// windows' draw lists are dropped from what gets rendered.
-	if (BotBuilder::Busy())
+	if (buildPlaysReplays)
 	{
 		ImDrawData* drawData = ImGui::GetDrawData();
 		int kept = 0;
@@ -1111,7 +1120,8 @@ void WindowManager::Render()
 			const char* owner = list->_OwnerName ? list->_OwnerName : "";
 			// The window and its children ("Replay AI###ReplayAi/..."), plus the foreground
 			// list that carries the software mouse cursor.
-			if (strstr(owner, "###ReplayAi") || strcmp(owner, "##Foreground") == 0)
+			if (strstr(owner, "###ReplayAi") || strcmp(owner, "##Foreground") == 0 ||
+				(buildPlaysReplays && strcmp(owner, "##Background") == 0))
 				drawData->CmdLists[kept++] = list;
 		}
 		drawData->CmdLists.resize(kept);
@@ -1150,7 +1160,7 @@ void WindowManager::HandleButtons()
 #endif
 		// (the bot-fight note box too: the Enter that saves a note used to pause the game)
 		LocalInput::Manager::Get().SetGameInputMuted((database && database->IsOpen()) || hatEditorOpen || BotBuilder::Busy() || BotNotes::IsOpen() ||
-			ReplayLinks::PromptOpen() || DisplayConfirm::PromptOpen() || ProfileRollbackPrompt::PromptOpen() ||
+			ReplayLinks::PromptOpen() || DisplayConfirm::PromptOpen() || ProfileRollbackPrompt::PromptOpen() || ResultUpload::QuitPromptOpen() ||
 			StagePickerOpen() || LobbyAvatarMaker::PickerOpen());   // their Esc closes them, and must not back out of the game's menus
 	}
 	LocalInput::Manager::Get().Tick(false);

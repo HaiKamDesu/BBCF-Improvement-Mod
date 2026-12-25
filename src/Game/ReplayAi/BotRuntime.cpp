@@ -1,10 +1,12 @@
 #include "BotRuntime.h"
+#include "Palette/PaletteSlots.h"
 
 #include "Core/HighMemoryReserve.h"
 #include "BotData.h"
 #include "BotCharRules.h"
 #include "BotNet.h"
 #include "BotEval.h"
+#include "BotPipeline.h"
 #include "Game/GhidraDefs.h"
 #include "Core/Settings.h"
 #include "Game/PerformanceMonitor.h"
@@ -27,6 +29,7 @@
 
 #include <Windows.h>
 #include <share.h>
+#include <io.h>
 #include <algorithm>
 #include <map>
 #include <atomic>
@@ -48,6 +51,7 @@
 #include <tuple>
 #include <vector>
 #include <numeric>
+#include <functional>
 #include <Windows.h>
 #include <detours.h>
 
@@ -850,6 +854,9 @@ namespace
 	float g_searchBudget = 16000;
 	float g_searchBudgetCombo = 16000;   // the same while the opponent is in a combo of the bot's
 	float g_searchDeadlineMs = 3;
+	// Tests (`set searchCap N`): stop ranking after N candidates, as a live search cut short by the
+	// deadline would on a slower PC (0 = off). The exam has no deadline, so this is how it plays one.
+	float g_searchCap = 0;
 	// Tests (`set obslog 1`): per decision, a fingerprint of everything the bot was given and its own
 	// memory, into ReplayAI\obs_<pid>.txt, to find where two runs of one test start to differ.
 	float g_obsLog = 0;
@@ -928,6 +935,9 @@ namespace
 		double scanMs = 0;                // ... of which ranking the candidates by the situation (stage 1)
 		int candidates = 0;
 		int ticks = 0, searches = 0, slow = 0;   // the 10 second window
+		int cutByTime = 0;            // ... searches the deadline stopped before their budget
+		double sumCandidates = 0;     // ... candidates ranked over all searches
+		int minCandidates = 0;        // ... the fewest one search ranked
 		double sumMs = 0, maxMs = 0, sumNetMs = 0, sumSearchMs = 0, maxSearchMs = 0;
 		ULONGLONG windowStart = 0, lastSlowLog = 0;
 		// Which decision the game used: on ticks where the bot's input changed, the input the
@@ -949,6 +959,14 @@ namespace
 		int usedDelay[9] = {};
 	};
 	Perf g_perf[kBots];
+	// The last three full 10 s windows of each bot's live searches, for the health status: 30 s so a
+	// rate of 1-2% rests on a few hundred searches, not one window's (overlay thread reads the sums;
+	// -1: none since it started driving). The ring is the game thread's.
+	constexpr int kHealthWindows = 3;
+	std::atomic<int> g_healthSearches[kBots] = { -1, -1 };
+	std::atomic<int> g_healthCut[kBots] = { 0, 0 };
+	std::atomic<int> g_healthWindows[kBots] = { 0, 0 };
+	int g_windowSearches[kBots][kHealthWindows] = {}, g_windowCut[kBots][kHealthWindows] = {}, g_windowsKept[kBots] = {};
 	int g_lastInput[kBots][2] = { { -1, -1 }, { -1, -1 } };   // the bot's last two decisions
 	// The press-to-game delay, measured: the bot's last decisions (newest first), the input the
 	// game applied last tick, and per delay how often a change of the applied input was the
@@ -1094,6 +1112,8 @@ namespace
 	{
 		CaseStore cases;
 		// Candidates by (own action, opponent action), and the pairs each own action occurs in.
+		// byPair and byPlan hold list entries (ListEntry): the case index with its opponent
+		// character, so a matchup-only search passes over other matchups without reading them.
 		std::unordered_map<uint32_t, std::vector<uint32_t>> byPair;
 		std::unordered_map<uint16_t, std::vector<uint32_t>> pairsOfSelf;
 		// (own action << 16 | the move the recording goes on to) -> its frames, for the rarer
@@ -1136,7 +1156,7 @@ namespace
 		static int LifeBand(int hp64) { return hp64 < 31 ? 0 : hp64 < 62 ? 1 : hp64 < 109 ? 2 : 3; }   // ~2000, ~4000, ~7000
 		static int DamageBand(int dmg64) { return dmg64 < 8 ? 0 : dmg64 < 23 ? 1 : dmg64 < 47 ? 2 : 3; } // ~500, ~1500, ~3000
 		uint16_t burstAction[2] = { kNoAction, kNoAction };
-		int colourCount[24] = {};   // matches the player played in each colour
+		int colourCount[PaletteSlots::kMaxCount] = {};   // matches the player played in each colour
 		std::unordered_map<uint32_t, uint16_t> actionIds;   // action hash -> id
 		int casesPerOpponent[40] = {};
 		int replaysPerOpponent[40] = {};   // replays loaded against each opponent character
@@ -1152,8 +1172,11 @@ namespace
 		bool capped = false;
 		int preferOpp = -1;
 		bool cutByMemory = false;
+		size_t maxCases = 0;   // the cap it was read under (kMaxCases or kMaxCasesPair)
+		uint64_t framesRecorded = 0;   // frames of the replays it could take (all but the held-out ones)
 		// The replays this load meant to take (all of them, or the cap's choice): what a memory cut is measured against.
 		int replaysPlanned = 0;
+		int datesKnown = 0;   // loaded replays with a known date (the health status)
 		std::vector<float> segAge;
 		// Per case: the damage his combo still dealt from this frame of the recording to its end
 		// (life / 64, capped at 255), 0 outside combos. g_comboLeftW.
@@ -1316,6 +1339,20 @@ namespace
 		}
 		int replaysTotal = 0;        // replays in the bot's file (some may not fit in memory)
 		int replaysAway = 0;         // left out: the player was away from the controls
+		// Whether every file a finished bot plays from was there and readable (the health status,
+		// 2026-12-23): BotRuntime::File_* bits. A hand-copied or half-copied folder loads without
+		// them and plays weaker without a word. Filled by LoadModel.
+		int filesMissing = 0, filesDamaged = 0;
+		int filesOld = 0;             // ... there, but made by an older version of the mod (the build makes them again)
+		int filesStale = 0;           // ... there, but older than frames.bin: learned from other recordings (BotPipeline::FirstMissing)
+		int routeModels = 0;          // route models read (routescore*.bin)
+		int replaysListed = 0;        // the segments bot.ini says frames.bin holds (Replays=: augmented windows included)
+		int augmentedSegments = 0;    // augmented windows read in frames.bin (BotData::kAugmentMark): not replays
+		// bot.ini's count of real replays, to compare with replaysTotal (which skips the augmented windows)
+		int ReplaysListedReal() const { return replaysListed > 0 ? (std::max)(0, replaysListed - augmentedSegments) : 0; }
+		int recordingsBad = 0;        // replays of frames.bin that did not unpack (damaged data)
+		bool framesCut = false;       // frames.bin ended inside a replay, or something else follows its last one
+		int oldestRecording = 0;      // the oldest recording version among its replays
 		std::shared_ptr<BotNet::Model> net;   // the bot's trained network (model.bin), when it has one
 		std::shared_ptr<PickScorer> pickScorer;   // pickscore.bin (pickscore_test.bin in a test), when it has one
 		// routescore.bin: the chance a committed route does what his recording did from there (a logit;
@@ -1378,8 +1415,21 @@ namespace
 	const Model* g_ageModel = nullptr;   // the model being searched (Context's recency term)
 
 	// Caps: cases per bot, and the address space that must stay free while loading one (the
-	// game needs room to load a match on top).
+	// game needs room to load a match on top). Fixed numbers, the same on every PC in 4 GB mode.
+	// kMaxCasesPair: each of two different bots loaded together (bot against bot).
 	constexpr size_t kMaxCases = 8000000;
+	constexpr size_t kMaxCasesPair = 8000000;
+	// A byPair / byPlan entry: the case index in the low 24 bits, the case's opponent character
+	// (Case::oppChar, 6 bits) above it. A search for this matchup only (matchupOnly) checks the
+	// character in the entry, so a recording against someone else costs no read of its case: a
+	// shared move (the same action id for every character) mixes the matchups in one list, and
+	// each case read is a wait on memory counted against the live search's deadline.
+	constexpr uint32_t kEntryIndexBits = 24;
+	constexpr uint32_t kEntryIndexMask = (1u << kEntryIndexBits) - 1;
+	static_assert(kMaxCases <= kEntryIndexMask + 1 && kMaxCasesPair <= kMaxCases, "a case index must fit in a list entry");
+	inline uint32_t ListEntry(uint32_t index, const Case& c) { return ((uint32_t)c.oppChar << kEntryIndexBits) | index; }
+	inline uint32_t EntryIndex(uint32_t entry) { return entry & kEntryIndexMask; }
+	inline uint32_t EntryOppChar(uint32_t entry) { return entry >> kEntryIndexBits; }
 	constexpr size_t kAwayFrames = 900;   // see LoadModel
 	constexpr unsigned long long kMinFreeAddressSpace = 420ull << 20;
 
@@ -2069,6 +2119,7 @@ namespace
 		std::vector<unsigned char> packed, raw;
 		size_t frameBytes = 0, extBytes = 0, mechBytes = 0, objBytes = 0, comboBytes = 0, victimBytes = 0;
 		bool ok = false;
+		bool outOfMemory = false;   // not ok because memory ran out, not because the data is damaged
 		bool done = false;   // SegmentDecoder::m_mutex
 	};
 
@@ -2181,6 +2232,7 @@ namespace
 				catch (...)
 				{
 					d->ok = false;   // (out of memory: the replay is left out, as a bad one is)
+					d->outOfMemory = true;
 				}
 				{
 					std::lock_guard<std::mutex> lock(m_mutex);
@@ -2197,13 +2249,17 @@ namespace
 	};
 
 	bool LoadModel(uint64_t steamId, int character, int holdoutMod, int holdoutRem, bool netOnly, Model& model, int& replays, std::string& name, std::string& error,
-		int preferOpp = -1)
+		int preferOpp = -1, size_t maxCases = kMaxCases, const std::function<bool()>& stopped = nullptr)
 	{
+		model.maxCases = maxCases;
 		const std::wstring folder = BotData::BotFolder(steamId, character);
 		{
 			// Which mechanics columns this bot's recordings use.
 			BotData::MechRange range;
-			if (BotData::LoadMechRange(folder, range))
+			const bool mechRead = BotData::LoadMechRange(folder, range);
+			if (!mechRead)
+				(GetFileAttributesW((folder + L"\\mech.bin").c_str()) == INVALID_FILE_ATTRIBUTES ? model.filesMissing : model.filesDamaged) |= File_Mechanics;
+			if (mechRead)
 				for (int c = 0; c < BotData::kMechColumns && model.mechCount < kCaseMech; ++c)
 					if (range.high[c] > range.low[c])
 					{
@@ -2232,7 +2288,7 @@ namespace
 		auto addId = [&model](uint32_t hash) { return model.AddId(hash); };
 		BotData::SegmentHeader h;
 		std::unordered_set<std::string> heldPrefixes;
-		// More recorded frames than kMaxCases: which replays are taken. Every replay against the
+		// More recorded frames than the cap (maxCases): which replays are taken. Every replay against the
 		// opponent the bot is about to fight first, then the newest. Taking them in file order
 		// until full kept a different part of each matchup (Celica with 2,214 replays: 58 of
 		// her 234 Ragna replays, all 12 of Lambda's, 2026-11-21) and never the newest ones.
@@ -2277,20 +2333,29 @@ namespace
 				{
 					char name[40] = {};
 					int ymd = 0;
-					if (sscanf_s(line, "%39s %d", name, (unsigned)sizeof(name), &ymd) == 2)
+					// (an unknown date, 0, an older mod kept: asked again, its replay file may be here now)
+					if (sscanf_s(line, "%39s %d", name, (unsigned)sizeof(name), &ymd) == 2 && ymd > 0)
 						dates[name] = ymd;
 				}
 				fclose(d);
 			}
 			datesRead = dates.size();
 		}
-		auto dateOf = [&dates](const char* filename) {
+		// An unknown date is not kept in dates.tsv: a replay file missing at one load (the cache
+		// cleared) is dated at a later one once it is back.
+		std::unordered_set<std::string> undated;
+		auto dateOf = [&dates, &undated](const char* filename) {
 			const std::string name(filename, strnlen(filename, 31));
 			const auto it = dates.find(name);
 			if (it != dates.end())
 				return it->second;
+			if (undated.count(name))
+				return 0;
 			const int ymd = BotData::ReplayDate(filename);
-			dates[name] = ymd;
+			if (ymd > 0)
+				dates[name] = ymd;
+			else
+				undated.insert(name);
 			return ymd;
 		};
 		// The colour each replay was played in (a read of the replay file each, as the dates),
@@ -2346,7 +2411,8 @@ namespace
 					total += sh.frameCount;
 				return true;
 			});
-			const uint64_t room = kMaxCases * 97 / 100;   // the player-away frames dropped make a little more fit
+			model.framesRecorded = total;
+			const uint64_t room = maxCases * 97 / 100;   // the player-away frames dropped make a little more fit
 			if (total > room)
 			{
 				// the dates: the replay files' own (the cache or the archive), or dates.tsv
@@ -2399,6 +2465,8 @@ namespace
 		ULONGLONG waitedMs = 0;
 		const auto useSegment = [&](DecodedSegment& d) {
 			const BotData::SegmentHeader& h = d.h;
+			if (!full && stopped && stopped())
+				full = true;   // the bot was stopped or replaced: the rest is skipped, and the load fails below
 			if (full)
 				return;
 			// Stop taking replays in while the game still has room to load a match: what is
@@ -2423,7 +2491,7 @@ namespace
 			}();
 			if (simulatedCut > 0 && replays >= simulatedCut)
 				low = true;
-			if (model.cases.size() + h.frameCount > kMaxCases || low)
+			if (model.cases.size() + h.frameCount > maxCases || low)
 			{
 				full = true;
 				model.cutByMemory = low;
@@ -2435,7 +2503,17 @@ namespace
 			decoder.Wait(d);
 			waitedMs += GetTickCount64() - waitFrom;
 			if (!d.ok)
+			{
+				if (!d.outOfMemory)
+					++model.recordingsBad;   // its data does not unpack: a damaged file (the health status)
+				else if (!model.cutByMemory)
+				{
+					// memory ran out unpacking it: the bot loaded short of memory, its files are fine
+					model.cutByMemory = true;
+					LOG(1, "[BotRuntime] memory ran out unpacking a replay at %d replays: the load counts as cut by memory\n", replays);
+				}
 				return;
+			}
 			const std::vector<unsigned char>& raw = d.raw;
 			const size_t frameBytes = d.frameBytes, extBytes = d.extBytes, mechBytes = d.mechBytes, objBytes = d.objBytes,
 				comboBytes = d.comboBytes, victimBytes = d.victimBytes;
@@ -2544,7 +2622,7 @@ namespace
 				std::vector<uint32_t>& list = model.byPair[pair];
 				if (list.empty())
 					model.pairsOfSelf[c.selfAction].push_back(pair);
-				list.push_back(index);
+				list.push_back(ListEntry((uint32_t)index, c));
 				if (c.oppChar < 40)
 					model.casesPerOpponent[c.oppChar]++;
 			}
@@ -2574,21 +2652,35 @@ namespace
 			}
 		};
 		int segIndex = -1;
-		while (fread(&h, sizeof(h), 1, f) == 1 && h.magic == BotData::kSegmentMagic)
+		for (;;)
 		{
+			// The end of the file must come right after a replay: a file that ends inside one, or
+			// goes on with something that is not one, was cut short or damaged (the health status).
+			const size_t got = fread(&h, 1, sizeof(h), f);
+			if (got != sizeof(h) || h.magic != BotData::kSegmentMagic)
+			{
+				if (got != 0 || !feof(f))
+					model.framesCut = true;
+				break;
+			}
 			++segIndex;
 			// An augmented window (BotData::kAugmentMark) is not a replay: never counted, never held out.
 			const bool augmented = h.filename[31] == BotData::kAugmentMark;
+			if (augmented)
+				++model.augmentedSegments;
 			if (!augmented)
+			{
 				++model.replaysTotal;
+				model.oldestRecording = model.oldestRecording ? (std::min)(model.oldestRecording, (int)h.version) : (int)h.version;
+			}
 			if (!augmented)
 			{
 				// The replay file knows the colour; recordings made before 2026-11-14 all say
 				// the first one (they read it from the replay theater, which ignores it).
 				const int fromFile = h.filename[31] == BotData::kForeignMark ? -2 : colourOf(h.filename, h.selfSide);
-				if (fromFile >= 0)
+				if (fromFile >= 0 && fromFile < PaletteSlots::kMaxCount)
 					++model.colourCount[fromFile];
-				else if (fromFile == -1 && h.pad[0] == 1 && h.colour >= 1 && h.colour <= 24)
+				else if (fromFile == -1 && h.pad[0] == 1 && h.colour >= 1 && h.colour <= PaletteSlots::kMaxCount)
 					++model.colourCount[h.colour - 1];
 			}
 			// Evaluation (BotEval): every holdoutMod-th replay is left out, to be played back
@@ -2612,14 +2704,20 @@ namespace
 			if (full || heldOut || netOnly || skipped)
 			{
 				if (fseek(f, h.compressedSize, SEEK_CUR) != 0)
+				{
+					model.framesCut = true;
 					break;
+				}
 				continue;
 			}
 			auto d = std::make_shared<DecodedSegment>();
 			d->h = h;
 			d->packed.resize(h.compressedSize);
 			if (fread(d->packed.data(), 1, h.compressedSize, f) != h.compressedSize)
+			{
+				model.framesCut = true;
 				break;
+			}
 			decoder.Add(d);
 			ahead.push_back(d);
 			if (ahead.size() >= decoder.Ahead())
@@ -2629,6 +2727,9 @@ namespace
 				useSegment(*first);
 			}
 		}
+		// (a replay skipped with a seek past the end reads as a clean end: the position says)
+		if (!model.framesCut && _ftelli64(f) > _filelengthi64(_fileno(f)))
+			model.framesCut = true;
 		while (!ahead.empty())
 		{
 			const std::shared_ptr<DecodedSegment> first = ahead.front();
@@ -2637,6 +2738,11 @@ namespace
 		}
 		LOG(1, "[BotRuntime] recordings read in %llu ms (%llu ms of it waiting for the decoders)\n",
 			GetTickCount64() - loopStarted, waitedMs);
+		if (stopped && stopped())
+		{
+			error = "stopped";
+			return false;
+		}
 		{
 			// The moves of his own recordings (others' recordings, when a bot has some, are
 			// kept to these).
@@ -2666,6 +2772,7 @@ namespace
 			model.segAge.resize(model.segDate.size());
 			for (size_t k = 0; k < model.segDate.size(); ++k)
 				model.segAge[k] = model.segDate[k] ? (std::min)(3.0f, (std::max)(0.0f, (days(newestOf[model.segOpp[k]]) - days(model.segDate[k])) / 365.25f)) : 0.0f;
+			model.datesKnown = dated;
 			LOG(1, "[BotRuntime] replay dates: %d of %zu known, newest %d\n", dated, model.segDate.size(), newest);
 			if (!envelopeOf.empty())
 				LOG(1, "[BotRuntime] combo envelopes: %zu of his combos measured\n", model.envelopes.size());
@@ -2682,14 +2789,19 @@ namespace
 		}
 		if (dates.size() > datesRead)
 		{
-			// the ones read this time, for the next load
+			// the ones read this time, for the next load (written whole, then put in place: an
+			// export packing dates.tsv meanwhile never takes half a file)
+			const std::wstring path = folder + L"\\dates.tsv", partial = path + L"." + std::to_wstring(GetCurrentThreadId());
 			FILE* d = nullptr;
-			if (_wfopen_s(&d, (folder + L"\\dates.tsv").c_str(), L"wb") == 0 && d)
+			bool ok = _wfopen_s(&d, partial.c_str(), L"wb") == 0 && d;
+			if (ok)
 			{
 				for (const auto& e : dates)
-					fprintf(d, "%s\t%d\n", e.first.c_str(), e.second);
-				fclose(d);
+					ok = fprintf(d, "%s\t%d\n", e.first.c_str(), e.second) > 0 && ok;
+				ok = fclose(d) == 0 && ok;
 			}
+			if (!ok || !MoveFileExW(partial.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+				DeleteFileW(partial.c_str());
 		}
 		if (model.cases.empty() && !netOnly)
 		{
@@ -2709,7 +2821,7 @@ namespace
 					continue;
 				const uint32_t key = ((uint32_t)c.selfAction << 16) | c.next;
 				if (count[key] <= kRare)
-					model.byPlan[key].push_back((uint32_t)i);
+					model.byPlan[key].push_back(ListEntry((uint32_t)i, c));
 			}
 		}
 		{
@@ -2897,6 +3009,13 @@ namespace
 				LOG(1, "[BotRuntime] network: %d actions, hidden %d, %s\n", net->actions, net->hidden,
 					net->hasPlan ? "plan first (the bot plays as a hybrid)" : "no plan (used only when asked)");
 			}
+			else
+			{
+				// Without it the bot plays from its recordings alone (no plan, no network moves).
+				(GetFileAttributesW((folder + (testNet ? L"\\model_test.bin" : L"\\model.bin")).c_str()) == INVALID_FILE_ATTRIBUTES ?
+					model.filesMissing : model.filesDamaged) |= File_Network;
+				LOG(1, "[BotRuntime] network not read: %s\n", netError.c_str());
+			}
 			auto scorer = std::make_shared<PickScorer>();
 			const wchar_t* scorerFile = testNet ? L"\\pickscore_test.bin" : L"\\pickscore.bin";
 			if (scorer->Load(folder + scorerFile))
@@ -2934,6 +3053,31 @@ namespace
 				const std::wstring name = k == 0 ? stem + L".bin" : stem + L"_" + std::to_wstring(k) + L".bin";
 				if (router->Load(folder + name))
 					model.routeScorers.push_back(router);
+				else if (k < kRouteModelsMade && GetFileAttributesW((folder + name).c_str()) != INVALID_FILE_ATTRIBUTES)
+					model.filesDamaged |= File_Routes;
+			}
+			// A build makes route models for a bot of kMinRouteReplays replays or more (BotPipeline::LearnsRoutes):
+			// one with fewer than kRouteModelsMade of them plays its combos with fewer or none.
+			model.routeModels = (int)model.routeScorers.size();
+			model.replaysListed = (int)GetPrivateProfileIntW(L"Bot", L"Replays", 0, (folder + L"\\bot.ini").c_str());
+			if (model.routeModels < kRouteModelsMade && model.replaysListed >= BotPipeline::kMinRouteReplays && !(model.filesDamaged & File_Routes))
+				model.filesMissing |= File_Routes;
+			// What a finished bot has newer than its recordings (BotPipeline::FirstMissing): its network, its route
+			// models and its step edges. Older = made before replays were added or taken out.
+			auto written = [&folder](const wchar_t* file) {
+				WIN32_FILE_ATTRIBUTE_DATA a = {};
+				if (!GetFileAttributesExW((folder + L"\\" + file).c_str(), GetFileExInfoStandard, &a))
+					return 0ull;
+				return ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+			};
+			const unsigned long long framesWritten = written(L"frames.bin");
+			const struct { const wchar_t* file; int bit; } kAfterFrames[] = {
+				{ L"model.bin", File_Network }, { L"routescore.bin", File_Routes }, { L"stepedges.tsv", File_StepEdges } };
+			for (const auto& k : kAfterFrames)
+			{
+				const unsigned long long t = written(k.file);
+				if (t && t < framesWritten)
+					model.filesStale |= k.bit;
 			}
 			if (!model.routeScorers.empty())
 			{
@@ -2968,7 +3112,10 @@ namespace
 		int marked = 0;
 		{
 			FILE* af = nullptr;
-			if (_wfopen_s(&af, (folder + L"\\actions.txt").c_str(), L"rb") == 0 && af)
+			int named = 0;   // its moves found in the file (the health status: none = it cannot tell its moves apart)
+			if (_wfopen_s(&af, (folder + L"\\actions.txt").c_str(), L"rb") != 0 || !af)
+				model.filesMissing |= File_Moves;
+			if (af)
 			{
 				char line[256];
 				while (fgets(line, sizeof(line), af))
@@ -2982,6 +3129,7 @@ namespace
 					const auto it = model.actionIds.find((uint32_t)strtoul(line, nullptr, 16));
 					if (it == model.actionIds.end() || it->second >= model.commonAction.size())
 						continue;
+					++named;
 					if (strncmp(name, "CmnAct", 6) == 0 || strcmp(name, "_NEUTRAL") == 0)
 						model.commonAction[it->second] = 1;
 					if (it->second < model.dashAction.size() && strncmp(name, "CmnAct", 6) == 0 && strstr(name, "FDash"))
@@ -3026,6 +3174,8 @@ namespace
 					}
 				}
 				fclose(af);
+				if (named == 0 && !model.actionIds.empty())
+					model.filesDamaged |= File_Moves;
 			}
 		}
 		if (model.rule)
@@ -3430,11 +3580,16 @@ namespace
 			LOG(1, "[BotRuntime] hitReach: %zu moves of his with 8+ recorded hits\n", model.hitReach.size());
 			model.stepEdge[0].clear(); model.stepEdge[1].clear();
 			FILE* se = nullptr;
-			if (_wfopen_s(&se, (folder + L"\\stepedges.tsv").c_str(), L"rb") == 0 && se)
+			if (_wfopen_s(&se, (folder + L"\\stepedges.tsv").c_str(), L"rb") != 0 || !se)
+				model.filesMissing |= File_StepEdges;
+			if (se)
 			{
 				char line[256];
+				bool current = false;   // measured with the wall edge (wallFar, 2026-12-09): BotPipeline::EdgesCurrent
 				while (fgets(line, sizeof(line), se))
 				{
+					if (line[0] == '#' && strstr(line, "wallFar"))
+						current = true;
 					unsigned ha = 0, hb = 0;
 					int air = 0, lo = 0, hi = 0, late = -1, measured = 0, rmin = 0, rmax = 0, h[4] = { -1, -1, -1, -1 }, wallFar = -1;
 					if (line[0] != '#' && sscanf_s(line, "%x %x %d %d %d %d %d %d %d %d %d %d %d %d", &ha, &hb, &air, &lo, &hi, &late, &measured, &rmin, &rmax, &h[0], &h[1], &h[2], &h[3], &wallFar) >= 6)
@@ -3451,6 +3606,8 @@ namespace
 					}
 				}
 				fclose(se);
+				if (!current)
+					model.filesOld |= File_StepEdges;
 				LOG(1, "[BotRuntime] stepEdges: %zu ground / %zu air steps of his combos measured\n", model.stepEdge[0].size(), model.stepEdge[1].size());
 			}
 		}
@@ -3663,7 +3820,8 @@ namespace
 			else if (*(const int32_t*)(css + 0x980 + p * 4) == 1)
 			{
 				// Colour.
-				if (colour >= 0 && colour < 24)
+				// Only a colour this session's character select offers (PaletteSlots).
+				if (colour >= 0 && colour < PaletteSlots::Count())
 					*(int32_t*)(css + 0xA14 + p * 4) = colour;
 				if (ready && *(const int32_t*)(css + 0x990 + p * 4) == 0)
 					g_cssArmedSide = c;
@@ -3723,7 +3881,7 @@ namespace
 		colourRng ^= colourRng >> 17;
 		colourRng ^= colourRng << 5;
 		int roll = (int)(colourRng % (uint32_t)total);
-		for (int c = 0; c < 24; ++c)
+		for (int c = 0; c < PaletteSlots::kMaxCount; ++c)
 		{
 			roll -= model.colourCount[c];
 			if (roll < 0)
@@ -3868,6 +4026,9 @@ namespace
 		g_odOpp[g_b] = OdTrack();
 		if (!BotEval::Testing())   // live fights differ; a test must play the same for the same seed
 			g_rng ^= GetTickCount();
+		g_healthSearches[g_b] = -1;   // a new fight measures afresh
+		g_windowsKept[g_b] = 0;
+		g_perf[g_b] = Perf();
 		LOG(1, "[BotRuntime] driving the dummy (P%d, %s), previous control %d\n", g_dummySide[g_b] + 1,
 			g_dummyIsTraining[g_b] ? "training" : "versus", g_previousControl[g_b]);
 	}
@@ -3917,22 +4078,140 @@ std::string WhyNotPlaying(int bot)
 
 namespace
 {
+	// What each bot was last asked to load (Use), for the reads that follow it (ReloadFor, the
+	// bot against bot re-read): a test bot keeps its held-out replays out.
+	struct LoadArgs
+	{
+		int holdoutMod = 0, holdoutRem = 0;
+		bool netOnly = false;
+		size_t maxCases = kMaxCases;
+	};
+	LoadArgs g_loadArgs[kBots];
+	int g_reloadingGen[kBots] = {};   // the load generation g_reloadingFor belongs to (a stopped bot's reload is not this one's)
+	bool g_rereading = false;         // StopBot for a bot read again (Use): its side driver goes on
+	// A bot against itself picked while the other side's load of the same bot still runs: this side
+	// takes that load's recordings when it ends (StartLoad) instead of reading them a second time.
+	// The other side's load generation it waits for, and its own (-1: not waiting). Under g_mutex.
+	int g_shareWaitFor[kBots] = { -1, -1 }, g_shareWaitOwn[kBots] = { -1, -1 };
+
+	// Under g_mutex: two different bots are loaded or loading at once (bot against bot), so each
+	// takes kMaxCasesPair. A bot against itself shares one set.
+	bool PairedLocked(int bot)
+	{
+		const int other = 1 - bot;
+		const State s = g_status[other].state;
+		if (s != State_Loading && s != State_Ready && s != State_Playing)
+			return false;
+		return !(g_model[other] && g_model[other] == g_model[bot]);
+	}
+
+	// For the logs: the address space left (the memory guard stops a load under kMinFreeAddressSpace).
+	unsigned long long FreeAddressMB()
+	{
+		MEMORYSTATUSEX mem = { sizeof(mem) };
+		return GlobalMemoryStatusEx(&mem) ? mem.ullAvailVirtual >> 20 : 0;
+	}
+
+	bool ReloadingLocked(int bot)
+	{
+		return g_reloadingFor[bot] >= 0 && g_reloadingGen[bot] == g_loadGeneration[bot];
+	}
+
+	// Reads a bot's recordings in the background (Use, and the bot against bot re-read) and hands
+	// them over, unless the bot was stopped or replaced meanwhile.
+	void StartLoad(int bot, int generation, uint64_t steamId, int character, int preferOpp)
+	{
+		const LoadArgs args = g_loadArgs[bot];
+		std::thread([steamId, character, generation, args, preferOpp, bot]() {
+			// Background I/O priority: reading 150 MB of recordings at normal priority kept a hard
+			// drive so busy that the game thread's own file reads and writes waited seconds behind
+			// it, and the match stalled (2026-11-22).
+			SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+			auto model = std::make_shared<Model>();
+			int replays = 0;
+			std::string name, error;
+			const ULONGLONG t0 = GetTickCount64();
+			bool ok = false;
+			try
+			{
+				ok = LoadModel(steamId, character, args.holdoutMod, args.holdoutRem, args.netOnly, *model, replays, name, error, preferOpp, args.maxCases,
+					[bot, generation] { return generation != g_loadGeneration[bot]; }) && (!args.netOnly || model->net);
+				if (ok == false && error.empty())
+					error = "this bot has no trained network";
+			}
+			catch (const std::bad_alloc&)
+			{
+				model.reset();
+				error = L("not enough memory to load a bot this big");
+			}
+			catch (...)
+			{
+				model.reset();
+				error = L("the bot's files could not be read");
+			}
+			std::lock_guard<std::mutex> lock(g_mutex);
+			if (generation != g_loadGeneration[bot])
+				return;   // replaced or stopped meanwhile
+			// the other side picked this same bot while it loaded: it shares this load (Use)
+			const int other = 1 - bot;
+			const bool waiter = g_shareWaitFor[other] == generation && g_shareWaitOwn[other] == g_loadGeneration[other];
+			g_shareWaitFor[other] = g_shareWaitOwn[other] = -1;
+			g_status[bot].botName = name;
+			if (!ok)
+			{
+				g_status[bot].state = State_Failed;
+				g_status[bot].message = error;
+				LOG(1, "[BotRuntime] load failed: %s\n", error.c_str());
+				if (waiter)
+				{
+					g_status[other].botName = name;
+					g_status[other].state = State_Failed;
+					g_status[other].message = error;
+				}
+				return;
+			}
+			g_status[bot].cases = (int)model->cases.size();
+			g_status[bot].replays = replays;
+			g_status[bot].replaysTotal = model->replaysTotal;
+			g_status[bot].replaysPlanned = model->replaysPlanned;
+			g_status[bot].cutByMemory = model->cutByMemory;
+			g_status[bot].state = State_Ready;
+			g_status[bot].message.clear();
+			g_model[bot] = model;
+			if (waiter)
+			{
+				const int colour = g_status[other].colour;
+				g_status[other] = g_status[bot];
+				g_status[other].colour = colour;
+				g_model[other] = model;
+				g_loadArgs[other] = args;
+				LOG(1, "[BotRuntime] bot %d shares the recordings bot %d just loaded\n", other, bot);
+			}
+			LOG(1, "[BotRuntime] loaded %s (char %d): %d replays, %zu cases, %zu actions, %llu ms (%d replays left out: player away); cap %zu, against %d first, %llu MB of address space free\n",
+				name.c_str(), character, replays, model->cases.size(), model->actionIds.size(), (unsigned long long)(GetTickCount64() - t0), model->replaysAway,
+				args.maxCases, preferOpp, FreeAddressMB());
+		}).detach();
+	}
+
 	// Reads the bot's recordings again with the opponent's matchup first (LoadModel's preferOpp)
-	// and swaps them in, unless the bot was stopped or replaced meanwhile or the address space
-	// cut the new set short (then the old one stays: it was complete).
+	// and swaps them in, unless the bot was stopped or replaced meanwhile (the read stops then) or
+	// the address space cut the new set short (then the old one stays: it was complete).
 	void ReloadFor(int bot, int opponent)
 	{
 		uint64_t steamId;
 		int character;
+		size_t maxCases;
+		const int generation = g_loadGeneration[bot];
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
 			steamId = g_status[bot].steamId;
 			character = g_status[bot].character;
+			maxCases = PairedLocked(bot) ? kMaxCasesPair : kMaxCases;
+			g_reloadingFor[bot] = opponent;
+			g_reloadingGen[bot] = generation;
 		}
-		g_reloadingFor[bot] = opponent;
-		const int generation = g_loadGeneration[bot];
 		LOG(1, "[BotRuntime] bot %d: reading its recordings again for character %d first\n", bot, opponent);
-		std::thread([steamId, character, generation, opponent, bot]() {
+		std::thread([steamId, character, generation, opponent, bot, maxCases]() {
 			SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);   // as Use's load
 			auto model = std::make_shared<Model>();
 			int replays = 0;
@@ -3941,7 +4220,8 @@ namespace
 			bool ok = false;
 			try
 			{
-				ok = LoadModel(steamId, character, 0, 0, false, *model, replays, name, error, opponent);
+				ok = LoadModel(steamId, character, 0, 0, false, *model, replays, name, error, opponent, maxCases,
+					[bot, generation] { return generation != g_loadGeneration[bot]; });
 			}
 			catch (...)
 			{
@@ -3949,8 +4229,8 @@ namespace
 				error = "out of memory";
 			}
 			std::lock_guard<std::mutex> lock(g_mutex);
-			if (g_reloadingFor[bot] == opponent)
-				g_reloadingFor[bot] = -1;
+			if (g_reloadingGen[bot] == generation)
+				g_reloadingFor[bot] = -1;   // (a newer one of a stopped bot keeps its own mark)
 			if (generation != g_loadGeneration[bot])
 				return;   // stopped or replaced meanwhile
 			if (!ok || !model || model->cutByMemory)
@@ -3963,8 +4243,8 @@ namespace
 			}
 			g_pendingModel[bot] = model;
 			g_pendingReplays[bot] = replays;
-			LOG(1, "[BotRuntime] bot %d: recordings for character %d first are ready: %d replays, %zu cases, %llu ms (in use from the next pause in the fight)\n",
-				bot, opponent, replays, model->cases.size(), (unsigned long long)(GetTickCount64() - t0));
+			LOG(1, "[BotRuntime] bot %d: recordings for character %d first are ready: %d replays, %zu cases, %llu ms, %llu MB of address space free (in use from the next pause in the fight)\n",
+				bot, opponent, replays, model->cases.size(), (unsigned long long)(GetTickCount64() - t0), FreeAddressMB());
 		}).detach();
 	}
 }
@@ -3984,7 +4264,10 @@ void Use(uint64_t steamId, int character, int holdoutMod, int holdoutRem, bool n
 			char name[64];
 			float value = 0;
 			while (fscanf_s(f, "%63s %f", name, (unsigned)sizeof(name), &value) == 2)
-				LOG(1, "[BotRuntime] live setting %s = %g: %s\n", name, value, SetTunable(name, value) ? "set" : "no such setting");
+			{
+				const bool known = SetTunable(name, value);
+				LOG(1, "[BotRuntime] live setting %s = %g: %s\n", name, value, known ? "set" : "no such setting");
+			}
 			fclose(f);
 		}
 	}
@@ -4001,7 +4284,7 @@ void Use(uint64_t steamId, int character, int holdoutMod, int holdoutRem, bool n
 		const std::wstring variety = BotData::ReadCustom(steamId, character, L"Variety");
 		const int c = colour.empty() ? -1 : _wtoi(colour.c_str());
 		const int v = variety.empty() ? 100 : _wtoi(variety.c_str());
-		g_fixedColour[g_b] = c >= 0 && c < 24 ? c : -1;
+		g_fixedColour[g_b] = c >= 0 && c < PaletteSlots::kMaxCount ? c : -1;
 		g_paletteName[g_b] = utf16_to_utf8(BotData::ReadCustom(steamId, character, L"Palette"));
 		g_variety[g_b] = (std::min)(200, (std::max)(25, v)) / 100.0f;
 	}
@@ -4017,6 +4300,7 @@ void Use(uint64_t steamId, int character, int holdoutMod, int holdoutRem, bool n
 		g_status[g_b].botName = BotData::BotIniName(BotData::BotFolder(steamId, character));
 		g_status[g_b].colour = (int)GetPrivateProfileIntW(L"Bot", L"Colour", -1, (BotData::BotFolder(steamId, character) + L"\\bot.ini").c_str());
 	}
+	g_loadArgs[g_b] = LoadArgs{ holdoutMod, holdoutRem, netOnly, kMaxCases };
 	// A bot against itself: one copy of the recordings serves both.
 	std::shared_ptr<Model> shared;
 	if (holdoutMod == 0 && !netOnly)
@@ -4035,58 +4319,78 @@ void Use(uint64_t steamId, int character, int holdoutMod, int holdoutRem, bool n
 			g_status[bot].state = State_Ready;
 			g_status[bot].message.clear();
 			g_model[bot] = g_model[other];
+			g_loadArgs[bot] = g_loadArgs[other];
 			LOG(1, "[BotRuntime] bot %d shares the loaded recordings of bot %d\n", bot, other);
 			return;
 		}
-	}
-	std::thread([steamId, character, generation, holdoutMod, holdoutRem, netOnly, bot]() {
-		// Background I/O priority: reading 150 MB of recordings at normal priority kept a hard
-		// drive so busy that the game thread's own file reads and writes waited seconds behind
-		// it, and the match stalled (2026-11-22).
-		SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-		auto model = std::make_shared<Model>();
-		int replays = 0;
-		std::string name, error;
-		const ULONGLONG t0 = GetTickCount64();
-		bool ok = false;
-		try
+		// the same bot still loading there: this side takes those recordings when they are in
+		// (reading them again beside it held two copies, and restarted the other side's read
+		// under the bot against bot cap)
+		if (g_status[other].steamId == steamId && g_status[other].character == character && g_status[other].state == State_Loading &&
+			g_loadArgs[other].holdoutMod == 0 && !g_loadArgs[other].netOnly)
 		{
-			ok = LoadModel(steamId, character, holdoutMod, holdoutRem, netOnly, *model, replays, name, error) && (!netOnly || model->net);
-			if (ok == false && error.empty())
-				error = "this bot has no trained network";
-		}
-		catch (const std::bad_alloc&)
-		{
-			model.reset();
-			error = L("not enough memory to load a bot this big");
-		}
-		catch (...)
-		{
-			model.reset();
-			error = L("the bot's files could not be read");
-		}
-		std::lock_guard<std::mutex> lock(g_mutex);
-		if (generation != g_loadGeneration[bot])
-			return;   // replaced or stopped meanwhile
-		g_status[bot].botName = name;
-		if (!ok)
-		{
-			g_status[bot].state = State_Failed;
-			g_status[bot].message = error;
-			LOG(1, "[BotRuntime] load failed: %s\n", error.c_str());
+			g_shareWaitFor[bot] = g_loadGeneration[other];
+			g_shareWaitOwn[bot] = generation;
+			LOG(1, "[BotRuntime] bot %d waits for bot %d's load of the same recordings\n", bot, other);
 			return;
 		}
-		g_status[bot].cases = (int)model->cases.size();
-		g_status[bot].replays = replays;
-		g_status[bot].replaysTotal = model->replaysTotal;
-		g_status[bot].replaysPlanned = model->replaysPlanned;
-		g_status[bot].cutByMemory = model->cutByMemory;
-		g_status[bot].state = State_Ready;
-		g_status[bot].message.clear();
-		g_model[bot] = model;
-		LOG(1, "[BotRuntime] loaded %s (char %d): %d replays, %zu cases, %zu actions, %llu ms (%d replays left out: player away)\n", name.c_str(), character,
-			replays, model->cases.size(), model->actionIds.size(), (unsigned long long)(GetTickCount64() - t0), model->replaysAway);
-	}).detach();
+	}
+	// Bot against bot: two different bots share the room, kMaxCasesPair each, each with the other's character first:
+	// neither has to read again for its opponent during the match. The bot already loaded is
+	// read again under that cap when it holds more (it is not in a match against a person then:
+	// the match it is in is waiting for this bot). Tests keep their newest-first order.
+	int preferOpp = -1;
+	bool rereadOther = false;
+	uint64_t otherSteam = 0;
+	int otherCharacter = -1, otherPrefer = -1;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		const int other = 1 - bot;
+		if (PairedLocked(bot))
+		{
+			g_loadArgs[bot].maxCases = kMaxCasesPair;
+			const bool live = holdoutMod == 0 && !netOnly && g_loadArgs[other].holdoutMod == 0;
+			if (live)
+				preferOpp = g_status[other].character;
+			// read again when what it holds (or is reading) is not what this cap and matchup take: more than
+			// the cap, or capped with another matchup first (it re-read for that during the match before,
+			// a second full set beside two loaded bots: the memory guard threw those reads away)
+			const std::shared_ptr<Model>& m = g_model[other];
+			rereadOther = !g_loadArgs[other].netOnly &&
+				((g_status[other].state == State_Loading && (g_loadArgs[other].maxCases > kMaxCasesPair || live)) ||
+				 (m && m->framesRecorded > kMaxCasesPair * 97 / 100 && (m->maxCases > kMaxCasesPair || (live && m->preferOpp != character))));
+			otherSteam = g_status[other].steamId;
+			otherCharacter = g_status[other].character;
+			otherPrefer = live ? character : -1;
+			LOG(1, "[BotRuntime] bot against bot: %zu cases each at most%s\n", kMaxCasesPair, rereadOther ? "; the other bot is read again under that cap" : "");
+		}
+	}
+	if (rereadOther)
+	{
+		const int other = 1 - bot;
+		const LoadArgs args{ g_loadArgs[other].holdoutMod, g_loadArgs[other].holdoutRem, g_loadArgs[other].netOnly, kMaxCasesPair };
+		Status keep;
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			keep = g_status[other];
+		}
+		g_rereading = true;
+		StopBot(other);   // its dummy, fight log and recordings go; the generation moves on
+		g_rereading = false;
+		g_loadArgs[other] = args;
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			g_status[other] = Status();
+			g_status[other].state = State_Loading;
+			g_status[other].steamId = otherSteam;
+			g_status[other].character = otherCharacter;
+			g_status[other].botName = keep.botName;
+			g_status[other].colour = keep.colour;
+			g_status[other].message = L("Loading the bot...");
+		}
+		StartLoad(other, g_loadGeneration[other], otherSteam, otherCharacter, otherPrefer);
+	}
+	StartLoad(bot, generation, steamId, character, preferOpp);
 }
 
 namespace { void CloseFightLog(int b); }   // the fight log (below)
@@ -4096,11 +4400,33 @@ void StopBot(int bot)
 	if (bot < 0 || bot >= kBots)
 		return;
 	BotScope scope(bot);
-	++g_loadGeneration[g_b];
+	const int stoppedGeneration = g_loadGeneration[g_b]++;
+	// the other side waited for this one's load of the same bot (Use): it reads its own now
+	int waiter = -1;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		const int other = 1 - g_b;
+		if (g_shareWaitFor[other] == stoppedGeneration && g_shareWaitOwn[other] == g_loadGeneration[other] && g_status[other].state == State_Loading)
+			waiter = other;
+		g_shareWaitFor[other] = g_shareWaitOwn[other] = -1;
+		g_shareWaitFor[g_b] = g_shareWaitOwn[g_b] = -1;
+	}
+	if (waiter >= 0)
+	{
+		uint64_t steamId;
+		int character;
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			steamId = g_status[waiter].steamId;
+			character = g_status[waiter].character;
+		}
+		LOG(1, "[BotRuntime] bot %d stopped before its load ended: bot %d reads the recordings itself\n", g_b, waiter);
+		StartLoad(waiter, g_loadGeneration[waiter], steamId, character, -1);
+	}
 	CloseFightLog(g_b);
 	ReleaseDummy();
 	g_pendingModel[g_b].reset();
-	if (g_b == 0 && g_sideDriver)
+	if (g_b == 0 && g_sideDriver && !g_rereading)
 		g_sideDriver->Stopped();
 	// The next bot measures its own press-to-game delay.
 	for (int k = 0; k < 9; ++k)
@@ -4116,6 +4442,11 @@ void StopBot(int bot)
 
 void Stop()
 {
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		for (int b = 0; b < kBots; ++b)
+			g_shareWaitFor[b] = g_shareWaitOwn[b] = -1;   // (no side reads again for one stopping too)
+	}
 	for (int b = 0; b < kBots; ++b)
 		StopBot(b);
 }
@@ -4133,6 +4464,55 @@ Status GetStatus(int bot)
 {
 	std::lock_guard<std::mutex> lock(g_mutex);
 	return bot >= 0 && bot < kBots ? g_status[bot] : Status();
+}
+
+Health GetHealth(int bot)
+{
+	Health h;
+	if (bot < 0 || bot >= kBots)
+		return h;
+	std::lock_guard<std::mutex> lock(g_mutex);
+	const Status& st = g_status[bot];
+	const std::shared_ptr<Model>& model = g_model[bot];
+	if ((st.state != State_Ready && st.state != State_Playing) || !model)
+		return h;
+	h.valid = true;
+	h.playing = st.state == State_Playing;
+	h.replays = st.replays;
+	h.replaysAll = (std::max)(model->replaysTotal, model->ReplaysListedReal());
+	h.replaysAway = model->replaysAway;
+	h.capped = model->capped;
+	h.cutByMemory = model->cutByMemory;
+	h.datesKnown = (std::min)(model->datesKnown, st.replays);
+	if (h.playing && g_dummySide[bot] >= 0)
+	{
+		const CharData* opp = g_dummySide[bot] == 0 ? g_interfaces.player2.GetData() : g_interfaces.player1.GetData();
+		if (opp && opp->charIndex >= 0 && opp->charIndex < 40)
+		{
+			h.opponent = opp->charIndex;
+			h.vsOpponent = model->replaysPerOpponent[h.opponent];
+			h.rereading = g_pendingModel[bot] != nullptr || (ReloadingLocked(bot) && g_reloadingFor[bot] == h.opponent) ||
+				(model->capped && model->preferOpp != h.opponent && !PairedLocked(bot) && g_loadArgs[bot].holdoutMod == 0);
+		}
+		h.searches = g_healthSearches[bot];
+		h.searchesCut = g_healthCut[bot];
+		h.searchSeconds = g_healthWindows[bot] * 10;
+	}
+	h.filesMissing = model->filesMissing;
+	h.filesDamaged = model->filesDamaged;
+	h.filesOld = model->filesOld;
+	h.filesStale = model->filesStale;
+	// The recordings: a replay that did not unpack, a file cut short, or fewer replays in it than
+	// its bot.ini lists (a copy that stopped part way; every bot made in the game lists exactly
+	// the replays its frames.bin holds).
+	if (model->recordingsBad > 0 || model->framesCut || model->replaysTotal < model->ReplaysListedReal())
+		h.filesDamaged |= File_Recordings;
+	h.routeModels = model->routeModels;
+	h.recordingVersion = model->oldestRecording;
+	if (const BotNet::Model* net = model->net.get())
+		h.networkVersion = net->hasVictim ? 6 : net->hasCombo ? 5 : net->hasObjects ? 4 : net->hasMech ? 3 : net->hasPlan ? 2 : 1;
+	h.variety = (int)(g_variety[bot] * 100.0f + 0.5f);
+	return h;
 }
 
 int DrivenSide(int bot)
@@ -4337,7 +4717,7 @@ void OnFrameBot()
 		return;
 	// A reload ready (ReloadFor): swapped in outside the fight phase, with everything that
 	// points into the old recordings started afresh.
-	bool swapped = false;
+	bool swapped = false, otherSwapped = false;
 	// Training never leaves the fight: there, a moment neither side is being hit or blocking.
 	bool calm = !g_gameVals.pMatchState || *g_gameVals.pMatchState != MatchState_Fight;
 	if (!calm && MatchMode() == GameMode_Training)
@@ -4351,26 +4731,43 @@ void OnFrameBot()
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (g_pendingModel[g_b])
 		{
+			const std::shared_ptr<Model> old = g_model[g_b];
 			g_model[g_b] = g_pendingModel[g_b];
 			g_pendingModel[g_b].reset();
-			g_status[g_b].cases = (int)g_model[g_b]->cases.size();
-			g_status[g_b].replays = g_pendingReplays[g_b];
+			const auto take = [](int b, int replays) {
+				g_status[b].cases = (int)g_model[b]->cases.size();
+				g_status[b].replays = replays;
+				g_status[b].replaysPlanned = g_model[b]->replaysPlanned;
+				g_status[b].cutByMemory = g_model[b]->cutByMemory;
+			};
+			take(g_b, g_pendingReplays[g_b]);
 			swapped = true;
+			// A bot against itself: the other side plays from the new set too (holding the old
+			// one, it kept a second full set in memory).
+			const int other = 1 - g_b;
+			if (old && g_model[other] == old)
+			{
+				g_model[other] = g_model[g_b];
+				take(other, g_pendingReplays[g_b]);
+				otherSwapped = true;
+			}
 		}
 	}
-	if (swapped)
+	for (int b = 0; b < kBots; ++b)
 	{
-		g_follow[g_b] = -1;
-		g_commitLeft[g_b] = 0;
-		g_snapCount[g_b] = 0;
-		g_forcePick[g_b] = -1;
-		g_netState[g_b] = BotNet::State();
-		g_combo[g_b] = ComboTrack();
-		g_reflex[g_b] = Reflex();
-		g_odSelf[g_b] = OdTrack();
-		g_odOpp[g_b] = OdTrack();
-		g_prevY[g_b] = PrevY();
-		LOG(1, "[BotRuntime] bot %d: playing on the recordings read for its opponent now\n", g_b);
+		if (b == g_b ? !swapped : !otherSwapped)
+			continue;
+		g_follow[b] = -1;
+		g_commitLeft[b] = 0;
+		g_snapCount[b] = 0;
+		g_forcePick[b] = -1;
+		g_netState[b] = BotNet::State();
+		g_combo[b] = ComboTrack();
+		g_reflex[b] = Reflex();
+		g_odSelf[b] = OdTrack();
+		g_odOpp[b] = OdTrack();
+		g_prevY[b] = PrevY();
+		LOG(1, "[BotRuntime] bot %d: playing on the recordings read for its opponent now\n", b);
 	}
 	{
 		int character, colour;
@@ -4437,14 +4834,20 @@ void OnFrameBot()
 			std::lock_guard<std::mutex> lock(g_mutex);
 			model = g_model[g_b];
 		}
-		bool pending;
+		bool busy, allowed;
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
-			pending = g_pendingModel[g_b] != nullptr;
+			// not while a reload's recordings wait to be swapped in (the model in use is still the old
+			// one): that read them a second time, a third copy in memory (2026-11-22); one reload at a time
+			busy = g_pendingModel[g_b] != nullptr || ReloadingLocked(g_b);
+			// a bot against itself: one set for both sides, so one re-read for both (the other side's
+			// swaps in for this side too)
+			const int o = 1 - g_b;
+			busy = busy || (g_model[o] && g_model[o] == g_model[g_b] && (g_pendingModel[o] != nullptr || ReloadingLocked(o)));
+			// a test bot never reads its held-out replays in; two bots read each other's matchup first (Use)
+			allowed = g_loadArgs[g_b].holdoutMod == 0 && !g_loadArgs[g_b].netOnly && !PairedLocked(g_b);
 		}
-		// not while a reload's recordings wait to be swapped in (the model in use is still the old
-		// one): that read them a second time, a third copy in memory (2026-11-22)
-		if (opp && model && !pending && model->capped && model->preferOpp != opp->charIndex && g_reloadingFor[g_b] != opp->charIndex)
+		if (opp && model && !busy && allowed && model->capped && model->preferOpp != opp->charIndex)
 			ReloadFor(g_b, opp->charIndex);
 	}
 }
@@ -5517,7 +5920,12 @@ namespace
 						if (j < 1 || j >= (int)cases.size() || (size_t)j >= m.sinceHit.size())
 							continue;
 						if (k == -30 || cases[j].selfAction != cases[j - 1].selfAction || m.sinceHit[j] == 0)
+						{
+							// snprintf answers the length it wanted: a 32-character action name near
+							// the end took len past the array, and seq[len] = 0 wrote off the stack.
 							len += snprintf(seq + len, sizeof(seq) - len, " %+d:%s%s", k, m.NameOf(cases[j].selfAction), m.sinceHit[j] == 0 ? "*" : "");
+							len = (std::min)(len, (int)sizeof(seq) - 1);
+						}
 					}
 					seq[len] = 0;
 					LOG(1, "[BotRuntime] routeBreak recording around it (* = his hit):%s\n", seq);
@@ -5894,8 +6302,12 @@ namespace
 			const size_t budget = (size_t)(std::max)(1000.0f, q.starter != kNoAction ? g_searchBudgetCombo : g_searchBudget);
 			const bool timed = g_liveDecision && g_searchDeadlineMs > 0;
 			bool outOfTime = false;
-			size_t sinceClock = 0;
+			size_t sinceClock = 0, considered = 0;
+			const size_t cap = g_searchCap > 0 ? (size_t)g_searchCap : 0;
 			const bool superWanted = g_superEnd > 0 && g_superBonus > 0 && q.starter != kNoAction && q.heat >= 50 && q.oppHp > 0 && q.oppHp <= (int)g_superEnd;
+			// the per-case flags consider() reads besides the case (prefetched with it)
+			const bool readWall = g_wallUseW > 0 && !model->routeScorer && q.starter != kNoAction && !model->wallUse.empty();
+			const bool readDrop = g_dropTryW > 0 && q.starter != kNoAction && q.oppStun == 1 && !model->dropTry.empty();
 			auto consider = [&](uint32_t i) {
 				if (matchupOnly && cases[i].oppChar != q.oppChar)
 					return;
@@ -5920,13 +6332,18 @@ namespace
 						wallCost -= g_superBonus;
 				}
 				ranked.emplace_back(Cost(cases[i], q) + offPlan((int)i) + wallCost, (int)i);
+				if (cap && ++considered >= cap)
+					outOfTime = true;
 				if (timed && ++sinceClock >= 512)
 				{
 					sinceClock = 0;
 					outOfTime = NowMs() - searchStart > g_searchDeadlineMs;
 				}
 			};
-			// Every `stride`-th entry of several lists read as one, from a random start.
+			// Every `stride`-th entry of several lists read as one, from a random start. An entry of
+			// another matchup in a matchup-only search is passed over before its case is read (it
+			// would be dropped by consider() anyway): the same entries visited, the same candidates.
+			const uint32_t onlyChar = q.oppChar;
 			auto scanLists = [&](const std::vector<const std::vector<uint32_t>*>& lists, size_t share) {
 				size_t total = 0;
 				for (const auto* l : lists)
@@ -5935,15 +6352,37 @@ namespace
 					return;
 				const size_t stride = (std::max)((size_t)1, total / (std::max)((size_t)1, share));
 				size_t pos = stride > 1 ? Rand() % stride : 0, offset = 0;
-				constexpr size_t kAhead = 8;   // candidates prefetched ahead (same picks, less waiting)
+				// Prefetched ahead (same picks, less waiting): the list entry twice as far ahead, so
+				// reading it for the case's prefetch does not wait on memory itself (with a stride
+				// over 16 every entry is on a cache line of its own), and with the case the per-case
+				// flags consider() reads in a combo. The ranking is bound by these waits (random
+				// reads over hundreds of MB): the faster it goes, the less a slower PC's deadline cuts.
+				constexpr size_t kAhead = 8;
 				for (const auto* l : lists)
 				{
 					const size_t end = offset + l->size();
+					const uint32_t* entries = l->data();   // entry pos is entries[pos - offset]
 					for (; pos < end && !outOfTime; pos += stride)
 					{
+						if (pos + 2 * kAhead * stride < end)
+							_mm_prefetch((const char*)&entries[pos + 2 * kAhead * stride - offset], _MM_HINT_T0);
 						if (pos + kAhead * stride < end)
-							cases.Prefetch((*l)[pos + kAhead * stride - offset]);
-						consider((*l)[pos - offset]);
+						{
+							const uint32_t aheadEntry = entries[pos + kAhead * stride - offset];
+							const uint32_t ahead = EntryIndex(aheadEntry);
+							if (!matchupOnly || EntryOppChar(aheadEntry) == onlyChar)
+							{
+								cases.Prefetch(ahead);
+								if (readDrop && ahead < model->dropTry.size())
+									_mm_prefetch((const char*)&model->dropTry[ahead], _MM_HINT_T0);
+								if (readWall && ahead < model->wallUse.size())
+									_mm_prefetch((const char*)&model->wallUse[ahead], _MM_HINT_T0);
+							}
+						}
+						const uint32_t entry = entries[pos - offset];
+						if (matchupOnly && EntryOppChar(entry) != onlyChar)
+							continue;
+						consider(EntryIndex(entry));
 					}
 					offset += l->size();
 				}
@@ -5988,6 +6427,8 @@ namespace
 					if (cases[i].selfAction == q.selfAction && abs((int)cases[i].selfTime - (int)q.selfTime) <= 3)
 						consider(i);
 			g_perf[g_b].scanMs = NowMs() - searchStart;
+			if (outOfTime && !cap)
+				++g_perf[g_b].cutByTime;
 			constexpr size_t kShortlist = 256;
 			if (ranked.size() > kShortlist)
 				std::nth_element(ranked.begin(), ranked.begin() + kShortlist, ranked.end());
@@ -6380,7 +6821,10 @@ namespace
 						char buf[160]; int len = 0;
 						for (int r = 0; r < 14; ++r)
 							if (g_reqFails[g_b][r] != reqBefore[r])
+							{
 								len += snprintf(buf + len, sizeof(buf) - len, " req%d:%d", r, g_reqFails[g_b][r] - reqBefore[r]);
+								len = (std::min)(len, (int)sizeof(buf) - 1); // the length it wanted can pass the array
+							}
 						buf[len] = 0;
 						LOG(1, "[BotRuntime] commitReq bot %d age %d: %d routes, %d left after requirements -%s\n", g_b, g_combo[g_b].age, (int)candAll, (int)cand.size(), buf);
 						if (g_debugFollow >= 2)
@@ -6529,7 +6973,10 @@ namespace
 								const int at = cand[k].second, n = routeLength(at);
 								for (int i = 0; i < n && at + i < (int)cases.size() && len < 280; ++i)
 									if (i == 0 || (cases[at + i].selfAction != cases[at + i - 1].selfAction && !m.IsCommon(cases[at + i].selfAction)))
+									{
 										len += snprintf(seq + len, sizeof(seq) - len, " %s", m.NameOf(cases[at + i].selfAction));
+										len = (std::min)(len, (int)sizeof(seq) - 1); // the length it wanted can pass the array
+									}
 								seq[len] = 0;
 								LOG(1, "[BotRuntime] stepEdges route %d (|dx| %d, live %d):%s\n", at, abs((int)cases[at].dx), abs((int)q.dx), seq);
 							}
@@ -7431,7 +7878,7 @@ namespace
 		// A "match" line whenever the match changes (a new one starts, other characters): which
 		// session a row belongs to, without the DEBUG.txt of that night.
 		const int mode = g_gameVals.pGameMode ? *g_gameVals.pGameMode : -1;
-		const int delay = mode == GameMode_Training ? Settings::settingsIni.trainingInputDelay : 0;
+		const int delay = GetBattleInputDelayFrames();
 		{
 			LoggedMatch& lm = g_loggedMatch[g_b];
 			const LoggedMatch cur = { mode, round, self->charIndex, opp->charIndex };
@@ -7606,6 +8053,8 @@ void AfterTickBot()
 		{
 			++perf.searches;
 			perf.sumSearchMs += perf.searchMs;
+			perf.sumCandidates += perf.candidates;
+			perf.minCandidates = perf.searches == 1 ? perf.candidates : (std::min)(perf.minCandidates, perf.candidates);
 			perf.maxSearchMs = (std::max)(perf.maxSearchMs, perf.searchMs);
 		}
 		if (ms > 4.0)
@@ -7620,9 +8069,10 @@ void AfterTickBot()
 		}
 		if (now - perf.windowStart >= 10000)
 		{
-			LOG(1, "[BotPerf] bot %d, last 10 s: %d decisions, average %.2f ms (network %.2f), worst %.1f ms, over 4 ms: %d | searches %d, average %.1f ms, worst %.1f ms | input changes %d: applied on the next tick %d, a tick late %d\n",
+			LOG(1, "[BotPerf] bot %d, last 10 s: %d decisions, average %.2f ms (network %.2f), worst %.1f ms, over 4 ms: %d | searches %d, average %.1f ms, worst %.1f ms, cut short by the time limit %d, candidates average %.0f, fewest %d | input changes %d: applied on the next tick %d, a tick late %d\n",
 				g_b, perf.ticks, perf.sumMs / perf.ticks, perf.sumNetMs / perf.ticks, perf.maxMs, perf.slow,
 				perf.searches, perf.searches ? perf.sumSearchMs / perf.searches : 0.0, perf.maxSearchMs,
+				perf.cutByTime, perf.searches ? perf.sumCandidates / perf.searches : 0.0, perf.minCandidates,
 				perf.timed, perf.onTime, perf.late);
 			LOG(1, "[BotPerf] bot %d searched because: not following %d, recording ended %d, own move differs %d, opponent differs %d, other %d, answering another move %d | own move same but recording ahead by -4..+4 frames: %d %d %d %d [%d] %d %d %d %d\n",
 				g_b, perf.notFollowing, perf.ended, perf.selfMove, perf.oppOff, perf.otherCost, perf.reactElsewhere,
@@ -7633,6 +8083,22 @@ void AfterTickBot()
 			LOG(1, "[BotPerf] bot %d press-to-character delay (decisions, the input it used): 0:%d 1:%d 2:%d 3:%d 4:%d 5:%d 6:%d 7:%d later:%d | measured %d\n", g_b,
 				perf.usedDelay[0], perf.usedDelay[1], perf.usedDelay[2], perf.usedDelay[3], perf.usedDelay[4], perf.usedDelay[5],
 				perf.usedDelay[6], perf.usedDelay[7], perf.usedDelay[8], MeasuredUsedDelay(g_b));
+			{
+				int* ws = g_windowSearches[g_b];
+				int* wc = g_windowCut[g_b];
+				for (int k = kHealthWindows - 1; k > 0; --k)
+					ws[k] = ws[k - 1], wc[k] = wc[k - 1];
+				ws[0] = perf.searches;
+				wc[0] = perf.cutByTime;
+				int& kept = g_windowsKept[g_b];
+				kept = (std::min)(kHealthWindows, kept + 1);
+				int searches = 0, cut = 0;
+				for (int k = 0; k < kept; ++k)
+					searches += ws[k], cut += wc[k];
+				g_healthWindows[g_b] = kept;
+				g_healthCut[g_b] = cut;
+				g_healthSearches[g_b] = searches;
+			}
 			perf = Perf();
 		}
 	}
@@ -7985,7 +8451,7 @@ float* TunableAt(const std::string& name)
 		{ "ownHelper", &g_weights.ownHelper }, { "ownHelperPos", &g_weights.ownHelperPos }, { "ownHelperCount", &g_weights.ownHelperCount },
 		{ "odOn", &g_weights.odOn }, { "oppOdOn", &g_weights.oppOdOn }, { "oppChar", &g_weights.oppChar },
 		{ "corner", &g_weights.corner }, { "selfCorner", &g_weights.selfCorner }, { "cornerCap", &g_weights.cornerCap }, { "cornerCombo", &g_weights.cornerCombo },
-		{ "recency", &g_weights.recency }, { "foreign", &g_weights.foreign }, { "foreignNew", &g_weights.foreignNew }, { "dxCombo", &g_weights.dxCombo }, { "historyPre", &g_weights.historyPre }, { "vy", &g_weights.vy }, { "vyCombo", &g_weights.vyCombo }, { "resync", &g_resync }, { "explain", &g_explain }, { "matchupOnlyMin", &g_matchupOnlyMin }, { "searchBudget", &g_searchBudget }, { "searchBudgetCombo", &g_searchBudgetCombo }, { "commit", &g_commitFrames }, { "threatBreak", &g_threatBreak }, { "teacherRoutes", &g_teacherRoutes }, { "followObj", &g_followObj }, { "comboGauge", &g_comboGauge }, { "objTime", &g_objTime }, { "comboTimeW", &g_comboTimeW }, { "prorationW", &g_prorationW }, { "oppObj", &g_weights.oppObj }, { "oppObjAction", &g_weights.oppObjAction }, { "oppObjPos", &g_weights.oppObjPos }, { "objAge", &g_weights.objAge }, { "searchDeadline", &g_searchDeadlineMs }, { "obslog", &g_obsLog },
+		{ "recency", &g_weights.recency }, { "foreign", &g_weights.foreign }, { "foreignNew", &g_weights.foreignNew }, { "dxCombo", &g_weights.dxCombo }, { "historyPre", &g_weights.historyPre }, { "vy", &g_weights.vy }, { "vyCombo", &g_weights.vyCombo }, { "resync", &g_resync }, { "explain", &g_explain }, { "matchupOnlyMin", &g_matchupOnlyMin }, { "searchBudget", &g_searchBudget }, { "searchBudgetCombo", &g_searchBudgetCombo }, { "commit", &g_commitFrames }, { "threatBreak", &g_threatBreak }, { "teacherRoutes", &g_teacherRoutes }, { "followObj", &g_followObj }, { "comboGauge", &g_comboGauge }, { "objTime", &g_objTime }, { "comboTimeW", &g_comboTimeW }, { "prorationW", &g_prorationW }, { "oppObj", &g_weights.oppObj }, { "oppObjAction", &g_weights.oppObjAction }, { "oppObjPos", &g_weights.oppObjPos }, { "objAge", &g_weights.objAge }, { "searchDeadline", &g_searchDeadlineMs }, { "searchCap", &g_searchCap }, { "obslog", &g_obsLog },
 		{ "helperLive", &g_weights.helperLive }, { "helperDx", &g_weights.helperDx }, { "helperDy", &g_weights.helperDy }, { "helperCount", &g_weights.helperCount },
 		{ "lostBlock", &g_lostBlock }, { "threat", &g_weights.threat }, { "helperClose", &g_weights.helperClose }, { "punishPool", &g_punishPool }, { "punishHold", &g_punishHold }, { "punishReach", &g_punishReach }, { "punishEdge", &g_punishEdge }, { "breakReach", &g_breakReach }, { "searchReach", &g_searchReach }, { "superKeep", &g_superKeep }, { "superHold", &g_superHold }, { "gateReach", &g_gateReach }, { "wallCommit", &g_wallCommit }, { "stepEdges", &g_stepEdges }, { "threatPool", &g_threatPool }, { "comboLeftW", &g_comboLeftW }, { "trueCombo", &g_trueCombo }, { "odAgeW", &g_odAgeW }, { "odLeftW", &g_odLeftW }, { "reachW", &g_reachW }, { "reachTol", &g_reachTol }, { "comboDxGate", &g_comboDxGate }, { "comboGateTol", &g_comboGateTol }, { "comboGateHard", &g_comboGateHard }, { "entryResync", &g_entryResync }, { "entryWindow", &g_entryWindow }, { "mechFlip", &g_mechFlip }, { "mechStableMin", &g_mechStableMin }, { "mechFlipMode", &g_mechFlipMode }, { "oppCharCombo", &g_oppCharCombo }, { "switchTiming", &g_switchTiming }, { "moveResync", &g_moveResync }, { "pressGate", &g_pressGate }, { "comboStick", &g_comboStick }, { "gapExit", &g_gapExit }, { "entryHitKind", &g_entryHitKind }, { "gapAheadW", &g_gapAheadW }, { "entryFresh", &g_entryFresh }, { "decayGate", &g_decayGate }, { "routeCommit", &g_routeCommit }, { "routeRecommit", &g_routeRecommit }, { "routeOptions", &g_routeOptions }, { "routePick", &g_routePick }, { "routeBreak", &g_routeBreak }, { "airLead", &g_airLead }, { "routeMinFrac", &g_routeMinFrac }, { "airGate", &g_airGate }, { "vyCarry", &g_vyCarry }, { "airGateVy", &g_airGateVy }, { "routeScore", &g_routeScore }, { "routeWiden", &g_routeWiden }, { "followRate", &g_followRate }, { "followHit", &g_followHit }, { "reqGauge", &g_reqGauge }, { "reqSinceHit", &g_reqSinceHit }, { "sinceFresh", &g_sinceFresh }, { "reqFollow", &g_reqFollow }, { "followMargin", &g_followMargin }, { "hitstopPhase", &g_hitstopPhase }, { "killRelax", &g_killRelax }, { "killTrue", &g_killTrue }, { "decayStep", &g_decayStep }, { "decayBracket", &g_decayBracket }, { "pressEdge", &g_pressEdge }, { "pressEdgeWin", &g_pressEdgeWin }, { "throwGate", &g_throwGate }, { "throwReach", &g_throwReach }, { "decayHold", &g_decayHold }, { "reqPhase", &g_reqPhase }, { "gateWiden", &g_gateWiden }, { "reqDxRate", &g_reqDxRate }, { "reqMotion", &g_reqMotion }, { "reqMotionStray", &g_reqMotionStray }, { "burstCut", &g_burstCut }, { "reqOppBurst", &g_reqOppBurst }, { "reqWallUse", &g_reqWallUse }, { "wallUseW", &g_wallUseW }, { "dropTryW", &g_dropTryW }, { "dropTryCont", &g_dropTryCont }, { "gateStun", &g_gateStun }, { "followSince", &g_followSince }, { "holdReact", &g_holdReact }, { "dropKeep", &g_dropKeep }, { "dropSpare", &g_dropSpare }, { "rateKeepNear", &g_rateKeepNear }, { "commitGate", &g_commitGate }, { "reqChain", &g_reqChain }, { "gateRelax", &g_gateRelax }, { "reactClass", &g_reactClass }, { "killRoute", &g_killRoute }, { "killMargin", &g_killMargin }, { "superEnd", &g_superEnd }, { "superBonus", &g_superBonus }, { "gateStrict", &g_gateStrict }, { "gateBest", &g_gateBest }, { "timeResync", &g_timeResync }, { "timeResyncFollow", &g_timeResyncFollow }, { "reqHitMargin", &g_reqHitMargin }, { "reachGuard", &g_reachGuard }, { "reqMoveStart", &g_reqMoveStart }, { "motionHard", &g_motionHard }, { "reqObjectState", &g_reqObjectState }, { "reqContinue", &g_reqContinue }, { "hitAlign", &g_hitAlign }, { "stunAlign", &g_stunAlign }, { "reqWall", &g_reqWall }, { "reqWallCap", &g_reqWallCap }, { "reqHitstun", &g_reqHitstun }, { "reqReaction", &g_reqReaction }, { "reqObject", &g_reqObject }, { "reqReentry", &g_reqReentry }, { "reqBreak", &g_reqBreak }, { "routeResync", &g_routeResync }, { "routeResyncAny", &g_routeResyncAny }, { "nextPress", &g_nextPress }, { "motionLead", &g_motionLead }, { "motionLeadAir", &g_motionLeadAir }, { "debugFollow", &g_debugFollow }, { "routeScoreMin", &g_routeScoreMin }, { "counterGate", &g_counterGate }, { "gapRouteW", &g_gapRouteW }, { "hitstunW", &g_hitstunW }, { "stunAhead", &g_stunAhead }, { "stunAheadTol", &g_stunAheadTol }, { "unmeasuredW", &g_unmeasuredW }, { "unmeasuredStop", &g_unmeasuredStop }, { "pressWinW", &g_pressWinW }, { "pressWinStop", &g_pressWinStop }, { "pressWinLog", &g_pressWinLog }, { "pressWinFollow", &g_pressWinFollow }, { "counterAny", &g_counterAny }, { "threatHitCost", &g_threatHitCost }, { "threatPoolSeen", &g_threatPoolSeen }, { "burstGate", &g_burstGate }, { "burstTopUp", &g_burstTopUp }, { "caTopUp", &g_caTopUp }, { "burstHazard", &g_burstHazard }, { "burstLow", &g_burstLow }, { "burstState", &g_burstState }, { "teacher", &g_teacherOn },
 	};
@@ -8041,6 +8507,7 @@ void ResetTunables()
 	g_searchBudget = 16000;
 	g_searchBudgetCombo = 16000;
 	g_searchDeadlineMs = 3;
+	g_searchCap = 0;
 	g_commitFrames = 8;
 	g_threatBreak = 0;
 	g_teacherRoutes = 8;

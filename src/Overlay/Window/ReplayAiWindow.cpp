@@ -333,9 +333,9 @@ namespace
 	const char* NativeColour(int character, int colour)
 	{
 		static std::map<int, std::string> cache;   // character * 32 + colour -> file0, "" = could not be read
-		if (character < 0 || colour < 0 || colour >= NativePalettes::kColorCount)
+		if (character < 0 || colour < 0 || colour >= NativePalettes::ColorCount())
 			return nullptr;
-		const int key = character * 32 + colour;
+		const int key = character * 128 + colour;
 		auto it = cache.find(key);
 		if (it == cache.end())
 		{
@@ -826,6 +826,10 @@ void ReplayAiWindow::DrawBuildWindow()
 		}
 		DrawBuildCard();
 		Seasonal::WindowFront();
+		// The training-tools question, from here: while this window is up the Ghost Bots page
+		// (its usual home) is not drawn, so a build that needed the tools asked a question
+		// nobody could see and waited on it for ever.
+		DrawTrainConsent();
 	}
 	ImGui::End();
 	DrawScorecardModal();   // its Scorecard button opens it here, over the game
@@ -1552,10 +1556,11 @@ void ReplayAiWindow::DrawAmountCard()
 			for (const BotEntry* b : theirs)
 			{
 				const int v = BotData::VariantOf(b->steamId);
-				char label[200];
-				sprintf_s(label, L("Add to \"%s\" (%d replays)").c_str(), (b->title.empty() ? b->name + "'s " + CharName(b->character) : b->title).c_str(), b->replays);
+				// Sized to the text: the title and the player name are the user's and the server's.
+				const std::string label = FormatText(L("Add to \"%s\" (%d replays)").c_str(),
+					(b->title.empty() ? b->name + "'s " + CharName(b->character) : b->title).c_str(), b->replays);
 				ImGui::PushID(v);
-				if (Radio(label, m_variant == v) && m_variant != v)
+				if (Radio(label.c_str(), m_variant == v) && m_variant != v)
 				{
 					m_variant = v;
 					m_datesFromBot = false;
@@ -1606,7 +1611,9 @@ void ReplayAiWindow::DrawAmountCard()
 		ImGui::TextUnformatted(L("Each matchup up to").c_str());
 		ImGui::SameLine();
 		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.4f);
-		ImGui::SliderInt("##permatchup", &m_perMatchup, 20, 1000, L("%d replays").c_str(), ImGuiSliderFlags_AlwaysClamp);
+		// From 1, as with one opponent: a small bot is the user's choice, the plan below warns
+		// about every matchup it leaves thin (Ð 2026-12-21).
+		ImGui::SliderInt("##permatchup", &m_perMatchup, 1, 1000, L("%d replays").c_str(), ImGuiSliderFlags_AlwaysClamp);
 		for (int p : { 50, 100, 200, 400 })
 		{
 			ImGui::SameLine();
@@ -1671,12 +1678,20 @@ void ReplayAiWindow::DrawAmountCard()
 			rows.push_back({ c, db, have, m.state == ReplayBrowser::State::Failed });
 		}
 		std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.db != b.db ? a.db > b.db : a.c < b.c; });
-		int total = 0, thin = 0;
+		// Thin matchups, by why: the player has no more of them, or the count chosen above
+		// stops short of what the database has (Ð 2026-12-21: the warning said "no more of
+		// them" for both).
+		int total = 0, thinNoMore = 0, thinChosen = 0;
 		for (const Row& r : rows)
 		{
 			total += adds[r.c];
 			if (r.have + adds[r.c] < kMatchupOnlyMin && !planCounting)
-				++thin;
+			{
+				if (r.db < 0 || r.have + adds[r.c] < r.db)
+					++thinChosen;
+				else
+					++thinNoMore;
+			}
 		}
 		m_count = total;
 		const float rowH = ImGui::GetTextLineHeightWithSpacing();
@@ -1718,13 +1733,18 @@ void ReplayAiWindow::DrawAmountCard()
 			char buf[300];
 			sprintf_s(buf, L("%d replays in all, against %d characters.").c_str(), total, (int)rows.size());
 			ImGui::TextUnformatted(buf);
-			if (thin > 0)
+			ImGui::PushTextWrapPos(0);
+			if (thinChosen > 0)
 			{
-				sprintf_s(buf, L("%d matchups stay under %d replays (the player has no more of them): against those the bot also borrows from its other matchups.").c_str(), thin, kMatchupOnlyMin);
-				ImGui::PushTextWrapPos(0);
+				sprintf_s(buf, L("%d matchups stay under %d replays with the count chosen above: against those the bot also borrows from its other matchups.").c_str(), thinChosen, kMatchupOnlyMin);
 				ImGui::TextColored(Warn(), "%s", buf);
-				ImGui::PopTextWrapPos();
 			}
+			if (thinNoMore > 0)
+			{
+				sprintf_s(buf, L("%d matchups stay under %d replays (the player has no more of them): against those the bot also borrows from its other matchups.").c_str(), thinNoMore, kMatchupOnlyMin);
+				ImGui::TextColored(Warn(), "%s", buf);
+			}
+			ImGui::PopTextWrapPos();
 		}
 		ImGui::Dummy(ImVec2(0, 2));
 	}
@@ -1800,7 +1820,9 @@ void ReplayAiWindow::DrawAmountCard()
 
 	// How many replays the choices above leave, counted from the player's own list before
 	// anything is built.
-	if (m_limitDates || m_winsOnly)
+	const bool filtered = m_limitDates || m_winsOnly;
+	int filteredLeft = -1;   // what the dates / wins-only leave, once counted
+	if (filtered)
 	{
 		ReplayBrowser::LoadMatchList(m_steamId, m_character, m_opponent);
 		const ReplayBrowser::MatchList list = ReplayBrowser::GetMatchList(m_steamId, m_character, m_opponent);
@@ -1818,6 +1840,7 @@ void ReplayAiWindow::DrawAmountCard()
 		else
 		{
 			const int n = list.Count(from, to, m_winsOnly);
+			filteredLeft = n;
 			char text[400];
 			// Thresholds from the scorecards of one player's bot cut to 25..720 replays (the Ghost Bots development notes,
 			// "How many replays", 2026-11-16): 77 / 78 / 80 / 83 / 84 / 86 of 100.
@@ -1842,6 +1865,31 @@ void ReplayAiWindow::DrawAmountCard()
 				ImGui::TextColored(Muted(), "%s", L("Replays this bot already has from outside these filters stay in it: make a separate bot for a different era.").c_str());
 		}
 		ImGui::PopTextWrapPos();
+	}
+
+	// How many the bot ends up with, whatever limits it: the warnings above count what the
+	// database has, so a low count picked on the slider had none (Ð 2026-12-21). Thresholds
+	// as there (scorecards of one player's bot cut to 25..720 replays, 2026-11-16).
+	if (!every && !counting)
+	{
+		const int cap = filtered ? filteredLeft : left;   // -1 still counting / unknown
+		const bool fewerChosen = cap > 0 && m_count < cap;
+		const int botReplays = already + m_count;
+		// With filters on and nothing left out by the slider, the count above already said it.
+		if (botReplays < 200 && (fewerChosen || (!filtered && cap > 0)))
+		{
+			char text[400];
+			if (botReplays < 50)
+				sprintf_s(text, L("The bot will learn from %d replays: it will repeat itself a lot. In our tests a bot made from 25 replays scored 77/100 for playing like the player, from 200 83/100, from 700 86/100.").c_str(), botReplays);
+			else
+				sprintf_s(text, L("The bot will learn from %d replays: enough for a bot, but 200 or more play noticeably closer to the player (in our tests 100 replays scored 80/100, 200: 83/100, 700: 86/100).").c_str(), botReplays);
+			std::string line = text;
+			line += " ";
+			line += fewerChosen ? L("The player has more: move the slider up for a closer bot.") : L("The player has no more of them.");
+			ImGui::PushTextWrapPos(0);
+			ImGui::TextColored(botReplays < 50 ? Bad() : Warn(), "%s", line.c_str());
+			ImGui::PopTextWrapPos();
+		}
 	}
 
 	// The whole job, not only the recording: the bot is trained, tested and scored after it
@@ -1937,7 +1985,11 @@ bool ReplayAiWindow::JobCardFloats() const
 	const BotPipeline::Status live = BotPipeline::GetStatus();
 	if (live.active)
 	{
-		const bool gameNeeded = live.step == BotPipeline::Step_Record || live.step == BotPipeline::Step_Test;
+		// The game is playing replays for the job: every other window is dropped then
+		// (WindowManager), so a hidden card would leave nothing on screen and no way back to it
+		// or to Stop. Not only Record and Test: Routes and Edges play replays too, and a card
+		// hidden there locked the user out until the bot was done (Kam 2026-12-21).
+		const bool gameNeeded = live.step == BotPipeline::Step_Record || live.step == BotPipeline::Step_Test || BotBuilder::Busy();
 		return gameNeeded || m_jobHiddenFor != live.startedMs;
 	}
 	if (BotBuilder::Busy())
@@ -2792,7 +2844,7 @@ void ReplayAiWindow::DrawBotCard(int i)
 			// The score: click for the scorecard.
 			char badgeText[32];
 			if (b.score >= 0)
-				sprintf_s(badgeText, "%.0f%%", b.score);
+				_snprintf_s(badgeText, _TRUNCATE, "%.0f%%", b.score);
 			else
 				strcpy_s(badgeText, L("Not tested").c_str());
 			const float badgeH = ImGui::GetFrameHeight();
@@ -3048,7 +3100,16 @@ void ReplayAiWindow::DrawBotMenuItems(int i)
 		request.title = L("Export this bot");
 		request.filters.push_back({ L("Ghost Bot") + " (*.bbcfbot)", "*.bbcfbot" });
 		request.defaultExtension = "bbcfbot";
-		request.initialPath = b.name + " " + CharName(b.character) + ".bbcfbot";
+		// The name is the player's Steam name: a character Windows forbids in a file name
+		// (: ? | * " < > / \) made the save window fail without ever showing (GuillotineD
+		// 2026-12-21), and a slash read as a folder.
+		std::string fileName = b.name + " " + CharName(b.character);
+		for (char& c : fileName)
+			if (strchr("<>:\"/\\|?*", c) || static_cast<unsigned char>(c) < 32)
+				c = '_';
+		while (!fileName.empty() && (fileName.back() == '.' || fileName.back() == ' '))
+			fileName.pop_back();
+		request.initialPath = (fileName.empty() ? std::string("Ghost Bot") : fileName) + ".bbcfbot";
 		request.contextId = i;
 		NativeFileDialog::Open("ReplayAiExport", request);
 	}
@@ -3523,7 +3584,7 @@ void ReplayAiWindow::DrawBotPaletteModal()
 			if (ImGui::IsItemHovered())
 				ImGui::SetTooltip("%s", (L("Recommended.") + " " + L("Each match the bot picks one of the colours the player used, as often as they used it. Pictured in the one they used most.")).c_str());
 		}
-		for (int k = 0; k < NativePalettes::kColorCount; ++k)
+		for (int k = 0; k < NativePalettes::ColorCount(); ++k)
 		{
 			char id[16];
 			sprintf_s(id, "##col%d", k);
@@ -3766,28 +3827,117 @@ void ReplayAiWindow::DrawTrainConsent()
 	const float em = LabUi::Em();
 	ImGui::SetNextWindowSize(ImVec2(640.0f * em, 0), ImGuiCond_Always);
 	const ImVec2 centre = ImGui::GetIO().DisplaySize;
-	ImGui::SetNextWindowPos(ImVec2(centre.x * 0.5f, centre.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+	// Always from the menu: its height changes with the tools' state while it is open
+	// (a download finishing), and a window placed once stayed high on screen.
+	ImGui::SetNextWindowPos(ImVec2(centre.x * 0.5f, centre.y * 0.5f), m_trainAskToolsOnly ? ImGuiCond_Always : ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
 	ImGui::SetNextWindowBgAlpha(1.0f);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * em, 14.0f * em));
 	ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10.0f * em);
 	ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
-	const bool trainOpen = ImGui::BeginPopupModal((L("Train this bot") + "###ReplayAiTrainAsk").c_str(), nullptr,
+	const std::string askTitle = m_trainAskToolsOnly ? L("Training tools") : L("Train this bot");
+	const bool trainOpen = ImGui::BeginPopupModal((askTitle + "###ReplayAiTrainAsk").c_str(), nullptr,
 		ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar);
 	ImGui::PopStyleVar(3);
 	if (!trainOpen)
 		return;
-	DialogTitle(LabUi::Icon_Download, L("Train this bot"), Accent());
 	auto bullet = [](const std::string& text) {
 		ImGui::Bullet();
 		ImGui::SameLine();
 		ImGui::TextWrapped("%s", text.c_str());
 	};
-	ImGui::TextWrapped("%s", L("Training teaches the bot a small network from its recordings, so it plays closer to the player. It needs tools the mod does not include. If you continue, the mod downloads them for you:").c_str());
+	const BotTrainer::Status tools = BotTrainer::GetStatus();
+	// From the page's "..." menu: the same window says where the tools stand. Installed,
+	// being downloaded or removed: what they are and Remove / Cancel. Not installed: the
+	// download below, with why the last try failed if it did.
+	if (m_trainAskToolsOnly && (tools.installed || tools.phase != BotTrainer::Phase_Idle))
+	{
+		static bool s_confirmRemove = false;
+		const bool installing = tools.phase == BotTrainer::Phase_Installing;
+		const bool removing = tools.phase == BotTrainer::Phase_Removing;
+		DialogTitle(installing ? LabUi::Icon_Download : LabUi::Icon_Bot, askTitle, Accent());
+		ImGui::PushTextWrapPos(0);
+		if (installing || removing)
+		{
+			ImGui::TextUnformatted((installing ? L("Downloading the training tools...") : L("Removing the training tools...")).c_str());
+			if (installing)
+			{
+				char overlay[32];
+				sprintf_s(overlay, "%d%%", (int)(tools.progress * 100));
+				Seasonal::ProgressBar(tools.progress, ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.2f), overlay);
+				ImGui::TextColored(Muted(), "%s", tools.message.c_str());
+				ImGui::TextColored(Muted(), "%s", L("You can close this and keep playing: the download carries on, and a bot waiting for the tools carries on by itself once they are in.").c_str());
+			}
+		}
+		else
+		{
+			ImGui::TextColored(Good(), "%s", (tools.gpuBuild ? L("Installed and ready: the version for NVIDIA graphics cards.")
+				: L("Installed and ready: the processor-only version.")).c_str());
+			ImGui::Dummy(ImVec2(0, 4));
+			bullet(L("Where: BBCF_IM\\ReplayAI\\Trainer, in the game's folder. Nothing is installed in Windows."));
+			bullet(L("The game does not load them: training runs as a separate hidden program that closes with the game."));
+			bullet(L("Only training needs them. Playing, exporting and importing bots never does."));
+			bullet(L("Removing them frees the disk space. Trained bots keep working; training again downloads them again."));
+			if (tools.phase != BotTrainer::Phase_Idle)
+				ImGui::TextColored(Muted(), "%s", L("They are in use right now: they can be removed once the training is done.").c_str());
+		}
+		ImGui::PopTextWrapPos();
+		ImGui::Dummy(ImVec2(0, 6));
+		if (installing)
+		{
+			if (BigButton(L("Cancel the download").c_str(), Bad(), 220))
+				BotTrainer::Cancel();
+			ImGui::SameLine();
+		}
+		else if (!removing)
+		{
+			const bool idle = tools.phase == BotTrainer::Phase_Idle;
+			if (!s_confirmRemove)
+			{
+				if (!idle)
+					ImGui::BeginDisabled();
+				if (BigButton(L("Remove them").c_str(), Bad(), 160))
+					s_confirmRemove = true;
+				if (!idle)
+					ImGui::EndDisabled();
+			}
+			else
+			{
+				if (BigButton(L("Yes, remove").c_str(), Bad(), 160))
+				{
+					BotTrainer::Remove();
+					s_confirmRemove = false;
+				}
+				ImGui::SameLine();
+				if (BigButton(L("Keep them").c_str(), ImGui::GetStyleColorVec4(ImGuiCol_Button), 120))
+					s_confirmRemove = false;
+			}
+			ImGui::SameLine();
+		}
+		if (BigButton(L("Close").c_str(), ImGui::GetStyleColorVec4(ImGuiCol_Button), 120))
+		{
+			s_confirmRemove = false;
+			m_trainAskToolsOnly = false;
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndPopup();
+		return;
+	}
+	DialogTitle(LabUi::Icon_Download, askTitle, Accent());
+	if (m_trainAskToolsOnly)
+	{
+		ImGui::TextColored(Muted(), "%s", L("Not installed.").c_str());
+		if (!tools.error.empty())
+			ImGui::TextColored(Bad(), "%s", (L("The last download did not finish: ") + tools.error).c_str());
+	}
+	// From the menu it is a status window, not a question before a bot's training.
+	ImGui::TextWrapped("%s", (m_trainAskToolsOnly ? L("Training teaches a bot a small network from its recordings, so it plays closer to the player. It needs tools the mod does not include; Download gets them:")
+		: L("Training teaches the bot a small network from its recordings, so it plays closer to the player. It needs tools the mod does not include. If you continue, the mod downloads them for you:")).c_str());
 	ImGui::Dummy(ImVec2(0, 4));
 	bullet(L("What: Python (from python.org) and the PyTorch library (from pytorch.org)."));
 	bullet(L("Where: only into the mod's folder BBCF_IM\\ReplayAI\\Trainer. Nothing is installed in Windows and no system setting is changed."));
 	bullet(L("The game does not load them: training runs as a separate hidden program that closes with the game."));
-	bullet(L("Removing them: the \"Remove training tools\" button here, or delete that folder. Trained bots keep working."));
+	if (!m_trainAskToolsOnly)
+		bullet(L("Removing them: \"Training tools...\" in the Ghost Bots page's \"...\" menu, or delete that folder. Trained bots keep working."));
 	bullet(L("Only training needs them. Playing, exporting and importing bots never does."));
 	ImGui::Dummy(ImVec2(0, 6));
 	const bool nvidia = BotTrainer::HasNvidiaCard();
@@ -3821,8 +3971,10 @@ void ReplayAiWindow::DrawTrainConsent()
 	ImGui::Dummy(ImVec2(0, 6));
 	if (freeMb < needMb)
 		ImGui::BeginDisabled();
-	if (BigButton(L("Download and train").c_str(), Good(), 220))
+	if (BigButton((m_trainAskToolsOnly ? L("Download") : L("Download and train")).c_str(), Good(), 220))
 	{
+		// From the menu, the window stays up and shows the download; otherwise it closes.
+		const bool keepOpen = m_trainAskToolsOnly;
 		const BotRuntime::Status rt = BotRuntime::GetStatus();
 		if (BotRuntime::Active() && rt.steamId == m_trainAskSteam && rt.character == m_trainAskCharacter)
 			BotRuntime::Stop();
@@ -3830,13 +3982,17 @@ void ReplayAiWindow::DrawTrainConsent()
 			BotTrainer::Install(m_trainGpu);   // the bot's steps carry on by themselves once the tools are in
 		else
 			BotTrainer::Install(m_trainGpu, m_trainAskSteam, m_trainAskCharacter);
-		ImGui::CloseCurrentPopup();
+		if (!keepOpen)
+			ImGui::CloseCurrentPopup();
 	}
 	if (freeMb < needMb)
 		ImGui::EndDisabled();
 	ImGui::SameLine();
-	if (BigButton(L("Not now").c_str(), ImGui::GetStyleColorVec4(ImGuiCol_Button), 120))
+	if (BigButton((m_trainAskToolsOnly ? L("Close") : L("Not now")).c_str(), ImGui::GetStyleColorVec4(ImGuiCol_Button), 120))
+	{
+		m_trainAskToolsOnly = false;
 		ImGui::CloseCurrentPopup();
+	}
 	ImGui::EndPopup();
 }
 

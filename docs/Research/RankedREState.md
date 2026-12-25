@@ -15,7 +15,7 @@ For full history and reasoning:
 
 Maintenance Rule
 
-This file must always reflect latest confirmed truth. Agents must update it after verified ranked findings and must not keep obsolete hypotheses as active state.
+This file must always reflect latest confirmed truth. Whoever works on it must update it after verified ranked findings and must not keep obsolete hypotheses as active state.
 
 Game Install Location
 

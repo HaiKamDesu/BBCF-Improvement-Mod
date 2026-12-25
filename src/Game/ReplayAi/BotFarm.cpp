@@ -19,14 +19,20 @@ namespace
 	constexpr int kMaxJobs = 8192;
 	constexpr uint32_t kMagic = 0x4D524146;   // "FARM"
 	constexpr ULONGLONG kLaunchGapMs = 4000;      // between two worker launches
-	constexpr ULONGLONG kAttachTimeoutMs = 25000; // from launch to the copy saying it exists
-	constexpr ULONGLONG kBootTimeoutMs = 120000;  // from launch to the first heartbeat of a running game
-	constexpr ULONGLONG kSilenceTimeoutMs = 30000; // no frame for this long = frozen
+	// A copy that is gone is seen at once (PidAlive); these limits are only for a copy that is
+	// still there and silent. A slow PC (few cores, every copy loading at once, a busy disk, an
+	// antivirus scan of each new copy) is only slow: a copy killed for it loses its replay and
+	// boots again, which makes the build slower still, and a replay that took two copies down
+	// is dropped. Kam 2026-12-24 (Vega's "It stopped before the end"): give up on critical
+	// evidence only, with limits far above a slow PC's worst pause.
+	constexpr ULONGLONG kAttachTimeoutMs = 60000;  // from launch to the copy saying it exists (was 25 s)
+	constexpr ULONGLONG kBootTimeoutMs = 300000;   // from launch to the first heartbeat of a running game (was 2 min)
+	constexpr ULONGLONG kSilenceTimeoutMs = 180000; // no frame for this long = frozen (was 30 s)
 	// Until a copy has recorded its first replay it is still loading (the title skip, the theater,
-	// its first battle), with every other copy loading beside it: a frame can take far longer than
-	// 30 s then, and a copy killed there starts its whole boot again (2026-11-20: 17 restarts in a
+	// its first battle), with every other copy loading beside it: a frame can take far longer
+	// then, and a copy killed there starts its whole boot again (2026-11-20: 17 restarts in a
 	// build's first 4 minutes, none of them a real hang).
-	constexpr ULONGLONG kStartSilenceTimeoutMs = 120000;
+	constexpr ULONGLONG kStartSilenceTimeoutMs = 300000;   // (was 2 min)
 	constexpr int kMaxRestarts = 6;               // per worker; after that it is left out
 
 	enum JobState : LONG { Job_Free = 0, Job_Ready, Job_Claimed, Job_Done };
@@ -101,6 +107,7 @@ namespace
 	};
 	WorkerProc g_procs[kMaxWorkers + 1];
 	ULONGLONG g_lastLaunchMs = 0;
+	bool g_holdLaunches = false;   // HoldLaunches
 	std::wstring g_mappingName;
 
 	// ---- the number of copies, tuned while the build runs (main copy) ---------------------
@@ -632,6 +639,7 @@ bool Create(uint64_t steamId, int character, int replayTarget, int workers, int 
 		g_procs[k].wanted = k >= 1 && k <= workers;
 	}
 	g_lastLaunchMs = 0;
+	g_holdLaunches = false;
 	g_tune = Tuner();
 	if (maxWorkers > 0)
 	{
@@ -700,6 +708,8 @@ void Supervise()
 		{
 			// One at a time: copies that create their graphics device in the same second
 			// have frozen inside the display driver.
+			if (g_holdLaunches)
+				continue;
 			if (!g_lastLaunchMs || GetTickCount64() >= g_lastLaunchMs + kLaunchGapMs)
 				Launch(k);
 			continue;
@@ -720,6 +730,13 @@ void Supervise()
 			Retire(k, "stopped answering");
 	}
 	Tune();
+}
+
+void HoldLaunches(bool hold)
+{
+	if (g_holdLaunches != hold)
+		LOG(1, "[BotFarm] new copies %s\n", hold ? "held until this copy's first replay has loaded" : "may start");
+	g_holdLaunches = hold;
 }
 
 void Stop(StopReason reason)

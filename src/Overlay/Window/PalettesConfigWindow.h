@@ -75,6 +75,8 @@ private:
 	// Mirrors AllowPaletteDownloads: -1 unset, 0 deny, 1 allow. Stays -1 until
 	// the user actually touches the checkbox so an untouched Save keeps "unset".
 	int m_draftAllowDownloads = -1;
+	// Draft PaletteSlotCount (24, 48 or 100). Read at boot, so saving a change restarts the game.
+	int m_draftSlotCount = 24;
 	ImGuiTextFilter m_filter;
 
 	// Pending .hpl / character-less PNG imports waiting for the user to pick a character
@@ -108,6 +110,9 @@ private:
 
 	// The block list manager.
 	void DrawBlockedModal();
+	// Footer row: the PaletteSlotCount picker. True when the draft differs from settings.ini.
+	bool DrawSlotCountRow();
+	static int SavedSlotCount();
 	bool m_openBlocked = false;
 	void DrawBlockLookup();
 	char m_blockLookup[256] = {};   // name, past name, SteamID64 or Steam profile link

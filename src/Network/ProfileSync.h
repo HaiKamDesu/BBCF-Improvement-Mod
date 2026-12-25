@@ -119,4 +119,31 @@ namespace ProfileSync
 	void AnswerRollback(int backup);
 	// Localized name of a counter ("ranked matches").
 	std::string RollbackCounterName(int counter);
+
+	// ---- Unconfirmed match results (used by src/Network/ResultUpload.cpp) ----
+	//
+	// A snapshot of the profile that holds a result the server has not confirmed yet is kept
+	// in BBCF_IM\ProfileBackup\pending_<steamid>.dat until it is confirmed, so quitting, a
+	// crash or a dead profile server cannot lose it. Same encryption as the backup (only
+	// opens for the account that wrote it) plus a header, and a serial mirrored in the
+	// registry (per account and per install) so an older copy put back is refused and a
+	// deleted one is noticed. The next network entry compares it with what the server sent
+	// (see ResultRecovery in ProfileSync.cpp).
+
+	// The own profile buffer holds the player's real profile: downloaded from the server,
+	// restored from the backup, or created on purpose. False for a default or reset blob.
+	bool OwnProfileIsReal();
+	// Ranked matches played, summed over every character (only ever grows).
+	uint64_t RankedMatchCount(const uint8_t* blob);
+	// Ranked + player + other online matches, summed over every character.
+	uint64_t MatchCount(const uint8_t* blob);
+
+	// Writer-thread side (blocking file I/O). Writes the file, then the registry serial.
+	bool WritePendingResult(const uint8_t* sealed, uint64_t gen, bool ranked);
+	// Registry serial first, then the file, so a crash in between never looks like a
+	// deleted file.
+	void DeletePendingResult(const char* why);
+	// A snapshot the server confirmed: becomes the backup (and finishes a restore the
+	// player chose). Blocking; any thread. The async replacement of OnProfileUploadConfirmed.
+	void OnProfileUploadConfirmedSnapshot(const uint8_t* sealed);
 }

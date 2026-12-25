@@ -163,7 +163,7 @@ namespace
 	{
 		if (std::fabs(db) < 0.05f) return "0 dB";
 		char text[24];
-		sprintf_s(text, "%+.1f dB", db);
+		_snprintf_s(text, _TRUNCATE, "%+.1f dB", db);
 		return text;
 	}
 

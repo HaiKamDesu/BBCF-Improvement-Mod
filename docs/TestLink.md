@@ -14,7 +14,7 @@ Built 2026-12-14 for music sharing; meant to be reused for any feature that talk
 | The link | `src/Network/TestLink.*` | Reads `BBCF_IM\testlink.ini`. Replaces Steam P2P for test peers inside `SteamNetworkingWrapper` (send, available, read, session state, any channel) with UDP on 127.0.0.1, adding latency, jitter, loss (a lost packet arrives a round trip late, like Steam's reliable resend) and a bandwidth cap. Gives each copy a fake Steam ID, a seat and a "decides" flag. |
 | The room | features ask `TestLink` first | `TestLink::Peers()`, `ThisSeat()`, `Decides()`. Music sharing (`MusicShare.cpp`: `Online`, `IsMatchPlayer`, `Deciding`, `ThisSideSpectates`) does; a new feature does the same. The game itself does not go online. |
 | Commands | `TestLink::RegisterCommand` | A script writes `<command> <args>` lines to an instance's `BBCF_IM\testlink_cmd.txt`; the mod runs and deletes it (logged `[TestLink] command:`). Registered now: `jukebox.play <cd key>`, `jukebox.stop`, `share.forget`. |
-| Driving | bbcf-agentctl, `BBCF_INSTANCE=A` | Targets that instance only: its folder, its process, its automation memory (`Local\BBCF_IM_Automation_A`). E.g. `BBCF_INSTANCE=A bbcfctl run boot main-menu -keep`. |
+| Driving | bbcfctl, `BBCF_INSTANCE=A` | Targets that instance only: its folder, its process, its automation memory (`Local\BBCF_IM_Automation_A`). E.g. `BBCF_INSTANCE=A bbcfctl run boot main-menu -keep`. |
 | Measuring | `tools/testlink/audiosync.cpp` | Samples both processes' audio level every 5 ms and cross-correlates the two curves: `lag_ms` (B minus A) is what is heard, not what the logs claim. Build with the x86 VS prompt: `cl /EHsc /std:c++17 audiosync.cpp`. |
 | A ready-made test | `tools/testlink/music_sync_test.sh` | A plays a CD, B listens along; prints the measured lag and both sides' logs. |
 
@@ -32,6 +32,7 @@ LatencyMs=40    ; one way, added to everything it sends
 JitterMs=0
 LossPct=0
 RateKBps=0      ; 0 = no limit
+HideQueue=0     ; 1 = the queue to a peer reads 0, like Steam toward a slow player (bytes wait in the link)
 Peer=2|B|27812|1   ; id|name|port|seat, one line per peer
 ```
 
@@ -69,7 +70,7 @@ window `jukebox.importmode add|replace`, `jukebox.importchoice <playlist|replace
 are listed in docs/JukeboxRedesign.md ("CD pictures"). The overlay without focus (`src/Overlay/TestUi.*`): `ui.menu <page>`,
 `ui.jukebox`, `ui.close`, `ui.move x y`, `ui.click x y [r]`, `ui.release`, `ui.shot <path.bmp>`
 (the game's own frame with the overlay, so another window on top does not matter),
-`ui.dbprofile <steamid64>` (the replay database profile of an account, as the Steam user menu
+`pal.sendcs <side> <colour>` (with PaletteSlotCount 48/100: calls the game's Room_SendCharSelect through the mod's hook, as an online confirm would; offline it sends nothing, and the next teleported match uses the pick), `ui.dbprofile <steamid64>` (the replay database profile of an account, as the Steam user menu
 opens it; with `BBCF_IM\replaydb_v2.txt` naming a local server).
 
 Training (12-18, `TrainingTestCommands` in `UnlimitedPlaybackManager.cpp`): `dev.input <side>
@@ -82,6 +83,16 @@ every throw). How the throw-tech trigger was tested: docs/Research/TriggerTiming
 Listening party (12-15): `jukebox.add <path>` (a song only that copy has; its key is logged),
 `share.suggest <cd key>`, `share.accept [next]` / `share.decline` (the newest request),
 `share.role <test id> dj|none`, `jukebox.pause 0|1`; overlay: `ui.dclick x y`, `ui.party`.
+
+Links (12-22): `link.set <latency ms> <rate KB/s> [jitter ms] [loss %]` changes that copy's
+sending link live (no reboot). `tools/testlink/music_fastsync_test.sh start|join|match <rate>
+<latency> <key>` measures the listener's first sound of a song it does not have (fast sync,
+docs/JukeboxRedesign.md).
+
+Playlists (12-23): `jukebox.atend <playlist> loop|repeatlast` (what it does after its last song),
+`jukebox.playsfor <ost key> <key>|<key>` (a playlist "Plays for (test)" standing in for that game
+song; the ost key alone takes it off). A copy alone (no peers) has no TestLink, so no commands:
+for an "offline" test give it a peer that never runs (`Peer=9|Z|27899|1`).
 
 `tools/testlink/music_match_test.sh "<key>|<key>"` teleports both copies into a versus match and
 measures a playlist there. `tools/testlink/music_opener_test.sh` teleports both at once while
@@ -196,6 +207,17 @@ own (screens, jingles, astrals, Bang's themes) applied to the listener's game (o
 Modded files: owner or listener with a different file of a game song -> the owner's version is
 decoded and streamed (test: replace a copy's hard-linked BGM file by a copy of another song;
 never edit the linked file itself, it is the real install's).
+
+Mod handshake test room (2026-12-24): the mod's own room discovery (announce / acknowledge, the
+"No mod" / version column) runs between the copies over channel 0. `room.join` builds a room table
+from the copy and its Peer lines (same slot order on every copy, seats from the ini, one match) and
+calls the real JoinRoom; `room.status` logs what this copy knows of each member (`[TestRoom]
+status:`), `room.matchstart` runs the match-init re-announce, `room.sendmatch` sends a mod packet to
+the match's mod users. `room.blackout <ms> [out|in|both] [silent]` drops this copy's channel-0
+messages for a while; the session reads as connecting meanwhile, or as up with `silent`. A Peer
+that is not running (C) stands in for a vanilla player who never answers. Scripted scenarios used
+for the "friend sees me as No mod" fix: one-way and both-way blackouts around the join, then
+status / sendmatch / matchstart.
 
 ## Limits
 

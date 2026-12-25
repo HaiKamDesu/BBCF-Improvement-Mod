@@ -7,6 +7,7 @@
 #include "Core/Localization.h"
 #include "Overlay/NotificationBar/NotificationBar.h"
 #include "Network/ProfileSync.h"
+#include "Network/ResultUpload.h"
 #include <atomic>
 
 #include <Windows.h>
@@ -20,6 +21,8 @@
 // DCodeBug9GhidraReport.txt; full narrative in docs/Research/DCodeNetworkStallBug.md.
 namespace
 {
+	// Defined with the upload watch further down; the sign-in recovery notice needs it.
+	extern int g_uploadConsecutiveFailures;
 	// Network user data singleton. Same RVA as RankedProgressWindow.cpp's kNetworkUserDataRva
 	// (returned by 004A0FE0, Ghidra VA of the backing global is 00CAD0C0).
 	constexpr uintptr_t kNetworkUserDataRva = 0x008AD0C0;
@@ -266,6 +269,12 @@ namespace
 	int g_sessionRestores = 0;
 	uint32_t g_lastDefenceHash = 0;
 	ULONGLONG g_sessionRejectedAtMs = 0; // last tus/read or tus/write refused with param.status 3
+	ULONGLONG g_lastSignInOkMs = 0;      // last time a (re-)login was seen landing
+	// A forced re-login that failed is tried again at 30 / 60 / 120 s (inside the same
+	// 6-per-10-min budget) while results wait or the outage lasts.
+	ULONGLONG g_signInRetryAtMs = 0;
+	int g_signInRetries = 0;
+	bool g_forcedLoginPending = false;
 	ULONGLONG g_sessionOutageStartMs = 0; // first status-3 of the current outage; 0 once a transfer succeeds again
 	bool g_sessionOutageWarned = false;
 	unsigned g_rejectionHolds = 0;
@@ -337,10 +346,27 @@ namespace
 		bool holdingForRelogin = false;
 		ULONGLONG holdSinceMs = 0;
 		int releases = 0;            // re-fetches issued by the hold
+		// Set when the hold releases the slot; cleared once the re-fetch is on the worker
+		// again (state 2) or after kRefetchWorkerWaitMs. See DCodeFetchNeedsWorker.
+		ULONGLONG refetchSinceMs = 0;
 		ULONGLONG firstReleaseMs = 0;
 	};
 
 	SlotTrack g_slotTracks[kRoomSlotCountMax];
+	constexpr ULONGLONG kRefetchWorkerWaitMs = 2000;
+	constexpr ULONGLONG kHoldWorkerWaitMs = 10000; // the hold itself gives up after 8 s
+
+	// TEST ONLY (BBCF_IM\test_dcode_upload_race.flag, once per launch, in network mode):
+	// corrupts the session token, arms row 5 with our own profile (a real tus/read on
+	// the real fetch tick) so the server refuses it with status 3 and the rejection hold
+	// starts, and asks for a result-upload snapshot the moment the hold starts. Without
+	// the worker gate the upload takes the worker during the hold and the slot is wiped
+	// (fetch state 2 -> 6); with it the slot re-fetches after the re-login (2 -> 3) and the
+	// upload goes after it.
+	constexpr int kRaceTestSlot = 5;
+	bool g_raceTestDone = false;
+	bool g_raceTestArmed = false;
+	bool g_raceTestSnapshotTaken = false;
 
 	// ---- Persistent incident sink ----
 	// DEBUG.txt is recreated on every game launch, so anything the user doesn't
@@ -398,9 +424,12 @@ namespace
 		}
 		SYSTEMTIME st;
 		GetLocalTime(&st);
+		// The install folder is the user's: a path past MAX_PATH skips the copy (CopyFileW could
+		// not make it anyway) instead of ending the process in swprintf_s.
 		wchar_t path[MAX_PATH];
-		swprintf_s(path, L"%s\\BBCF_IM\\DEBUG_DCodeIncident_%04u%02u%02u_%02u%02u%02u_slot%d.txt",
-			GetGameDirectoryW().c_str(), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, slot);
+		if (_snwprintf_s(path, _TRUNCATE, L"%s\\BBCF_IM\\DEBUG_DCodeIncident_%04u%02u%02u_%02u%02u%02u_slot%d.txt",
+				GetGameDirectoryW().c_str(), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, slot) < 0)
+			return;
 		if (CopyFileW(GamePathW(L"BBCF_IM\\DEBUG.txt").c_str(), path, FALSE))
 		{
 			++g_debugSnapshotsThisSession;
@@ -463,8 +492,9 @@ namespace
 	{
 		const ULONGLONG tick = GetTickCount64();
 		wchar_t path[MAX_PATH];
-		swprintf_s(path, L"%s\\BBCF_IM\\DCodeBlobFail_slot%d_tick%llu.bin",
-			GetGameDirectoryW().c_str(), slot, tick);
+		if (_snwprintf_s(path, _TRUNCATE, L"%s\\BBCF_IM\\DCodeBlobFail_slot%d_tick%llu.bin",
+				GetGameDirectoryW().c_str(), slot, tick) < 0)
+			return; // the install folder is too long for MAX_PATH
 		const HANDLE hFile = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
 			FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (hFile == INVALID_HANDLE_VALUE)
@@ -565,6 +595,7 @@ namespace
 	void ReArmAllSlots(uintptr_t moduleBase, const char* tag); // defined below
 
 	void TryForceRelogin(uintptr_t moduleBase, const char* reason); // defined below
+	uint8_t* UMSWorker(uintptr_t moduleBase); // defined below
 
 	// Set by RequestRelogin from any thread, consumed by the strategy ticker.
 	std::atomic<const char*> g_pendingReloginReason{ nullptr };
@@ -773,6 +804,7 @@ namespace
 			" login latch %u -> 0, tickerTicks=%u)\n",
 			reason, g_reloginsThisSession, g_reloginsInWindow, kMaxReloginsPerWindow,
 			kReloginWindowMs / 60000, latchBefore, g_strategyTicks);
+		g_forcedLoginPending = true;
 		startLogin(workMgr, nullptr);
 	}
 
@@ -840,6 +872,7 @@ namespace
 			{
 				memcpy(g_goodSessionSnapshot, client + kWebApiSessionOffset, kWebApiSessionMaxLen);
 				g_haveGoodSnapshot = true;
+				g_lastSignInOkMs = GetTickCount64();
 				IncidentPrintf("[WebApi] new session %08X held against the rejected one %08X\n",
 					current, g_poisonedSessionHash);
 			}
@@ -901,6 +934,84 @@ namespace
 		IncidentPrintf("[WebApi] TEST: DCodeForceSessionWedge corrupted the session token"
 			" (first byte '%c' -> '%c'); the server should now reject every request\n",
 			before, session[0]);
+	}
+
+	typedef void* (__cdecl* RaceNetManagerFn)();
+	typedef void* (__thiscall* RaceBlockInitFn)(uint8_t* block);
+	typedef void (__thiscall* RaceCopyOwnIdFn)(void* netManager, uint8_t* block);
+	typedef int32_t (__thiscall* RaceLoaderArmFn)(uint8_t* row, uint8_t* idBlock, int32_t kind);
+
+	void ArmRaceTestSlot(uintptr_t moduleBase, uint8_t* row)
+	{
+		alignas(16) uint8_t block[0x100] = {};
+		reinterpret_cast<RaceBlockInitFn>(moduleBase + 0x00007940)(block);          // 0x00407940
+		reinterpret_cast<RaceCopyOwnIdFn>(moduleBase + 0x0009A470)(
+			reinterpret_cast<RaceNetManagerFn>(moduleBase + 0x0009A400)(), block);   // 0x0049A470 / 0x0049A400
+		reinterpret_cast<RaceLoaderArmFn>(moduleBase + 0x000A26A0)(row, block, 1);  // Loader_Arm
+	}
+
+	bool g_raceTestRearmed = false;
+
+	void MaybeStartRaceTest(uintptr_t moduleBase)
+	{
+		// Outside a room no screen re-arms a released slot, so the test does what the
+		// D-Code display (0x0049D560) does every frame: arm it again once it is idle.
+		if (g_raceTestArmed && !g_raceTestRearmed && g_slotTracks[kRaceTestSlot].refetchSinceMs != 0)
+		{
+			uint8_t* const row = reinterpret_cast<uint8_t*>(moduleBase + kNetworkUserDataRva + kRoomRowBaseOffset +
+				kRaceTestSlot * kRoomRowStride);
+			uint8_t* const subObject = *reinterpret_cast<uint8_t* const*>(row + kRoomRowSubObjectPtrOffset);
+			if (subObject != nullptr && *reinterpret_cast<const int32_t*>(subObject + kSubObjectFetchStateOffset) == 0)
+			{
+				g_raceTestRearmed = true;
+				ArmRaceTestSlot(moduleBase, row);
+				IncidentPrintf("[DCodeTick] TEST: slot %d re-armed after the release (as the D-Code display would), state %d\n",
+					kRaceTestSlot, *reinterpret_cast<const int32_t*>(subObject + kSubObjectFetchStateOffset));
+			}
+		}
+		if (g_raceTestDone || g_successfulTransfers < 1 || !Settings::settingsIni.dcodeRetryOnRejection)
+		{
+			return;
+		}
+		static ULONGLONG lastCheckMs = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (now - lastCheckMs < 1000)
+		{
+			return;
+		}
+		lastCheckMs = now;
+		if (GetFileAttributesW(GamePathW(L"BBCF_IM\\test_dcode_upload_race.flag").c_str()) == INVALID_FILE_ATTRIBUTES)
+		{
+			return;
+		}
+		uint8_t* const worker = UMSWorker(moduleBase);
+		uint8_t* const client = const_cast<uint8_t*>(WebApiClient(moduleBase));
+		uint8_t* const row = reinterpret_cast<uint8_t*>(moduleBase + kNetworkUserDataRva + kRoomRowBaseOffset +
+			kRaceTestSlot * kRoomRowStride);
+		if (worker == nullptr || worker[0x1D] != 0 || client == nullptr || client[kWebApiSessionOffset] == 0 ||
+			IsBadReadPtr(row + kRoomRowSubObjectPtrOffset, sizeof(void*)))
+		{
+			return;
+		}
+		uint8_t* const subObject = *reinterpret_cast<uint8_t* const*>(row + kRoomRowSubObjectPtrOffset);
+		if (subObject == nullptr || IsBadReadPtr(subObject + kSubObjectFetchStateOffset, sizeof(int32_t)))
+		{
+			return;
+		}
+		const int32_t state = *reinterpret_cast<const int32_t*>(subObject + kSubObjectFetchStateOffset);
+		if (state == 1 || state == 2)
+		{
+			return;
+		}
+		g_raceTestDone = true;
+		g_raceTestArmed = true;
+		g_forcedSessionWedgeDone = true; // one corruption per launch, whichever switch asks
+		const uint8_t before = client[kWebApiSessionOffset];
+		client[kWebApiSessionOffset] = (before == 'X') ? 'Y' : 'X';
+		ArmRaceTestSlot(moduleBase, row);
+		const int32_t after = *reinterpret_cast<const int32_t*>(subObject + kSubObjectFetchStateOffset);
+		IncidentPrintf("[DCodeTick] TEST: test_dcode_upload_race.flag: token corrupted ('%c' -> 'X/Y'), slot %d armed with"
+			" our own profile (state %d -> %d)\n", before, kRaceTestSlot, state, after);
 	}
 
 	// "steamId=... sessionLen=... sessionHash=... language=... date=... platform=..."
@@ -1427,6 +1538,27 @@ namespace
 			default:  break;
 			}
 			IncidentPrintf("[WebApi] login state %d (%s), latch=%d\n", state, meaning, latch);
+			if (state == 1 || state == 4)
+			{
+				g_lastSignInOkMs = GetTickCount64();
+				g_forcedLoginPending = false;
+				g_signInRetries = 0;
+				g_signInRetryAtMs = 0;
+			}
+			else if ((state == 0xB || state == 2) && g_forcedLoginPending)
+			{
+				// The forced sign-in itself failed. Without this nothing tries again until the
+				// next refusal, and a session with no traffic never produces one.
+				g_forcedLoginPending = false;
+				static const ULONGLONG kDelays[] = { 30000, 60000, 120000 };
+				if (g_signInRetries < 3 && (g_sessionOutageStartMs != 0 || ResultUpload::HasUnconfirmed()))
+				{
+					g_signInRetryAtMs = GetTickCount64() + kDelays[g_signInRetries];
+					++g_signInRetries;
+					IncidentPrintf("[WebApi] the forced sign-in failed; trying again in %llu s (%d/3)\n",
+						kDelays[g_signInRetries - 1] / 1000, g_signInRetries);
+				}
+			}
 		}
 		else if (state != g_lastWorkMgrLoginState)
 		{
@@ -1645,7 +1777,18 @@ namespace
 				{
 					const unsigned seconds = static_cast<unsigned>((GetTickCount64() - g_sessionOutageStartMs + 500) / 1000);
 					char text[256];
-					snprintf(text, sizeof(text), L("The profile server dropped your sign-in for %u s. Signed back in automatically; nothing was lost.").c_str(), seconds);
+					// "Nothing was lost" only holds when no result upload failed during the outage;
+					// otherwise the last result is not on the server yet (Cuack, 12-20: closing the
+					// game then made the last matches "reset").
+					// With the async result upload the scheduler knows: a result still waiting is
+					// kept on this PC and goes up on its own.
+					const bool resultWaiting = ResultUpload::Installed()
+						? ResultUpload::HasUnconfirmed() : g_uploadConsecutiveFailures != 0;
+					snprintf(text, sizeof(text), (!resultWaiting
+						? L("The profile server dropped your sign-in for %u s. Signed back in automatically; nothing was lost.")
+						: ResultUpload::Installed()
+						? L("The profile server dropped your sign-in for %u s. Signed back in automatically; your last result is kept on this PC and is being sent now.")
+						: L("The profile server dropped your sign-in for %u s. Signed back in automatically, but your last result is not saved yet: it goes up with your next match.")).c_str(), seconds);
 					g_notificationBar->AddNotification("%s", text);
 				}
 				g_sessionOutageStartMs = 0;
@@ -1896,7 +2039,11 @@ namespace
 					g_uploadSuccesses, progress ? progress : "");
 			}
 			g_uploadConsecutiveFailures = 0;
-			ProfileSync::OnProfileUploadConfirmed();
+			// The async scheduler confirms its own jobs, with the exact snapshot it sent.
+			if (!ResultUpload::Installed())
+			{
+				ProfileSync::OnProfileUploadConfirmed();
+			}
 			return;
 		}
 
@@ -2095,6 +2242,17 @@ void NetworkStallDiagnostics::OnFetchTickEnter(void* rowPtr)
 	// re-submits (FUN_0041AB10 resets done/busy, the worker clears its latch),
 	// this time with the new session. The screen sees ~3 s of "loading" and
 	// then the real card. Only for status 3; anything else takes the game's path.
+	if (track.refetchSinceMs != 0 && ((state == 2 && !track.holdingForRelogin) ||
+		(now - track.refetchSinceMs) > kRefetchWorkerWaitMs))
+	{
+		if (state != 2)
+		{
+			IncidentPrintf("[DCodeTick] slot %d: re-fetch not back on the worker after %llums (state %d); the upload may go\n",
+				slot, now - track.refetchSinceMs, state);
+		}
+		track.refetchSinceMs = 0;
+	}
+
 	if (state == 2 && Settings::settingsIni.dcodeRetryOnRejection)
 	{
 		uint8_t* const worker = UMSWorker(moduleBase);
@@ -2118,6 +2276,12 @@ void NetworkStallDiagnostics::OnFetchTickEnter(void* rowPtr)
 				++g_rejectionHolds;
 				IncidentPrintf("[DCodeTick] slot %d: fetch refused (session rejected); holding it as pending until the re-login lands (hold #%u)\n",
 					slot, g_rejectionHolds);
+				if (g_raceTestArmed && slot == kRaceTestSlot && !g_raceTestSnapshotTaken)
+				{
+					g_raceTestSnapshotTaken = true;
+					IncidentPrintf("[DCodeTick] TEST: hold started on slot %d; asking for a result upload now\n", slot);
+					ResultUpload::RequestSnapshot("test: upload during a D-Code hold");
+				}
 			}
 			else
 			{
@@ -2130,8 +2294,12 @@ void NetworkStallDiagnostics::OnFetchTickEnter(void* rowPtr)
 			const bool loginLanded = g_haveGoodSnapshot && g_sessionDefenceUntilMs != 0 && now < g_sessionDefenceUntilMs;
 			const bool noLoginComing = g_sessionDefenceUntilMs == 0 || now >= g_sessionDefenceUntilMs;
 			const bool timedOut = (now - track.holdSinceMs) > 8000;
+			// No result upload can be on the worker here (it waits on DCodeFetchNeedsWorker),
+			// and the requests are serialized there and build their envelope from the current
+			// token when sent (0x00434750 -> 0x00432730), so the re-fetch goes first.
 			if (loginLanded || noLoginComing || timedOut)
 			{
+				track.refetchSinceMs = now;
 				if (worker != nullptr)
 				{
 					worker[0x1C] = 1; // leave the finished job looking finished
@@ -2331,6 +2499,11 @@ void NetworkStallDiagnostics::OnUpdate()
 		g_gameThreadId = GetCurrentThreadId();
 		InstallStrategyTickProbe(moduleBase);
 		SampleWorkMgrLoginState(moduleBase);
+		if (g_signInRetryAtMs != 0 && GetTickCount64() >= g_signInRetryAtMs)
+		{
+			g_signInRetryAtMs = 0;
+			NetworkStallDiagnostics::RequestRelogin("retrying a forced sign-in that failed");
+		}
 		// Also from here, not just the ticker. The ticker is
 		// AASTEAM_CNetworker::Update, and there is no guarantee it runs in every
 		// game context -- the 2026-09-20 run wedged during match load and the
@@ -2339,6 +2512,7 @@ void NetworkStallDiagnostics::OnUpdate()
 		// first wins; the function is idempotent.
 		DefendReloginSession(moduleBase);
 		MaybeForceSessionWedge(moduleBase);
+		MaybeStartRaceTest(moduleBase);
 		SampleWorkMgrState(moduleBase);
 
 		// --- Profile upload activity ---
@@ -2420,4 +2594,40 @@ void NetworkStallDiagnostics::OnUpdate()
 			}
 		}
 	}
+}
+
+bool NetworkStallDiagnostics::DCodeFetchNeedsWorker()
+{
+	const ULONGLONG now = GetTickCount64();
+	for (const SlotTrack& track : g_slotTracks)
+	{
+		// Time-bounded on both legs: the fetch tick stops running when the screen that pumps
+		// the rows closes, and a hold it can no longer release must not stop the upload.
+		if ((track.holdingForRelogin && (now - track.holdSinceMs) <= kHoldWorkerWaitMs) ||
+			(track.refetchSinceMs != 0 && (now - track.refetchSinceMs) <= kRefetchWorkerWaitMs))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+ULONGLONG NetworkStallDiagnostics::LastSessionRejectionMs()
+{
+	return g_sessionRejectedAtMs;
+}
+
+ULONGLONG NetworkStallDiagnostics::LastSignInOkMs()
+{
+	return g_lastSignInOkMs;
+}
+
+unsigned NetworkStallDiagnostics::SuccessfulTransfers()
+{
+	return static_cast<unsigned>(g_successfulTransfers);
+}
+
+uint64_t NetworkStallDiagnostics::ConfirmedWrites()
+{
+	return g_profilePersist.serial;
 }

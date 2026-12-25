@@ -2,8 +2,6 @@
 
 #include <Game/characters.h>
 
-IdleActionToggles idleActionToggles;
-
 namespace
 {
     const std::vector<std::string> idleWords =
@@ -25,6 +23,14 @@ namespace
         "com3_kamae" // Mai 5xB stance
     };
 
+    // Stagger recovery, after mashing out of a stagger hit. Its handler (FUN_005BD6C0, entry
+    // only) enables guard (+0x2264 bit 0x10000, 13019), auto-block (0x40000000, 13030: the
+    // guard check FUN_005B77D0 guards without the back input) and overdrive, and nothing else:
+    // no walk, dash, jump or attack until the script ends. A defender who blocks every attack
+    // is free for advantage, as in proximity guard. Seen in game 2026-12-25: a Ragna 5B landing
+    // on its frame 2 was blocked by a dummy set to no guard, which a 5B in neutral hits. Until
+    // 9.0.1 this was behind a "Stagger hits too" checkbox, off by default. Kept out of
+    // idleWords so isInHitstun stays as it was (hitstun is already 0 here).
     const std::string ukemiStaggerIdle = "CmnActUkemiStagger";
 
     const std::vector<std::string> airIdleWords =
@@ -67,6 +73,40 @@ void PlayerExtendedData::updatePreviousState()
 {
     previousAction = std::string(charData->currentAction);
     previousPositionY = charData->position_y;
+    previousInStun = isInStun();
+}
+
+// --------------------------------------------------------------------------------
+bool PlayerExtendedData::actionChanged() const
+{
+    return previousAction != charData->currentAction;
+}
+
+namespace
+{
+    // States the game puts a character in, as opposed to ones it chose: hit and block
+    // reactions, throws being received, knockdowns, the getups and techs out of them. Guard
+    // states are left out: with blockstun they count as stun already, without it (proximity
+    // guard) they are idle.
+    bool isReactionAction(const std::string& action)
+    {
+        if (action.compare(0, 6, "CmnAct") != 0)
+            return false;
+        return action.compare(0, 9, "CmnActHit") == 0
+            || action.compare(0, 10, "CmnActLock") == 0
+            || action.compare(0, 11, "CmnActUkemi") == 0
+            || action.find("Down") != std::string::npos;
+    }
+}
+
+// --------------------------------------------------------------------------------
+bool PlayerExtendedData::leftReactionIntoOwnMove() const
+{
+    if (!actionChanged() || isInStun())
+        return false;
+    if (!previousInStun && !isReactionAction(previousAction))
+        return false;
+    return !isReactionAction(charData->currentAction);
 }
 
 // --------------------------------------------------------------------------------
@@ -124,12 +164,9 @@ bool PlayerExtendedData::isIdle() const
         return true;
     }
 
-    if (idleActionToggles.ukemiStaggerHit)
+    if (ukemiStaggerIdle == charData->currentAction)
     {
-        if (ukemiStaggerIdle == charData->currentAction)
-        {
-            return true;
-        }
+        return true;
     }
 
     return false;

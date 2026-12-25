@@ -24,7 +24,7 @@ Runner prints:
 - `AUTOMATION_SIGNAL_FILE: <path>`
 - `AUTOMATION_RESULT_FILE: <path>`
 
-Codex can key off `AUTOMATION_STATUS` and exit code.
+Callers can key off `AUTOMATION_STATUS` and exit code.
 
 ## Status and exit codes
 - `DONE` -> exit `0`

@@ -1,6 +1,7 @@
 #include "CharSelectPalettes.h"
 
 #include "PaletteManager.h"
+#include "PaletteSlots.h"
 #include "impl_format.h"
 
 #include "Core/Settings.h"
@@ -16,9 +17,6 @@ namespace
 	// An HPAL entry is a 32-byte header then IMPL_PALETTE_DATALEN bytes of BGRA, which is
 	// exactly the shape of a custom palette's file0. That identity is the whole trick.
 	const size_t kHpalHeaderSize = 32;
-
-	// The mod maps 24 colour slots, which is also how many the bake loops over.
-	const int kSlotCount = 24;
 
 	// Handed back to the game in place of its own entry. The baker copies out of this
 	// within a few instructions, so a single buffer serves every substitution and never
@@ -62,7 +60,7 @@ namespace CharSelectPalettes
 			return sourceEntry;
 		if (!Settings::settingsIni.customPalettesInCharSelect)
 			return sourceEntry;
-		if (isCharacterIndexOutOfBound(charIndex) || colourIndex < 0 || colourIndex >= kSlotCount)
+		if (isCharacterIndexOutOfBound(charIndex) || colourIndex < 0 || colourIndex >= PaletteSlots::Count())
 			return sourceEntry;
 
 		const IMPL_data_t* palette = AssignedPalette(charIndex, colourIndex);

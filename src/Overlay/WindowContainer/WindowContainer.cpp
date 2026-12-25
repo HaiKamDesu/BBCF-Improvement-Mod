@@ -99,7 +99,7 @@ WindowContainer::WindowContainer()
                 new FrameHistoryWindow("Frame History", true));
 
         AddWindow(WindowType_FrameAdvantage,
-                new FrameAdvantageWindow("Frame Advantage", true, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse));
+                new FrameAdvantageWindow("Frame Advantage", true, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize));
 	
         // A real title bar now: it has a name worth showing and a close button the user is
         // allowed to press (which asks first, see ReplayExtrasWindow::DrawCloseConfirm).

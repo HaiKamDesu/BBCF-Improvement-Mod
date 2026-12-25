@@ -301,9 +301,14 @@ namespace
 			TrainingTools::SetEnabled(on);
 		}
 		ImGui::EndDisabled();
+		const bool remembered = TrainingTools::RememberSwitch();
 		LabUi::ItemTip(inTraining
-			? L("Turns the dummy actions, the wake-up override, swap sides on reset and the input delay on or off together. It starts off every time you enter training mode; your setup is kept either way.").c_str()
-			: L("Turn it on in training mode. It switches itself off whenever you leave training, so your setup only acts when you ask for it.").c_str());
+			? (remembered
+				? L("Turns the dummy actions, the wake-up override, swap sides on reset and the input delay on or off together. It starts the way you last left it (Remember the switch, in the ... menu); your setup is kept either way.").c_str()
+				: L("Turns the dummy actions, the wake-up override, swap sides on reset and the input delay on or off together. It starts off every time you enter training mode; your setup is kept either way.").c_str())
+			: (remembered
+				? L("Turn it on in training mode. It comes back the way you last left it each time you enter training (Remember the switch, in the ... menu).").c_str()
+				: L("Turn it on in training mode. It switches itself off whenever you leave training, so your setup only acts when you ask for it.").c_str()));
 
 		const float textY = startY + (barH - textH) * 0.5f;
 		ImGui::SetCursorPos(ImVec2(textX, textY));
@@ -340,6 +345,14 @@ namespace
 			if (ImGui::MenuItem(L("Open the training files folder").c_str()))
 			{
 				ShellExecuteA(nullptr, "open", TrainingFileFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+			}
+			if (ImGui::MenuItem(L("Remember the switch").c_str(), nullptr, TrainingTools::RememberSwitch()))
+			{
+				TrainingTools::SetRememberSwitch(!TrainingTools::RememberSwitch());
+			}
+			if (ImGui::IsItemHovered())
+			{
+				ImGui::SetTooltip("%s", L("Off: the Training tools switch starts off every time you enter training mode. On: it starts the way you last left it, also after restarting the game.").c_str());
 			}
 			ImGui::Separator();
 			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Bad()));
@@ -535,7 +548,14 @@ namespace
 		}
 		if (ImGui::IsItemHovered())
 		{
-			ImGui::SetTooltip("%s", L("Hold your own inputs back by a few frames so the lab answers as late as a net match does. BBCF online adds 2 frames of input delay whatever your ping, so 2 is the setting that matches it. The dummy is never delayed.").c_str());
+			// InputDelayAllOfflineModes lives in Settings > Training; say so here, since it makes
+			// this value reach Versus, Arcade and the rest too.
+			if (Settings::settingsIni.inputDelayAllOfflineModes)
+				ImGui::SetTooltip("%s\n\n%s",
+					L("Hold your own inputs back by a few frames so the lab answers as late as a net match does. BBCF online adds 2 frames of input delay whatever your ping, so 2 is the setting that matches it. The dummy is never delayed.").c_str(),
+					L("Also applies in every offline mode (Versus, Arcade and the rest), even with the Training tools switch off. Never online. Turn that off in Settings > Training > Input delay in every offline mode.").c_str());
+			else
+				ImGui::SetTooltip("%s", L("Hold your own inputs back by a few frames so the lab answers as late as a net match does. BBCF online adds 2 frames of input delay whatever your ping, so 2 is the setting that matches it. The dummy is never delayed.").c_str());
 		}
 		TileNote(IsBattleInputHookInstalled() ? L("2 = online") : L("pad hooks off"));
 		LabUi::EndCard();

@@ -1,8 +1,9 @@
 #pragma once
 #include "imgui.h"
+#include "Palette/PaletteSlots.h"
 
 // A character in one of the game's own colours, by colour slot: the number the character select
-// picks and the replay header stores (0x3BC / 0x428, 0..23; docs/Decompilation/ReplayHeader.md).
+// picks and the replay header stores (0x3BC / 0x428, 0..23, or up to 99 with more colour slots; docs/Decompilation/ReplayHeader.md).
 // For showing what colour someone plays (replay database, profiles, match history).
 //
 // The picture is the palette thumbnail sprite (PaletteThumbnails, the same idle pose CharacterIcon
@@ -10,12 +11,14 @@
 // The replay database website ships the same pictures (its tools/make_colour_sprites.py), so the
 // two match.
 //
-// The archive is read on BackgroundIo the first time a character is asked for (all 24 colours at
+// The archive is read on BackgroundIo the first time a character is asked for (all its colours at
 // once, ~10-30 KB each) and kept; until then the calls below return nothing / draw colour 1.
 // Render thread only (the texture calls are PaletteThumbnails', with its rules).
 namespace ColourSlotArt
 {
-	const int kSlotCount = 24;
+	// Any slot a replay header can name with more colour slots (PaletteSlots): the archive holds
+	// 26, and a slot it does not have draws colour 1, which is also what a replay plays it as.
+	const int kSlotCount = PaletteSlots::kMaxCount;
 
 	// The colour's 1024 bytes of BGRA (a palette's file0, what PaletteThumbnails::Get takes);
 	// nullptr while the archive loads, or when the slot or the archive is not there.

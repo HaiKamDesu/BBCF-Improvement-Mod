@@ -23,7 +23,12 @@ namespace
 		// its route models (2026-12-05: every build makes them; an older mod reads past them)
 		L"routescore.bin", L"routescore_1.bin", L"routescore_2.bin", L"routescore_3.bin", L"routescore_4.bin",
 		// where each step of its combos works (2026-12-09, BotPipeline Step_Edges; written after frames.bin, so it reads as current)
-		L"stepedges.tsv" };
+		L"stepedges.tsv",
+		// each replay's date and colour (2026-12-23), read from the replay files where the bot was made: the
+		// player who imports it has none of those files, so without these every recording was undated there -
+		// no recency in its choices and another set of replays when the bot is too big to load whole - and the
+		// same bot played differently on another PC
+		L"dates.tsv", L"colours.tsv" };
 	constexpr uint64_t kMaxFileSize = 1ull << 31;
 
 	struct FileCloser { void operator()(FILE* f) const { if (f) fclose(f); } };
@@ -196,6 +201,8 @@ namespace
 bool Export(uint64_t steamId, int character, const std::string& path, std::string& error)
 {
 	const std::wstring folder = BotData::BotFolder(steamId, character);
+	// every replay's date in dates.tsv first: the player importing it has none of the replay files
+	BotData::FillReplayDates(folder);
 	struct Entry { std::wstring name; uint64_t size; };
 	std::vector<Entry> entries;
 	for (const wchar_t* k : kFiles)

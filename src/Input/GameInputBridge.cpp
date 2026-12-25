@@ -19,7 +19,8 @@
 // For pad slots 0/1 and the keyboard controllers (AASTEAM_SystemManager +0x0C..+0x28) this
 // replacement computes exactly that, with "pressed" taken from the local input system instead
 // of the device: slot 0 = Player 1, slot 1 = Player 2, keyboard controllers = nothing (every
-// keyboard reaches the game through a player instead). The game's key config is bypassed for
+// keyboard reaches the game through a player instead; the one exception is the keyboard menu
+// controller while the game's text box is open, see GameTextEntryOpen). The game's key config is bypassed for
 // these controllers; the mod's per-device mapping replaces it. Every other controller runs the
 // original.
 
@@ -49,6 +50,23 @@ namespace LocalInput
 		BattleWordSource g_battleWordSource = nullptr;
 		DWORD g_connectedJmpBack = 0;
 		constexpr uintptr_t kIsControllerIdConnectedRva = 0x0007F480;
+
+		// GAME_InputTask_Update (0x004829C0, the task's vtbl+4, no branch lands inside it):
+		//   call InputDeviceRegistry_Get (0x00409500) / mov ecx,eax /
+		//   call InputDeviceRegistry_PollAll (0x004096C0) / xor eax,eax / ret
+		// The first task of every game tick (Controllers.md A2): vanilla reads all its devices
+		// here, before any controller builds its word. Our devices are polled at the same point.
+		// For keyboards that point is what decides the frame a key lands in: vanilla's keyboard is
+		// GetKeyboardState, i.e. every key message its message loop has taken in, and the loop
+		// runs right before this tick until the queue is empty. Our keyboards are the WM_INPUT
+		// that same loop dispatched, read here: the same cut-off. (Freezing the keyboards at the
+		// top of the loop instead was tried 2026-12-23 and samples up to ~0.3 ms too early: keys
+		// that arrive while the loop runs reach vanilla this frame. Controllers.md A7.)
+		constexpr uintptr_t kInputTaskUpdateRva = 0x000829C0;
+		constexpr uintptr_t kRegistryGetRva = 0x00009500;
+		constexpr uintptr_t kRegistryPollAllRva = 0x000096C0;
+		DWORD g_inputTaskJmpBack = 0;
+		DWORD g_registryGet = 0;
 		constexpr uintptr_t kActiveControllerIdRva = 0x008929A0;   // engine+0x25F0, VA 0x00C929A0
 
 		enum ControllerRole
@@ -188,6 +206,7 @@ namespace LocalInput
 			case Role_Pad1Menu: value = manager.PlayerWord(Side_P2, false); break;
 			case Role_Pad0Battle: value = manager.PlayerWord(Side_P1, true); break;
 			case Role_Pad1Battle: value = manager.PlayerWord(Side_P2, true); break;
+			case Role_KeyboardMenu: value = manager.KeyboardMenuWord(); break; // only while the game's text box is open
 			default: value = 0; break; // keyboards arrive through a player
 			}
 
@@ -203,6 +222,28 @@ namespace LocalInput
 
 			*word = value;
 			return true;
+		}
+
+		void __cdecl OnGameInputTask()
+		{
+			Manager& manager = Manager::Get();
+			if (manager.IsActive())
+				manager.Tick(true, Manager::kGameInputTaskBit);
+		}
+
+		// Replaces the task's first instruction, `call InputDeviceRegistry_Get` (5 bytes): our
+		// poll, then that call, then back to `mov ecx,eax`. Entered by a jump at the function's
+		// start, so the stack holds only the caller's return address; ecx (the task) is kept.
+		void __declspec(naked) InputTaskHook()
+		{
+			__asm
+			{
+				push ecx
+				call OnGameInputTask
+				pop ecx
+				call[g_registryGet]
+				jmp[g_inputTaskJmpBack]
+			}
 		}
 
 		uint32_t __fastcall BuildOurWord(uint8_t* ctrl, uint32_t word)
@@ -347,6 +388,27 @@ namespace LocalInput
 		}
 		if (g_connectedJmpBack == 0)
 			LOG(1, "[LocalInput] controller-connected query not hooked; join screens use the game's own answer\n");
+
+		// The input task's code, with both calls checked by where they lead (rel32, so the same
+		// whatever the image's load address): E8 <Get> 8B C8 E8 <PollAll> 33 C0 C3.
+		const uint8_t* const task = reinterpret_cast<const uint8_t*>(base + kInputTaskUpdateRva);
+		const auto callTarget = [](const uint8_t* at) {
+			return reinterpret_cast<uintptr_t>(at) + 5 + *reinterpret_cast<const int32_t*>(at + 1);
+		};
+		const bool taskMatches = !IsBadReadPtr(task, 15) &&
+			task[0] == 0xE8 && callTarget(task) == base + kRegistryGetRva &&
+			task[5] == 0x8B && task[6] == 0xC8 &&
+			task[7] == 0xE8 && callTarget(task + 7) == base + kRegistryPollAllRva &&
+			task[12] == 0x33 && task[13] == 0xC0 && task[14] == 0xC3;
+		if (taskMatches)
+		{
+			g_registryGet = static_cast<DWORD>(base + kRegistryGetRva);
+			g_inputTaskJmpBack = HookManager::SetHook("LocalInputGameInputTask",
+				static_cast<DWORD>(base + kInputTaskUpdateRva), 5, reinterpret_cast<void*>(InputTaskHook));
+		}
+		if (g_inputTaskJmpBack == 0)
+			LOG(1, "[LocalInput] input task not hooked (%s); devices are polled at the first controller instead\n",
+				taskMatches ? "hook failed" : "code differs from the RE'd build");
 		return true;
 	}
 
@@ -369,6 +431,10 @@ namespace LocalInput
 	// touched it; with keyboards fed through a player, a keyboard's O cancelled the text
 	// box and J submitted it. Characters arrive through window messages into the IME edit
 	// box, not through the player words.
+	// The box is ticked by NetTask_Update (0x004A7185) in every scene, battles included. It
+	// closes itself when its edit box finishes (Enter, Esc, confirm/cancel) and, if another
+	// input focus was pushed over it, only once "SteamEditBox" is back on top, so it can stay
+	// open into a match. Nothing in vanilla gates the keyboard's battle input on it.
 	bool GameTextEntryOpen()
 	{
 		constexpr uintptr_t kVirtualKeyboardRva = 0x00664DB8;

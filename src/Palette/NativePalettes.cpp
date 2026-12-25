@@ -1,8 +1,10 @@
 #include "NativePalettes.h"
+#include "PaletteSlots.h"
 
 #include "Audio/PacFile.h"
 #include "Core/utils.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -43,6 +45,12 @@ namespace
 
 namespace NativePalettes
 {
+	int ColorCount()
+	{
+		const int slots = PaletteSlots::Count();
+		return slots > PaletteSlots::kVanillaCount ? (std::min)(slots, kPacColorCount) : PaletteSlots::kVanillaCount;
+	}
+
 	const char* CharTag(int charIndex)
 	{
 		return (charIndex >= 0 && charIndex < kCharTagCount) ? kCharTags[charIndex] : nullptr;
@@ -55,7 +63,7 @@ namespace NativePalettes
 			error = "No game palettes are known for this character.";
 			return false;
 		}
-		if (colorIndex < 0 || colorIndex >= kColorCount)
+		if (colorIndex < 0 || colorIndex >= ColorCount())
 		{
 			error = "That colour does not exist.";
 			return false;

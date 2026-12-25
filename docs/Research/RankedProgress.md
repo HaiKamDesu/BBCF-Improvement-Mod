@@ -4,21 +4,21 @@
 
 Reverse engineer BBCF ranked progression source of truth so mod can read true rank state from memory, not infer it from Steam.
 
-## Agent Workflow
+## Workflow
 
-This investigation is now an explicit agent/user loop. Every agent should follow it and keep this file current.
+This investigation is now an explicit developer/tester loop. Every developer should follow it and keep this file current.
 
 Loop:
 
-1. Agent reads this file first to recover latest ranked RE context.
-2. Agent patches code for the current ranked goal.
-3. Agent tells operator exactly what to test.
+1. Developer reads this file first to recover latest ranked RE context.
+2. Developer patches code for the current ranked goal.
+3. Developer tells operator exactly what to test.
 4. Operator runs the test and replies with a message like "next debug.txt is in".
-5. Agent reads the latest game log from the fixed path below.
-6. Agent concludes what the new `DEBUG.txt` proves or disproves.
-7. Agent patches again if there is still an actionable next step.
-8. Agent builds `Debug|Win32` and fixes any compile errors before handing off.
-9. Agent updates this file with:
+5. Developer reads the latest game log from the fixed path below.
+6. Developer concludes what the new `DEBUG.txt` proves or disproves.
+7. Developer patches again if there is still an actionable next step.
+8. Developer builds `Debug|Win32` and fixes any compile errors before handing off.
+9. Developer updates this file with:
    - what test was run
    - what `DEBUG.txt` proved
    - what patch was made
@@ -26,10 +26,10 @@ Loop:
 
 Hard rule:
 
-- do not make future agents rediscover the log path or current conclusions from scratch
+- do not make future developers rediscover the log path or current conclusions from scratch
 - do not stop at log reading alone if there is a clear next instrumentation patch to make
 - do not hand off ranked RE patches without a successful `Debug|Win32` build check
-- if current ranked question can be answered by no-match/offline instrumentation, agents must keep iterating locally without operator input:
+- if current ranked question can be answered by no-match/offline instrumentation, developers must keep iterating locally without operator input:
   - analyze latest `DEBUG.txt`
   - decide whether offline harness is sufficient for next cut
   - run `bash tools/run_ranked_harness_autorun.sh --no-build --timeout=...`
@@ -352,7 +352,7 @@ Operator request for this pass:
   - proves the offline path is dead for that question
   - or reaches the point where a real ranked match is required again
 
-What agent ran:
+What developer ran:
 
 - `bash tools/run_ranked_harness_autorun.sh --no-build --timeout=240`
 
@@ -402,7 +402,7 @@ Operator request for this pass:
 
 - keep pushing the offline autorun path until it either finds the current LP / threshold source or proves the path is exhausted
 
-What agent changed:
+What developer changed:
 
 - added bounded per-row raw dumps for ranked-table entries during the offline character sweep
 - then patched the ranked progress snapshot/UI path to understand the row's packed hidden subscore when it is present locally
@@ -5329,7 +5329,7 @@ What the next log should contain:
 
 Test run:
 
-- agent checked latest fixed-path log:
+- developer checked latest fixed-path log:
   - `/mnt/d/SteamLibrary/steamapps/common/BlazBlue Centralfiction/BBCF_IM/DEBUG.txt`
 - log timestamp:
   - `2026-04-19 05:49:54 UTC`
@@ -5387,7 +5387,7 @@ Patch made after this analysis:
     - `26`
   - purpose:
     - get one more automated non-match row state without operator steering
-    - keep agents on the required offline autorun loop
+    - keep developers on the required offline autorun loop
 
 Why next step still stays offline:
 
@@ -5395,7 +5395,7 @@ Why next step still stays offline:
   - can we prove stable current-rank / next-rank pairing across more nonzero rows?
 - new hook memory plus third target should answer that cheaper than a real ranked match
 
-Next agent action:
+Next developer action:
 
 - build `Debug|Win32`
 - run:
@@ -5408,7 +5408,7 @@ Next agent action:
 
 ## 122. 2026-04-19 offline harness follow-up: stale deploy source was fixed, but fresh `Debug` deployment now crashes before settings/log startup
 
-What agent verified after step 121:
+What developer verified after step 121:
 
 - `bin/Debug/dinput8.dll` contained the new strings from the latest patches:
   - `rememberedRenderRankIndex`
@@ -5428,8 +5428,8 @@ Patch made:
     - `bin/DebugDeploy/*`
   - to:
     - `bin/Debug/*`
-- this aligns agent deploy/harness flow with repo rule:
-  - agents build `Debug|Win32`
+- this aligns developer deploy/harness flow with repo rule:
+  - developers build `Debug|Win32`
   - harness should test that exact binary, not an older deploy-config artifact
 
 What happened on the first fresh-`Debug` harness launch after this fix:
@@ -5459,17 +5459,17 @@ Current blocked state:
 - ranked menu RE itself is not the immediate blocker
 - immediate blocker is startup/runtime stability of the freshly deployed `Debug` binary in the live BBCF folder
 
-Next agent target:
+Next developer target:
 
 - debug startup crash before `settings.ini` finishes loading
-- only after that crash is solved should agents resume the normal offline loop:
+- only after that crash is solved should developers resume the normal offline loop:
   - analyze newest `DEBUG.txt`
   - run harness
   - analyze new `DEBUG.txt`
 
 ## 123. 2026-04-20 offline harness on fresh current code: remembered row/render pairing works; row `24` is now self-proving, next sweep must push past `26`
 
-What agent verified:
+What developer verified:
 
 - `Debug|Win32` still builds successfully for code-check purposes
 - fresh deployed `Debug` DLL still crashes before settings load
@@ -5525,7 +5525,7 @@ Patch made after this analysis:
       - `22..33`
     - likely cheapest way to discover whether any later rows are structured/nonzero without manual operator steering
 
-Next agent action:
+Next developer action:
 
 - rebuild fresh `DebugDeploy|Win32`
 - rerun:
@@ -5611,7 +5611,7 @@ Code state left for the next pass:
   - full submenu dumps at ranked menu
   - raw ranked-submenu header state
   - confirm-result state transitions for ranked top-menu experiments
-- this makes follow-up RE cheaper because agents no longer need to rediscover where the ranked submenu block lives
+- this makes follow-up RE cheaper because developers no longer need to rediscover where the ranked submenu block lives
 
 Best next RE target:
 
@@ -5697,7 +5697,7 @@ Harness changes that made the full flow work:
 Current practical status:
 
 - offline ranked character automation is now good enough to use as the no-match RE driver
-- we can tell an agent to run the harness locally and get:
+- we can tell an developer to run the harness locally and get:
   - ranked menu
   - Kokonoe selection
   - ranked menu
@@ -5712,7 +5712,7 @@ Next useful follow-up:
 
 ## 124. 2026-04-20 offline upper-bound sweep: target `34` is reachable, row `34` is zero, and the old hang was caused by probing past the real cursor ceiling
 
-What agent changed first:
+What developer changed first:
 
 - `src/Hooks/RankedAutomationHarness.cpp`
   - added richer char-select wait telemetry:
@@ -5722,7 +5722,7 @@ What agent changed first:
     - field-open bits
     - move count
     - stall count
-  - added cursor-saturation guard so future agents can detect a bottomed-out list instead of blindly spamming `Down`
+  - added cursor-saturation guard so future developers can detect a bottomed-out list instead of blindly spamming `Down`
   - changed exploratory top-end sweep target from `35` to `34`
 
 Build / run status:
@@ -5893,7 +5893,7 @@ Strong current interpretation:
 Practical status after this pass:
 
 - broad offline row-coverage work is done for the reachable `0..34` cursor space
-- agents no longer need to spend turns rediscovering whether hidden extra structured rows exist elsewhere in the list for this profile
+- developers no longer need to spend time rediscovering whether hidden extra structured rows exist elsewhere in the list for this profile
 
 Best next RE target:
 
@@ -6081,7 +6081,7 @@ Practical next step:
 
 ## 128. 2026-04-20 offline follow-up: `+C8/+D0` helper guess was wrong; real char-select progress path is `0x000A1310 / 0x000A11F0`, gated by row byte `+0x0A`
 
-What agent did in this pass:
+What developer did in this pass:
 
 - kept the offline autorun loop only:
   - built fresh `DebugDeploy|Win32`
@@ -6166,7 +6166,7 @@ Best next RE target from here:
 
 ## 129. 2026-04-20 selector-table cross-check: live `0x1760` entry equals character id for Bullet/Kokonoe, so the render-site selector source is now anchored
 
-What agent added:
+What developer added:
 
 - extended `[RANK][SkillRankRender]` logging to include the current row's live selector-table entry:
   - `sel1760 = [charSelect + 0x1760 + idx1960 * 8]`
@@ -6218,7 +6218,7 @@ Current best offline model after section 129:
 
 Final offline pivot that solved it:
 
-- instead of relying on the flaky live `0x000A11F0` callsite probe, agent logged the exact sums directly from the row object during `EntrySource`
+- instead of relying on the flaky live `0x000A11F0` callsite probe, developer logged the exact sums directly from the row object during `EntrySource`
 - this used the already-solved static layouts:
   - `0x000A11F0(selector)` = sum of 32 word-pairs starting at `rowObj + 0x26`
   - `0x000A1310(selector)` = sum of 32 word-pairs starting at `rowObj + 0xA6`
@@ -9354,7 +9354,7 @@ What the next `DEBUG.txt` should contain if this works:
   - `[RANK][DataFlowSource] ...`
   - `[RANK][DataFlowWriter] ...`
 
-Interpretation rule for the next agent:
+Interpretation rule for the next developer:
 
 - if authoritative `packed00` writer/source is captured, follow that writer branch first
 - do not go back to Steam/upload-path speculation unless the direct authoritative writer trace fails
@@ -9411,7 +9411,7 @@ Exact next log lines that should prove the new patch worked:
   - `[RANK][DataFlowSource] ...`
   - `[RANK][DataFlowWriter] ...`
 
-Interpretation rule for the next agent:
+Interpretation rule for the next developer:
 
 - if `source_pair_follow` now catches an earlier writer to that source pair, pivot immediately to that earlier producer
 - do not fall back to re-investigating upload repack or the already-solved authoritative-row upload match
@@ -9475,7 +9475,7 @@ Exact next log lines that should prove the fix:
   - `[RANK][DataFlowSource] ...`
   - `[RANK][DataFlowWriter] ...`
 
-Interpretation rule for the next agent:
+Interpretation rule for the next developer:
 
 - if `source_pair_follow` finally catches a writer to `0x01D5E92C` or its successor buffer, pivot immediately to that producer
 - do not treat another Kokonoe upload during a Bullet set as a new mystery by itself; that behavior is already recurring and documented
@@ -9543,7 +9543,7 @@ Exact next log lines that should prove the fix:
   - `[RANK][DataFlowSource] ...`
   - `[RANK][DataFlowWriter] ...`
 
-Interpretation rule for the next agent:
+Interpretation rule for the next developer:
 
 - if the restored early post-match arm still gives `guardHits=0 valueChanges=0`, stop trying to catch the same source pair later and pivot to direct instrumentation of the parent functions already identified around:
   - `BBCF+0x22AC30`
@@ -9621,7 +9621,7 @@ Exact next log lines that should prove the new pre-call arm works:
   - `[RANK][DataFlowSource] ...`
   - `[RANK][DataFlowWriter] ...`
 
-Interpretation rule for the next agent:
+Interpretation rule for the next developer:
 
 - if pre-call parent arming still produces no upstream write into the source pair, stop stretching the same passive trace window and pivot to direct instrumentation inside the parent functions themselves
 
@@ -9687,10 +9687,10 @@ Exact next log lines that should prove this new patch worked:
   - `[RANK][DataFlowArm] tag=source_pair_follow trigger=writer_parent_22B25E_pre ...`
   - or `22AD86_pre`
 
-Interpretation rule for the next agent:
+Interpretation rule for the next developer:
 
 - if `WriterParentPre` reveals a stable object field that mirrors or points to the source pair before `0x20761`, instrument that field/object directly next
-- only if parent-entry snapshots are still too opaque should the agent move to inner-call instrumentation inside `0x22AC30` / `0x0A8190`
+- only if parent-entry snapshots are still too opaque should the developer move to inner-call instrumentation inside `0x22AC30` / `0x0A8190`
 
 ## Section 178 - 2026-04-23 Bullet log gave stable parent-entry objects; UI now shows packed/upload score as current LP and hides threshold as unknown
 
@@ -9822,7 +9822,7 @@ Exact next log lines that should prove the new patch worked:
   - `[RANK][DataFlowSource] ... srcPairBase=...`
   - `[RANK][DataFlowWriter] ... writer_rva=...`
 
-Interpretation rule for the next agent:
+Interpretation rule for the next developer:
 
 - if phase2-source LP-pair trace still shows that the row is already fully formed with no earlier writes, stop following destination copies and instrument the immediate producer/caller around the phase2 source population path instead
 
@@ -9831,7 +9831,7 @@ Interpretation rule for the next agent:
 What test ran:
 
 - operator provided fresh live `DEBUG.txt` from real Bullet ranked play
-- agent analyzed the new live log, patched overlay logic, rebuilt `Debug|Win32`, and sanity-checked offline autorun once
+- developer analyzed the new live log, patched overlay logic, rebuilt `Debug|Win32`, and sanity-checked offline autorun once
 
 What live `DEBUG.txt` proved:
 
@@ -9863,7 +9863,7 @@ What this proves:
   - current LP = packed/upload-side value
   - threshold LP = unknown / `???`
 
-What agent changed:
+What developer changed:
 
 - `src/Overlay/Window/MainWindow.cpp`
   - removed baseline self-overwrite inside `TryStartObservedRankedUploadAnimation()` so a detected change can still be selected for animation later in the same observation window
@@ -9928,7 +9928,7 @@ What the logs suggested:
 - strongest current hypothesis:
   - the new accept-path crash is caused by ranked debug instrumentation volume or debug-runtime pressure, not by the LP display formula itself
 
-What agent changed in response:
+What developer changed in response:
 
 - `src/Hooks/hooks_bbcf.cpp`
   - `LogRankUploadCallClusterState(...)`
@@ -9974,7 +9974,7 @@ Follow-up update after a second log-reduction pass:
     - `RankUploadCall248D0Trace`
     - `RankUploadCall24D40Trace`
     - repeated `[RANK][CallCluster] stage=post_1FD80/post_1FEA0/post_248D0/post_24D40` with all-zero slot/next/src pairs
-- agent then made a second reduction pass in `src/Hooks/hooks_bbcf.cpp`:
+- developer then made a second reduction pass in `src/Hooks/hooks_bbcf.cpp`:
   - removed the three per-hit `LOG_ASM(...)` trace lines from:
     - `RankUploadCall1FD80Trace()`
     - `RankUploadCall248D0Trace()`
@@ -10169,7 +10169,7 @@ Interpretation:
   - `off=0x0E4` is inside the `earnedPoints` sum region
   - `off=0x01C` is outside both summed regions
 
-What agent changed after this analysis:
+What developer changed after this analysis:
 
 - `src/Overlay/Window/MainWindow.cpp`
   - `[RANK][OverlayRowDiff]` now logs:
@@ -10443,7 +10443,7 @@ User requested faster convergence:
 - do not peel one layer at a time if avoidable
 - prepare the next `DEBUG.txt` so one live run can reveal the real rank logic path sooner
 
-What agent changed:
+What developer changed:
 
 - updated `src/Hooks/hooks_bbcf.cpp`
 - widened upstream packed-score probes so they no longer focus only on `entryId == 1`
@@ -12832,7 +12832,7 @@ Active correction:
 
 ## Entry #217 — Repo-local Ghidra project and focused LP decompile reports
 
-Agent pass created a repo-local Ghidra project:
+Developer pass created a repo-local Ghidra project:
 
 - project folder: `docs/Research/BBCF-Ghidra-Project/`
 - project name: `BBCF`

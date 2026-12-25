@@ -347,7 +347,7 @@ with no existence check — it throws if `Save/Replay/` is missing. Guard it.
 
 No unit tests exist in this repo; validation is manual and in-game.
 
-1. Build `Debug|Win32` (see `CLAUDE.md`). Do **not** use a Deploy config unless asked.
+1. Build `Debug|Win32` (MSBuild `BBCF_IM.sln /p:Configuration=Debug /p:Platform=Win32`). Do **not** use a Deploy config unless asked.
 2. Enable `autoArchive` and `GenerateDebugLogs=1`.
 3. Play a match that makes the game save a replay; confirm a new file in `Save/Replay/archive/` and
    the new log lines in `DEBUG.txt`.

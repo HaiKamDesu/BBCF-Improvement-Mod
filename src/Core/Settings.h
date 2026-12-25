@@ -47,6 +47,10 @@ public:
         // the size that suits the resolution the menus are drawn at.
         static int EffectiveMenuSize();
         static bool loadSettingsFile();
+        // Writes settings.ini / palettes.ini from the templates in the DLL where they are missing
+        // (loadSettingsFile does this too). For DllMain code that has to write a key before the
+        // settings load on a new install (LaaExe's 4 GB default).
+        static void writeEmbeddedConfigFiles();
         static void initSavedSettings();
         //static void setViewportSize(D3DVIEWPORT9 Viewport);
 

@@ -450,7 +450,8 @@ void ReplayAiWindow::DrawGhostPage()
 	}
 	DrawMemoryNotice();
 	DrawPipelineCard();
-	DrawRuntimeCard();
+	DrawBotHealthCard(0);
+	DrawBotHealthCard(1);
 	if (!BotPipeline::GetStatus().active)   // (its training shows in the steps card)
 		DrawTrainerCard();
 	DrawTrainConsent();
@@ -816,11 +817,21 @@ void ReplayAiWindow::DrawGhostHeader()
 				NativeFileDialog::Open("ReplayAiImport", request);
 			}
 			ImGui::Separator();
-			if (ImGui::MenuItem(L("Remove the training tools...").c_str(), nullptr, false, st.installed && st.phase == BotTrainer::Phase_Idle))
-				m_confirmRemoveTools = true;
-			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-				ImGui::SetTooltip("%s", (st.installed ? L("The tools that train bots, downloaded the first time a bot was trained. Trained bots keep working without them.")
-					: L("Not installed: they are downloaded the first time you train a bot.")).c_str());
+			// One place to see where the training tools stand, get them, or remove them (Kam
+			// 2026-12-21): before, they could only be downloaded by a bot that needed training,
+			// and a missed question left a build waiting with no other way to get them.
+			if (ImGui::MenuItem(L("Training tools...").c_str()))
+			{
+				m_trainAskSteam = 0;
+				m_trainAskCharacter = -1;
+				m_trainGpu = BotTrainer::HasNvidiaCard();
+				m_trainAskForPipeline = true;   // install only; a build waiting on them carries on by itself
+				m_trainAskToolsOnly = true;
+				m_trainAskOpen = true;
+			}
+			LabUi::ItemTip((st.installed ? L("Installed. See them or remove them.")
+					: st.phase == BotTrainer::Phase_Installing ? L("Downloading them now.")
+					: L("Not installed. The tools that train bots: Python and PyTorch, into the mod's own folder. Building a bot asks for them when it gets to training; this gets them now.")).c_str());   // ItemTip wraps; SetTooltip ran one 1500 px line
 			ImGui::EndPopup();
 		}
 		ImGui::SameLine(0, 10);
@@ -1775,18 +1786,21 @@ void ReplayAiWindow::DrawBotMainButton(int i, ImVec2 size)
 		// Not finished: it cannot fight until it is recorded, trained, tested and scored.
 		static const char* const kSteps[] = { "", "Recording...", "Training...", "Preparing its test...", "Testing...", "Scoring...", "Final training...", "" };
 		const std::string label = working ? L(kSteps[ps.step]) : L("Finish it");
-		if (working)
-			ImGui::BeginDisabled();
+		// While it works, the button brings back the job's window: "Hide" on it had no way
+		// back until the step changed (crippov 2026-12-21).
 		if (PrimaryButton(label, ImVec2(mainW, bh), working ? Pal().field : ImVec4(0.80f, 0.55f, 0.12f, 1)))
 		{
-			std::string why;
-			if (!BotPipeline::Finish(b.steamId, b.character, why))
-				m_dataNotice = why;
+			if (working)
+				m_jobHiddenFor = 0;
+			else
+			{
+				std::string why;
+				if (!BotPipeline::Finish(b.steamId, b.character, why))
+					m_dataNotice = why;
+			}
 		}
-		if (working)
-			ImGui::EndDisabled();
 		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip("%s", working ? ps.message.c_str()
+			ImGui::SetTooltip("%s", working ? (ps.message + "\n" + L("Click to show its progress window.")).c_str()
 				: (L("Every bot is recorded, trained, tested and scored before it can fight. This one:") + " " + b.missing + ".\n" +
 					L("Finishing it trains and tests it: a few minutes of training, and about 5 minutes of testing in the replay theater from the main menu.")).c_str());
 	}
@@ -1909,7 +1923,7 @@ void ReplayAiWindow::DrawBotTile(int i, float w, float h)
 		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.95f);
 		const float badgeH = ImGui::GetFrameHeight() * 0.9f;
 		char badgeText[32];
-		if (b.score >= 0) sprintf_s(badgeText, "%.0f%%", b.score);
+		if (b.score >= 0) _snprintf_s(badgeText, _TRUNCATE, "%.0f%%", b.score);
 		else strcpy_s(badgeText, L("Not tested").c_str());
 		const float badgeW = ImGui::CalcTextSize(badgeText).x + badgeH;
 		ImGui::SetCursorScreenPos(ImVec2(sz.x - badgeW - 8, sa.y + 8));
@@ -2421,6 +2435,8 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 				why[0] = (char)toupper((unsigned char)why[0]);
 			ImGui::TextColored(Pal().text, "%s.", why.c_str());
 			ImGui::TextColored(Pal().textSoft, "%s", L("Everything done before this point is kept. \"Try again\" carries on from the step it stopped at.").c_str());
+			if (!m_retryError.empty() && m_retryErrorFor == ps.startedMs)
+				ImGui::TextColored(Pal().bad, "%s", (L("Could not try again:") + " " + m_retryError).c_str());
 			ImGui::PopTextWrapPos();
 		}
 		char pct[32];
@@ -2514,6 +2530,19 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 				ImGui::TextColored(ps.waitingForMenu || ps.needsTools ? Pal().gold : Pal().textSoft, "%s", detail.c_str());
 				ImGui::PopTextWrapPos();
 			}
+			// The download question is asked once per bot; dismissed or missed, the build
+			// waited here with no way to answer it (Seudo Nimm 2026-12-21).
+			if (active && ps.needsTools && ts.phase != BotTrainer::Phase_Installing)
+			{
+				if (PrimaryButton(L("Download the training tools"), ImVec2(0, 0), Pal().accent))
+				{
+					m_trainAskSteam = ps.steamId;
+					m_trainAskCharacter = ps.character;
+					m_trainGpu = BotTrainer::HasNvidiaCard();
+					m_trainAskForPipeline = true;
+					m_trainAskOpen = true;
+				}
+			}
 			ImGui::Unindent(46 + r * 2);
 			ImGui::Dummy(ImVec2(0, 4));
 		}
@@ -2528,7 +2557,9 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 		const ImVec4 grey = Pal().field;
 		if (active)
 		{
-			const bool background = ps.step != BotPipeline::Step_Record && ps.step != BotPipeline::Step_Test;
+			// Not while the game plays replays for it (Routes and Edges do too): the card cannot
+			// be hidden then (JobCardFloats).
+			const bool background = ps.step != BotPipeline::Step_Record && ps.step != BotPipeline::Step_Test && !BotBuilder::Busy();
 			if (floating && background)
 				buttons.push_back({ L("Hide"), grey, 1, "This step runs in the background: play meanwhile. This comes back when the bot is ready or the game is needed." });
 			buttons.push_back({ L("Stop"), Pal().bad, 0, "Stops here: everything done so far is kept, and \"Finish it\" on the bot's card carries on from the step it reached." });
@@ -2568,10 +2599,20 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 			case 1: m_jobHiddenFor = ps.startedMs; break;
 			case 2:
 			{
+				// The card stays when it cannot start, with the reason on it: the reason went to
+				// the page's notice, under a closed card in a window not shown, and "Try again"
+				// looked like it did nothing (Vega, 2026-12-24).
 				std::string why;
-				m_resultClosedFor = ps.startedMs;
-				if (!BotPipeline::Finish(steam, character, why))
-					m_dataNotice = why;
+				if (BotPipeline::Retry(steam, character, why))
+				{
+					m_resultClosedFor = ps.startedMs;
+					m_retryError.clear();
+				}
+				else
+				{
+					m_retryError = why;
+					m_retryErrorFor = ps.startedMs;
+				}
 				break;
 			}
 			case 3: OpenScorecard(*b); break;
@@ -2607,4 +2648,413 @@ void ReplayAiWindow::DrawPipelineCard()
 {
 	// The job has its own window (DrawBuildWindow): nothing of it on the page.
 
+}
+
+// ---- the loaded bot and its health ---------------------------------------------------------------
+
+namespace
+{
+	// Under this many replays against the character it fights, a bot fills that matchup in from
+	// its player's other matchups (BotRuntime matchupOnlyMin is where it stops borrowing at all).
+	constexpr int kFewMatchupReplays = 20;
+	// The share of its live searches the time limit cut short (per mille, over its last 30 s), and
+	// what it costs (2026-12-23, paired exams of Heythan's Ragna, 1,068 moments, two seeds x two
+	// builds: searches stopped at 5,000 or 2,000 candidates - around half / most of them, against
+	// ~4,600-6,600 ranked on average - dealt less damage in 7 of 8 runs, 2.1% on average and 3.6%
+	// at most; the same build on another seed moves 0.4-0.7%). So each 1% of searches cut costs at
+	// most ~0.07% of its damage:
+	//  - up to 2% (0.15% at worst, under what two runs of one bot differ by): no
+	//    measurable difference, "runs smoothly" (ordinary PCs measured 0.1-0.7%, 2.0% with a
+	//    memory-thrashing program beside it);
+	//  - over 2%: still under ~0.7% at 10%, but not its best: "slightly slower than ideal";
+	//  - over 10%: measurable (a 3-6x tighter time limit, a PC that much slower, cut 1-55% by bot): "slower than the bot needs".
+	// Each is left only well under its line again, so a PC at the line does not flicker.
+	constexpr int kSlightSearchPerMille = 20, kSlightSearchClearPerMille = 10;
+	constexpr int kSlowSearchPerMille = 100, kSlowSearchClearPerMille = 50;
+	// Under this share of its replays with a known date, it chooses among them differently from
+	// the bot its maker fights (an undated import loaded about half different replays and was ~8%
+	// weaker in combos).
+	constexpr int kDatedPercent = 90;
+
+	enum HealthTone { Tone_Good, Tone_Info, Tone_Pending, Tone_Warn, Tone_Bad };
+
+	struct HealthLine
+	{
+		HealthTone tone;
+		std::string text;
+		std::string tip;
+	};
+
+	ImVec4 ToneColour(HealthTone t)
+	{
+		switch (t)
+		{
+		case Tone_Good: return Pal().good;
+		case Tone_Info: return Pal().textSoft;   // neutral: the accent is red in the Christmas look
+		case Tone_Warn: return Pal().gold;
+		case Tone_Bad: return Pal().bad;
+		default: return Pal().textFaint;
+		}
+	}
+
+	// "start training mode..." -> "Start training mode..." (the reason text is a sentence's tail)
+	std::string Capital(std::string s)
+	{
+		if (!s.empty() && (unsigned char)s[0] < 0x80)
+			s[0] = (char)toupper((unsigned char)s[0]);
+		return s;
+	}
+
+	// A status dot: the tone's colour with a soft halo, centred on `c`.
+	void ToneDot(ImDrawList* draw, ImVec2 c, float r, HealthTone tone)
+	{
+		const ImVec4 col = ToneColour(tone);
+		if (tone == Tone_Pending)
+		{
+			// a ring with a turning gap: still measuring
+			const float a = (float)ImGui::GetTime() * 4.0f;
+			draw->PathArcTo(c, r * 0.85f, a, a + 4.6f, 16);
+			draw->PathStroke(Col(col), 0, r * 0.6f);
+			return;
+		}
+		draw->AddCircleFilled(c, r * 1.75f, Col(col, 0.18f), 20);
+		draw->AddCircleFilled(c, r, Col(col), 16);
+	}
+
+	// One line: dot, sentence; the whole row shows its tooltip, and lights up under the mouse so
+	// it reads as something to point at.
+	void DrawHealthLine(const HealthLine& l, int index, bool strong)
+	{
+		// (a narrow window or a big Mod GUI scale wraps the sentence under itself, the dot on its first line)
+		const float em = Em();
+		const float pad = em * 0.45f;
+		const float lineH = ImGui::GetTextLineHeight();
+		const float dotW = em * 1.3f;
+		const float room = (std::max)(em * 6.0f, ImGui::GetContentRegionAvail().x - dotW - em * 0.6f);
+		const ImVec2 ts = ImGui::CalcTextSize(l.text.c_str(), nullptr, false, room);
+		const float h = ts.y + pad;
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float w = dotW + ts.x + em * 0.6f;
+		ImGui::PushID(index);
+		ImGui::InvisibleButton("##health_line", ImVec2(w, h));
+		ImGui::PopID();
+		const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNone) && !l.tip.empty();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		if (hovered)
+			draw->AddRectFilled(ImVec2(p.x - em * 0.3f, p.y), ImVec2(p.x + w, p.y + h), Col(Pal().rowHover), em * 0.35f);
+		ToneDot(draw, ImVec2(p.x + em * 0.45f, p.y + (pad + lineH) * 0.5f), em * 0.24f, l.tone);
+		draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + dotW, p.y + pad * 0.5f),
+			Col(strong ? Pal().text : Pal().textSoft), l.text.c_str(), nullptr, room);
+		LabUi::ItemTip(l.tip.c_str());
+	}
+}
+
+void ReplayAiWindow::DrawHealthLines(int bot)
+{
+	const BotRuntime::Health h = BotRuntime::GetHealth(bot);
+	if (!h.valid)
+		return;
+	std::vector<HealthLine> lines;
+
+	// 1. How much of it loaded, and why not all.
+	if (h.cutByMemory)
+		lines.push_back({ Tone_Warn,
+			FormatText(L("%s of its %s replays loaded: the game ran short of memory").c_str(), Commas(h.replays).c_str(), Commas(h.replaysAll).c_str()),
+			L("It plays from part of what it learned, so it knows fewer situations than the bot its maker fights. Loading it again after restarting the game usually gives it all of them.") });
+	else if (h.capped)
+		lines.push_back({ Tone_Info,
+			FormatText(L("%s of its %s replays loaded: the most that fit at once").c_str(), Commas(h.replays).c_str(), Commas(h.replaysAll).c_str()),
+			L("This bot learned from more than the game can hold at once. It takes every replay against the character it fights first, then the newest ones, so everyone who fights it gets the same ones.") });
+	else if (h.replays + h.replaysAway < h.replaysAll)
+		// Some of its replays could not be read (a damaged or cut-short frames.bin): the files line says why.
+		lines.push_back({ Tone_Warn,
+			FormatText(L("%s of its %s replays loaded: some could not be read").c_str(), Commas(h.replays).c_str(), Commas(h.replaysAll).c_str()),
+			L("Part of its recordings is damaged or missing, so it plays from fewer replays than it learned from. The line about its files below says what to do.") });
+	else
+		lines.push_back({ Tone_Good,
+			FormatText(L("All %s replays loaded").c_str(), Commas(h.replays).c_str()),
+			L("It plays from every replay it learned from.") });
+
+	// 1b. Its files: a copied folder that lost some still loads, and plays weaker without them.
+	if (h.filesMissing || h.filesDamaged)
+	{
+		struct Part { int bit; const char* name; };
+		static const Part kParts[] = {
+			{ BotRuntime::File_Recordings, "part of its recordings (frames.bin)" },
+			{ BotRuntime::File_Network, "its trained network (model.bin)" },
+			{ BotRuntime::File_Routes, "its combo routes (the routescore files)" },
+			{ BotRuntime::File_StepEdges, "where each hit of its combos works (stepedges.tsv)" },
+			{ BotRuntime::File_Moves, "the names of its moves (actions.txt)" },
+			{ BotRuntime::File_Mechanics, "its character's mechanics (mech.bin)" },
+		};
+		auto list = [](int mask) {
+			std::string out;
+			for (const Part& p : kParts)
+				if (mask & p.bit)
+					out += "\n  - " + L(p.name);
+			return out;
+		};
+		std::string tip;
+		if (h.filesMissing)
+			tip += L("Missing:") + list(h.filesMissing);
+		if (h.filesDamaged)
+			tip += (tip.empty() ? "" : "\n") + L("Damaged:") + list(h.filesDamaged);
+		if ((h.filesMissing & BotRuntime::File_Routes) && h.routeModels > 0)
+			tip += "\n" + FormatText(L("(%d of its %d route files are there.)").c_str(), h.routeModels, BotRuntime::kRouteModelsMade);
+		tip += "\n\n" + L("It still plays, but without these it uses less of what it learned than the same bot does elsewhere. Import its .bbcfbot file again, or copy its whole folder again with every file in it.");
+		tip += " " + ((h.filesDamaged & BotRuntime::File_Recordings) ? L("If you made it, Record again in its menu records it anew.")
+			: L("If you made it, Retrain and rescore in its menu makes them again."));
+		const char* text = h.filesMissing && h.filesDamaged ? "Some of its files are missing or damaged: it plays weaker than it should"
+			: h.filesMissing ? "Some of its files are missing: it plays weaker than it should"
+			: "Some of its files are damaged: it plays weaker than it should";
+		lines.push_back({ Tone_Bad, L(text), tip });
+	}
+	// 1c. Trained before its replays changed (added or taken out since): its network, routes or
+	// combo measurements are of other recordings (what BotPipeline calls unfinished).
+	if (h.filesStale)
+		lines.push_back({ Tone_Warn, L("Its training is older than its replays"),
+			L("Replays were added to it or taken out after it was trained, so part of what it plays from was learned from other recordings. Finish it on its card (or Retrain and rescore in its menu) and load it again.") });
+	// 1d. Made by an older mod: it lacks what newer bots learn from.
+	if ((h.recordingVersion > 0 && h.recordingVersion < BotData::kSegmentVersion) ||
+		(h.networkVersion > 0 && h.networkVersion < BotData::kModelVersion) || h.filesOld)
+		lines.push_back({ Tone_Warn, L("Made with an older version of the mod"),
+			L("It was recorded or trained before this version of the mod, so it lacks some of what bots learn from now and plays differently from the same bot made today. If you made it, Retrain and rescore in its menu brings it up to date; if it was shared with you, ask its maker to export it again.") });
+
+	// 2. The matchup it is fighting.
+	if (h.opponent >= 0)
+	{
+		const std::string who = CharName(h.opponent);
+		const std::string fewTip = FormatText(L("A bot plays a matchup best from its own replays of it. With this few against %s, it fills in from what its player did against other characters, which fits this matchup less well. Adding replays against %s to the bot fixes it.").c_str(), who.c_str(), who.c_str());
+		if (h.rereading)
+			lines.push_back({ Tone_Pending, FormatText(L("Loading its replays against %s first...").c_str(), who.c_str()),
+				L("It has more replays than fit at once, so it reads them again with this matchup first. It keeps playing meanwhile and switches over at a calm moment.") });
+		else if (h.vsOpponent == 0)
+			lines.push_back({ Tone_Bad, FormatText(L("No replays against %s: it borrows from other matchups here").c_str(), who.c_str()), fewTip });
+		else if (h.vsOpponent < kFewMatchupReplays)
+			lines.push_back({ Tone_Bad, FormatText(L("Few replays against %s: it borrows from other matchups here").c_str(), who.c_str()),
+				(h.vsOpponent == 1 ? FormatText(L("Only one of its replays is against %s.").c_str(), who.c_str())
+					: FormatText(L("Only %d of its replays are against %s.").c_str(), h.vsOpponent, who.c_str())) + " " + fewTip });
+		else
+			lines.push_back({ Tone_Good, FormatText(L("%s replays against %s").c_str(), Commas(h.vsOpponent).c_str(), who.c_str()),
+				FormatText(L("It knows this matchup from its player's own games against %s.").c_str(), who.c_str()) });
+	}
+
+	// 3. Its replays' dates (an older export left them out).
+	if (h.replays > 0)
+	{
+		if (h.datesKnown == 0)
+			lines.push_back({ Tone_Warn, L("Imported from an older file - ask its maker to export it again"),
+				L("Its file has no replay dates (files exported before mod 9.0.1 left them out). Without them it cannot tell its player's recent games from old ones, so it plays a little differently from the bot its maker fights. A file exported again carries them.") });
+		else if (h.datesKnown * 100 < h.replays * kDatedPercent)
+			lines.push_back({ Tone_Warn, FormatText(L("Dates known for only %s of its %s replays").c_str(), Commas(h.datesKnown).c_str(), Commas(h.replays).c_str()),
+				L("It prefers its player's recent games, and cannot tell how recent the others are, so it plays a little differently from the bot its maker fights. If it was imported, a file exported again by its maker carries every date.") });
+		else
+			lines.push_back({ Tone_Good, L("Replay dates known"),
+				L("It can tell its player's recent games from old ones and prefers the recent ones, like the bot its maker fights.") });
+	}
+
+	// 4. Its settings: Variety is the only one that changes its choices (colour and palette do not).
+	{
+		const BotRuntime::Status rt = BotRuntime::GetStatus(bot);
+		const BotEntry* entry = Find({ rt.steamId, rt.character });
+		const std::string tipTail = L("Set it back to 100% in Settings... in its menu to fight it as its player plays. The setting travels with the bot when it is exported.");
+		if (h.variety > 100)
+			lines.push_back({ Tone_Info, FormatText(L("Set to more variety than its player (%d%%)").c_str(), h.variety),
+				FormatText(L("Its Variety setting is %d%%. At 100%% it strays from its player's usual answer as often as its player did; above that it strays more, so it plays less like its player.").c_str(), h.variety) + " " + tipTail });
+		else if (h.variety < 100)
+			lines.push_back({ Tone_Info, FormatText(L("Set to be more predictable than its player (%d%%)").c_str(), h.variety),
+				FormatText(L("Its Variety setting is %d%%. At 100%% it strays from its player's usual answer as often as its player did; below that it strays less, so it plays less like its player.").c_str(), h.variety) + " " + tipTail });
+		if (entry && entry->variety != h.variety)
+			lines.push_back({ Tone_Info, FormatText(L("Variety changed to %d%%: load it again to use it").c_str(), entry->variety),
+				L("A bot reads its settings when it is loaded. Stop it and press Fight again to play with the new one.") });
+	}
+
+	// 5. Whether this PC keeps up (only while it fights: that is when it is measured).
+	static int speedLevel[2] = {};   // 0 smooth, 1 slightly slower than ideal, 2 slower than it needs
+	if (!h.playing || h.searches < 0)
+		speedLevel[bot & 1] = 0;
+	if (h.playing)
+	{
+		if (h.searches < 0)
+			lines.push_back({ Tone_Pending, L("Checking how it runs on this PC..."),
+				L("The first few seconds of a fight show whether this PC gives the bot the time it needs to choose well.") });
+		else
+		{
+			const int perMille = h.searches > 0 ? (h.searchesCut * 1000 + h.searches / 2) / h.searches : 0;
+			int& level = speedLevel[bot & 1];
+			if (perMille > kSlowSearchPerMille)
+				level = 2;
+			else if (level == 2 && perMille <= kSlowSearchClearPerMille)
+				level = perMille > kSlightSearchClearPerMille ? 1 : 0;
+			else if (level == 0 && perMille > kSlightSearchPerMille)
+				level = 1;
+			else if (level == 1 && perMille <= kSlightSearchClearPerMille)
+				level = 0;
+			// "1.4%" under 10%, "23%" from there
+			const std::string share = perMille < 100 ? FormatText("%d.%d%%", perMille / 10, perMille % 10) : FormatText("%d%%", (perMille + 5) / 10);
+			const int seconds = (std::max)(10, h.searchSeconds);
+			if (level == 2)
+				lines.push_back({ Tone_Warn, L("This PC answers slower than the bot needs"),
+					FormatText(L("In the last %d seconds, %s of its choices ran out of time and settled for a quicker answer, so it plays weaker than on a faster PC (with 40-50%% cut it deals 2-4%% less damage). Closing other programs while you fight helps.").c_str(), seconds, share.c_str()) });
+			else if (level == 1)
+				lines.push_back({ Tone_Warn, L("Runs slightly slower than ideal on this PC"),
+					FormatText(L("In the last %d seconds, %s of its choices ran out of time and settled for a quicker answer. At this rate it costs it very little (under 1%% of its damage), but it is not quite its best: under 2%% makes no measurable difference. Closing other programs while you fight helps.").c_str(), seconds, share.c_str()) });
+			else
+				lines.push_back({ Tone_Good, L("Runs smoothly on this PC"),
+					FormatText(L("In the last %d seconds, %s of its choices ran out of time (under 2%% makes no measurable difference), so it plays as well here as on the fastest PC.").c_str(), seconds, share.c_str()) });
+		}
+	}
+
+	// Everything good folds into one line. A check still running (its speed in a fight's first
+	// seconds, a matchup being read) is not "everything looks right" yet: it shows instead.
+	bool allGood = true;
+	const HealthLine* pending = nullptr;
+	for (const HealthLine& l : lines)
+	{
+		allGood = allGood && (l.tone == Tone_Good || l.tone == Tone_Pending);
+		if (l.tone == Tone_Pending && !pending)
+			pending = &l;
+	}
+
+	ImGui::PushID("health");
+	ImGui::PushID(bot);
+	if (allGood && !m_healthDetails)
+	{
+		// Everything fine: one line, the details a click away.
+		if (pending)
+			DrawHealthLine(*pending, 0, false);
+		else
+			DrawHealthLine({ Tone_Good, L("Loaded fully, everything looks right"),
+				L("Every check passed: it loaded all it can, its files are complete and current, its replay dates are known, its settings are as its player plays, and (while it fights) it knows your matchup and this PC keeps up. Details shows each one.") }, 0, false);
+		ImGui::SameLine(0, Em() * 0.6f);
+	}
+	else
+	{
+		for (size_t i = 0; i < lines.size(); ++i)
+			DrawHealthLine(lines[i], (int)i, lines[i].tone == Tone_Warn || lines[i].tone == Tone_Bad);
+	}
+	if (allGood)
+	{
+		// "Details" / "Less": a quiet link.
+		const std::string label = m_healthDetails ? L("Less") : L("Details");
+		const ImVec2 ts = ImGui::CalcTextSize(label.c_str());
+		const float lh = ImGui::GetTextLineHeight() + Em() * 0.45f;
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		if (ImGui::InvisibleButton("##health_more", ImVec2(ts.x + Em() * 1.1f, lh)))
+			m_healthDetails = !m_healthDetails;
+		const bool hovered = ImGui::IsItemHovered();
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const ImU32 c = Col(hovered ? Pal().accentHover : Pal().textFaint);
+		const float y = p.y + (lh - ts.y) * 0.5f;
+		draw->AddText(ImVec2(p.x, y), c, label.c_str());
+		// a small chevron, down to open, up to close
+		const float s = Em() * 0.22f, cx = p.x + ts.x + Em() * 0.55f, cy = p.y + lh * 0.5f;
+		if (m_healthDetails)
+			draw->AddTriangleFilled(ImVec2(cx - s, cy + s * 0.5f), ImVec2(cx + s, cy + s * 0.5f), ImVec2(cx, cy - s * 0.6f), c);
+		else
+			draw->AddTriangleFilled(ImVec2(cx - s, cy - s * 0.5f), ImVec2(cx + s, cy - s * 0.5f), ImVec2(cx, cy + s * 0.6f), c);
+	}
+	ImGui::PopID();
+	ImGui::PopID();
+}
+
+void ReplayAiWindow::DrawBotHealthCard(int bot)
+{
+	const BotRuntime::Status rt = BotRuntime::GetStatus(bot);
+	if (rt.state == BotRuntime::State_Off)
+		return;
+	const float em = Em();
+	const BotEntry* b = Find({ rt.steamId, rt.character });
+	const std::string title = b && !b->title.empty() ? b->title : rt.botName + "'s " + CharName(rt.character);
+
+	ImGui::PushID("bot_health");
+	ImGui::PushID(bot);
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, Pal().panel);
+	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em, em * 0.8f));
+	ImGui::BeginChild("##card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders);
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor();
+	ImDrawList* draw = ImGui::GetWindowDrawList();
+
+	// The bot in its colours on the left, as tall as the words beside it.
+	const float artH = (std::max)(em * 5.0f, m_healthCardHeight[bot]), artW = artH * 0.62f;
+	{
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		draw->AddRectFilledMultiColor(p, ImVec2(p.x + artW, p.y + artH), Col(Pal().field, 0.35f), Col(Pal().field, 0.35f), Col(Pal().accent, 0.16f), Col(Pal().accent, 0.16f));
+		std::string key;
+		const char* colours = b ? BotPaletteData(*b, key) : nullptr;
+		DrawArt(draw, rt.character, ImVec2(p.x + 6, p.y + 6), ImVec2(p.x + artW - 6, p.y + artH - 4), colours, key);
+		ImGui::Dummy(ImVec2(artW, 1));
+		ImGui::SameLine(0, em * 1.1f);
+	}
+
+	ImGui::BeginGroup();
+	// What it is doing, small and coloured, over its name (the job card's look).
+	BotRuntime::SideDriver* driver = bot == 0 ? BotRuntime::GetSideDriver() : nullptr;
+	const char* driverText = driver && driver->Active() ? driver->Heading(rt.state == BotRuntime::State_Playing) : nullptr;
+	const char* doing = rt.state == BotRuntime::State_Loading ? "Loading"
+		: rt.state == BotRuntime::State_Failed ? "Could not load"
+		: rt.state == BotRuntime::State_Playing ? "Playing" : "Ready";
+	const ImVec4 doingColour = rt.state == BotRuntime::State_Failed ? Pal().bad
+		: rt.state == BotRuntime::State_Playing ? Pal().accentHover
+		: rt.state == BotRuntime::State_Ready ? Pal().good : Pal().textFaint;
+	ImGui::PushFont(nullptr, em * 0.9f);
+	ImGui::TextColored(doingColour, "%s", (bot == 1 ? L("Second bot") + "  -  " + L(doing) : L(doing)).c_str());
+	ImGui::PopFont();
+	ImGui::PushFont(nullptr, em * 1.3f);
+	ImGui::TextUnformatted(title.c_str());
+	ImGui::PopFont();
+
+	switch (rt.state)
+	{
+	case BotRuntime::State_Loading:
+	{
+		// three dots that breathe while it reads its replays
+		const ImVec2 p = ImGui::GetCursorScreenPos();
+		const float lh = ImGui::GetTextLineHeight();
+		for (int k = 0; k < 3; ++k)
+		{
+			const float t = (float)ImGui::GetTime() * 3.0f - k * 0.6f;
+			const float a = 0.3f + 0.7f * (0.5f + 0.5f * sinf(t));
+			draw->AddCircleFilled(ImVec2(p.x + em * (0.3f + k * 0.55f), p.y + lh * 0.5f), em * 0.17f, Col(Pal().accent, a), 12);
+		}
+		ImGui::Dummy(ImVec2(em * 1.9f, lh));
+		ImGui::SameLine(0, em * 0.3f);
+		ImGui::TextColored(Pal().textSoft, "%s", L("Reading its replays...").c_str());
+		break;
+	}
+	case BotRuntime::State_Failed:
+		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+		ImGui::TextColored(Pal().textSoft, "%s", Capital(rt.message).c_str());
+		ImGui::PopTextWrapPos();
+		break;
+	case BotRuntime::State_Ready:
+		// Not an error: where to go to fight it.
+		ImGui::TextColored(Pal().textSoft, "%s", (driverText ? std::string(driverText) : Capital(rt.message)).c_str());
+		ImGui::Dummy(ImVec2(0, em * 0.2f));
+		DrawHealthLines(bot);
+		break;
+	case BotRuntime::State_Playing:
+		ImGui::TextColored(Pal().textSoft, "%s", (driverText ? std::string(driverText)
+			: bot == 1 ? L("Playing your side against the other bot")
+			: BotRuntime::GetStatus(1).state == BotRuntime::State_Playing ? L("Fighting the second bot") : L("Fighting you now")).c_str());
+		ImGui::Dummy(ImVec2(0, em * 0.2f));
+		DrawHealthLines(bot);
+		break;
+	default:
+		break;
+	}
+	if (bot == 1)
+	{
+		ImGui::Dummy(ImVec2(0, em * 0.2f));
+		if (LabUi::Button(L("Remove the second bot").c_str()))
+			BotRuntime::StopBot(1);
+	}
+	ImGui::EndGroup();
+	m_healthCardHeight[bot] = ImGui::GetItemRectSize().y;   // the picture matches it from the next frame
+	ImGui::EndChild();
+	ImGui::PopID();
+	ImGui::PopID();
+	ImGui::Dummy(ImVec2(0, em * 0.3f));
 }

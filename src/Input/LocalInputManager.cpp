@@ -33,6 +33,10 @@ namespace LocalInput
 		// asked microseconds apart, so a call this long after the last poll is a new tick even
 		// if that controller was not asked last time. QPC, not GetTickCount64 (~15.6 ms steps).
 		constexpr double kGameTickBackstopMs = 3.0;
+		// When the last game-tick poll FINISHED. Measured from the end: a poll can itself take
+		// milliseconds (a device's first input, logging), and the controllers of that same tick
+		// asking after it are not a new tick.
+		double g_lastGamePollMs = 0.0;
 
 		double PreciseNowMs()
 		{
@@ -66,9 +70,12 @@ namespace LocalInput
 		ULONGLONG lastInputMs = 0;
 		uint32_t buttons = 0;       // battle word (what the UI shows)
 		uint32_t menuWord = 0;
-		// Typed into the game's text box: keys held when it closed stay out of the game
-		// until released, so the Enter that sent a chat line is not also a fresh press.
-		bool textEntryHoldoff = false;
+		// A keyboard while the game's text box is open: its menu set goes to the game's own
+		// keyboard menu controller instead of the player's pad slot (RecomputeWords).
+		bool textEntryRouted = false;
+		// Menu bits held when that route last changed: kept out of the new destination until
+		// each is released, so the Enter that sent a chat line is not also a fresh press.
+		uint32_t textEntryHeld = 0;
 		bool muteHoldoff = false;   // was muted (Manager::SetGameInputMuted): held controls wait for a release
 		// Diagnostics
 		ULONGLONG connectedAt = 0;
@@ -86,6 +93,7 @@ namespace LocalInput
 		std::vector<std::unique_ptr<Manager::Device>> g_devices;
 		std::unordered_map<std::string, Profile> g_profiles;
 		uint32_t g_words[2][2] = {};   // [side][0 menus, 1 battle]
+		uint32_t g_keyboardMenuWord = 0;   // the game's keyboard menu controller (text box open)
 		bool g_lastGameTextEntry = false;
 		bool g_hasDevice[2] = {};
 
@@ -639,16 +647,15 @@ namespace LocalInput
 			return;
 		if (fromGameHook)
 		{
-			static double s_lastGamePollMs = 0.0;
 			const double preciseNow = PreciseNowMs();
 			if (controllerBit != 0 && (m_controllersSincePoll & controllerBit) == 0
-				&& preciseNow - s_lastGamePollMs < kGameTickBackstopMs)
+				&& preciseNow - g_lastGamePollMs < kGameTickBackstopMs)
 			{
 				m_controllersSincePoll |= controllerBit;
 				return;
 			}
 			m_controllersSincePoll = controllerBit;
-			s_lastGamePollMs = preciseNow;
+			g_lastGamePollMs = preciseNow;
 		}
 		else
 		{
@@ -679,6 +686,8 @@ namespace LocalInput
 		if (fromGameHook)
 			SyncGameKeyConfig();
 		RecomputeWords();
+		if (fromGameHook)
+			g_lastGamePollMs = PreciseNowMs();
 	}
 
 	Side Manager::ChooseSide(const Device& device, const char** why) const
@@ -865,6 +874,7 @@ namespace LocalInput
 	void Manager::RecomputeWords()
 	{
 		uint32_t words[2][2] = {};
+		uint32_t keyboardMenu = 0;
 		bool hasDevice[2] = {};
 		const bool capturing = !g_captureId.empty();
 		const bool gameTextEntry = GameTextEntryOpen();
@@ -872,7 +882,7 @@ namespace LocalInput
 		{
 			g_lastGameTextEntry = gameTextEntry;
 			LOG(1, "[LocalInput] the game's text box %s [%s]\n",
-				gameTextEntry ? "opened: keyboards send no buttons while it is open (pads still do)" : "closed",
+				gameTextEntry ? "opened: keyboards' menu keys go to the game's keyboard controller while it is open, not to the pad the box reads (battle keys unchanged)" : "closed",
 				WhereInGame().c_str());
 			RecordEvent("game text box %s", gameTextEntry ? "opened" : "closed");
 		}
@@ -943,19 +953,31 @@ namespace LocalInput
 				continue; // a mod screen covers the game, or was just closed with this held
 			if (device->snap.kind == DeviceKind::Keyboard && m_overlayWantsKeyboard)
 				continue; // typing into the overlay
+			uint32_t menu = device->menuWord;
 			if (device->snap.kind == DeviceKind::Keyboard)
 			{
-				// Typing into the game's own text box (chat, names). Its confirm and cancel
-				// read the pad-slot controller, which in vanilla never carries the keyboard,
-				// so a keyboard's J/O there would submit or cancel the text box.
-				if (gameTextEntry)
-					device->textEntryHoldoff = true;
-				else if (device->textEntryHoldoff && (device->menuWord | device->buttons) == 0)
-					device->textEntryHoldoff = false;
-				if (device->textEntryHoldoff)
-					continue;
+				// The game's own text box (chat, names) reads confirm and cancel straight off
+				// the pad-slot menu controller, which in vanilla never carries the keyboard, so
+				// a keyboard's J/O there would submit or cancel it. While it is open, a Player 1
+				// keyboard's menu set goes where vanilla's keyboard goes, the game's keyboard
+				// menu controller (wrapper 0 merges it with pad slot 0 for every other menu
+				// reader). The battle set is untouched: the box never reads it, and vanilla's
+				// keyboard keeps playing the match when one starts with the box still open.
+				if (device->textEntryRouted != gameTextEntry)
+				{
+					device->textEntryRouted = gameTextEntry;
+					device->textEntryHeld = device->menuWord;
+				}
+				device->textEntryHeld &= device->menuWord;
+				menu &= ~device->textEntryHeld;
+				if (device->textEntryRouted)
+				{
+					if (device->side == Side_P1)
+						keyboardMenu |= menu;
+					menu = 0; // vanilla has no Player 2 keyboard: kept out while the box is open
+				}
 			}
-			words[device->side][0] |= device->menuWord;
+			words[device->side][0] |= menu;
 			words[device->side][1] |= device->buttons;
 		}
 
@@ -1007,7 +1029,7 @@ namespace LocalInput
 					if (device->side != side || !device->snap.connected || !device->snap.controls.any())
 						continue;
 					from += (from.empty() ? "" : "; ") + device->snap.id + " " + HeldText(device->snap) + " -> " +
-						ButtonsText(device->buttons) + (device->textEntryHoldoff ? " (held back)" : "");
+						ButtonsText(device->buttons) + (device->textEntryRouted ? " (text box open)" : "");
 				}
 				LOG(1, "[LocalInput] in match: P%d battle input %s (from %s)%s\n", side + 1, ButtonsText(battle).c_str(),
 					from.empty() ? "no device" : from.c_str(), matchLines == 60 ? " [last line for this match]" : "");
@@ -1017,6 +1039,7 @@ namespace LocalInput
 		for (int side = 0; side < 2; ++side)
 			for (int set = 0; set < 2; ++set)
 				g_words[side][set] = CleanDirections(words[side][set]);
+		g_keyboardMenuWord = CleanDirections(keyboardMenu);
 		g_hasDevice[0] = hasDevice[0];
 		g_hasDevice[1] = hasDevice[1];
 
@@ -1040,6 +1063,12 @@ namespace LocalInput
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		return g_words[side][battle ? 1 : 0];
+	}
+
+	uint32_t Manager::KeyboardMenuWord() const
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		return g_keyboardMenuWord;
 	}
 
 	void Manager::SyncGameKeyConfig()
@@ -1334,7 +1363,7 @@ namespace LocalInput
 			WhereInGame().c_str(), Settings::settingsIni.autoUpdateControllers ? "on" : "off",
 			g_backend && g_backend->SteamInputLikely() ? "ACTIVE" : "not seen",
 			m_overlayWantsKeyboard ? "yes" : "no", g_captureId.empty() ? "no" : g_captureId.c_str());
-		LOG(1, "[LocalInput] game text box open: %s\n", GameTextEntryOpen() ? "yes (keyboards send no buttons)" : "no");
+		LOG(1, "[LocalInput] game text box open: %s\n", GameTextEntryOpen() ? "yes (keyboard menu keys go to the game's keyboard controller)" : "no");
 		for (int side = 0; side < 2; ++side)
 			LOG(1, "[LocalInput] P%d: has device %s; menus get %s; battle gets %s\n", side + 1, g_hasDevice[side] ? "yes" : "NO",
 				ButtonsText(g_words[side][0]).c_str(), ButtonsText(g_words[side][1]).c_str());

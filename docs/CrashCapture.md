@@ -114,6 +114,22 @@ Confirmation that it is crash-only, not a scene-change hook: a full normal sessi
 `DEBUG.txt` (1086 lines, menus, character select, matches) contains **zero** occurrences.
 In the one reporter log where it appears, it is the final line before the log stops dead.
 
+Precisely, `0x0044E740` is the SE **translator** WinMain installs (`_set_se_translator` at
+`0x0044EDA3`, on the branch where the import call at `0x0044ED5F` returns 0) around `try { 0x00482C00(1) }
+catch(...) { return -1; }`. It returns normally, so the `catch(...)` takes the fault and the
+game leaves through `exit(-1)`. Steam names the dump `<exe>_<build>_crash_<time>C<n>.mdmp`
+(`bbcf_2104_...`, `bbcf_im_4gb_2104_...` for the old 4 GB copy) and writes it to the
+**game folder**.
+
+**Ghost Bots worker copies (2026-12-22).** A hidden worker that crashes is restarted by the
+main copy, one launch every 4 s at most, so a build whose workers keep crashing left a Steam
+dump in the game folder every ~4 s (534 after an hour) and a mod bundle per crash, each
+pruning an older bundle, so the player's own crash reports went too. Now, in workers only:
+`SteamAPI_WriteMiniDump` is detoured to a no-op (hooks_detours.cpp), and `WriteCrashBundle`
+keeps one bundle per session of the main copy; later worker crashes are counted in
+`BBCF_IM\CrashReports\WorkerCrashes.txt` and leave one `[Crash] Worker copy crash N ...
+code at module+offset` line in the worker's log (`DEBUG_worker<k>_try<n>.txt`).
+
 ## What each layer buys
 
 | layer | mechanism | covers | admin? |
@@ -364,8 +380,7 @@ ls -d /mnt/c/ProgramData/Microsoft/Windows/WER/ReportArchive/*BBCF*
 
 An `Exception Offset` plus `0x400000` is a static address you can look straight up in
 `tools/bbcf_disasm_ascii.txt`. That is how the table at the top of this document was built,
-and it is enough to identify a crash site without any dump at all. `bbcf-crash-triage`
-automates the search.
+and it is enough to identify a crash site without any dump at all.
 
 ## Heap corruption: what a bundle can and cannot answer (2026-09-04)
 

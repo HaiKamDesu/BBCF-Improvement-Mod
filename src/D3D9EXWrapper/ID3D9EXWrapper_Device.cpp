@@ -20,6 +20,7 @@
 #include "Game/HatRenderer.h"
 #include "Game/MatchState.h"
 #include "Game/PerformanceMonitor.h"
+#include "Audio/AudioTimingDiag.h"
 #include "Hooks/hooks_bbcf.h"
 #include "Hooks/HookManager.h"
 #include "Hooks/hooks_customGameModes.h"
@@ -27,6 +28,7 @@
 #include "Hooks/hooks_system_input.h"
 #include "Overlay/WindowManager.h"
 #include "Overlay/Window/ScrWindow.h"
+#include "Palette/PaletteSlots.h"
 
 #include <steam_api.h>
 
@@ -50,6 +52,8 @@ Direct3DDevice9ExWrapper::Direct3DDevice9ExWrapper(IDirect3DDevice9Ex** ppReturn
 	placeHooks_bbcf();
 	placeHooks_palette();
 	placeHooks_CustomGameModes();
+	// After every signature scan, so none of them can ever see the bytes it writes.
+	PaletteSlots::ApplyAtBoot();
 	HookManager::LogScanSummary("hook placement");
 }
 
@@ -462,6 +466,8 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 		// PC performance panel: folds its frame/rollback timings into a report twice a
 		// second and exchanges it with the opponent. One compare on the other frames.
 		PerformanceMonitor::Tick();
+		// LogAudioTiming: one settings read per frame when off.
+		AudioTimingDiag::OnRenderFrame();
 	}
 	if (s_endSceneProbeBudget > 0)
 	{

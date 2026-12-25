@@ -548,12 +548,14 @@ static void RotateSessionLogFile(const wchar_t* logPath, const wchar_t* stem, co
     SYSTEMTIME st = {};
     FileTimeToSystemTime(&attr.ftLastWriteTime, &stUtc);
     SystemTimeToTzSpecificLocalTime(nullptr, &stUtc, &st);
+    // Runs at every boot, under the user's install folder: a path past MAX_PATH must not end
+    // the process in swprintf_s. MoveFileExW could not make it anyway; the old log is dropped.
     wchar_t dest[MAX_PATH];
-    swprintf_s(dest, L"%s\\%s_%04u%02u%02u_%02u%02u%02u%s",
+    const int destLen = _snwprintf_s(dest, _TRUNCATE, L"%s\\%s_%04u%02u%02u_%02u%02u%02u%s",
         HistoryDirPathW(), stem, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
         extension);
 
-    if (!MoveFileExW(logPath, dest, MOVEFILE_REPLACE_EXISTING))
+    if (destLen < 0 || !MoveFileExW(logPath, dest, MOVEFILE_REPLACE_EXISTING))
     {
         // Better to lose the old copy than to keep appending to it forever.
         DeleteFileW(logPath);

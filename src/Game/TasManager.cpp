@@ -9,6 +9,7 @@
 #include "Game/SnapshotApparatus/SnapshotSlotPool.h"
 #include "Game/characters.h"
 #include "Hooks/hooks_battle_input.h"
+#include "Network/TestLink.h"
 #include "Overlay/Window/FrameHistory/FrameHistoryWindow.h"
 #include "Overlay/WindowManager.h"
 
@@ -311,9 +312,10 @@ void TasManager::Enter() {
 
     auto* frameHistory = WindowManager::GetInstance().GetWindowContainer()
         ->GetWindow<FrameHistoryWindow>(WindowType_FrameHistory);
-    if (frameHistory && !frameHistory->IsOpen()) {
-        frameHistory->Open();
-        m_frameHistoryOpenedByTas = true;
+    // Shown for the whole session whatever "Show frame bar" says; the setting is not written.
+    if (frameHistory) {
+        frameHistory->SetForced(1);
+        m_frameHistoryForcedByTas = true;
     }
 }
 
@@ -330,17 +332,17 @@ void TasManager::Exit() {
 
     g_gameVals.isFrameFrozen = false;
     g_gameVals.framesToReach = 0;
-    if (m_frameHistoryOpenedByTas) {
+    if (m_frameHistoryForcedByTas) {
         auto* frameHistory = WindowManager::GetInstance().GetWindowContainer()
             ->GetWindow<FrameHistoryWindow>(WindowType_FrameHistory);
         if (frameHistory) {
-            frameHistory->Close();
+            frameHistory->SetForced(-1); // back to "Show frame bar"
         }
     }
 
-    m_frameHistoryOpenedByTas = false;
+    m_frameHistoryForcedByTas = false;
     m_playbackUiHidden = false;
-    m_frameHistoryWasOpenBeforePlayback = false;
+    m_frameHistoryForcedBeforePlayback = kFrameHistoryNothingSaved;
     m_runState = TasRunState::Idle;
     m_active = false;
     m_playhead = 0;
@@ -413,7 +415,48 @@ void TasManager::FinishMovieRun(bool completed) {
     }
 }
 
+#ifdef BBCF_DEV_TOOLS
+// "tas.test <step>" (developer builds, TestLink; docs/TestLink.md): drives the TAS session
+// without its window, for checking what entering, playback and leaving do to the frame bar.
+//   enter | savebase | neutral <frames> | play | present | stop | exit | state
+// Each step logs "[TasTest] <step>: active, run state, frame bar forced/open, setting".
+namespace {
+void TasTestState(const char* step) {
+    TasManager& tas = TasManager::Instance();
+    auto* frameHistory = WindowManager::GetInstance().GetWindowContainer()
+        ->GetWindow<FrameHistoryWindow>(WindowType_FrameHistory);
+    LOG(1, "[TasTest] %s: active=%d playing=%d base=%d movie=%u bar forced=%d open=%d setting=%d\n", step,
+        tas.IsActive() ? 1 : 0, tas.IsPlaybackRunning() ? 1 : 0, tas.HasBaseSnapshot() ? 1 : 0,
+        static_cast<unsigned int>(tas.GetRecordedFrameCount()),
+        frameHistory ? frameHistory->GetForced() : -9, frameHistory && frameHistory->IsOpen() ? 1 : 0,
+        Settings::settingsIni.frameHistoryEnabled ? 1 : 0);
+}
+void RegisterTasTestCommand() {
+    static bool done = false;
+    if (done || !TestLink::Active()) return;
+    done = true;
+    TestLink::RegisterCommand("tas.test", [](const std::string& args) {
+        std::istringstream in(args);
+        std::string step;
+        in >> step;
+        TasManager& tas = TasManager::Instance();
+        if (step == "enter") tas.Enter();
+        else if (step == "savebase") tas.SaveBaseSnapshot();
+        else if (step == "neutral") { size_t n = 60; in >> n; tas.InsertNeutralFrames(tas.GetRecordedFrameCount(), n); }
+        else if (step == "play") tas.StartPlayback(false);
+        else if (step == "present") tas.StartPlayback(true);
+        else if (step == "stop") tas.StopPlayback(false);
+        else if (step == "exit") tas.Exit();
+        TasTestState(step.c_str());
+    });
+}
+}
+#endif
+
 void TasManager::Update() {
+#ifdef BBCF_DEV_TOOLS
+    RegisterTasTestCommand();
+#endif
     if (m_active && !IsInTrainingMatch()) {
         Exit();
         return;
@@ -548,9 +591,9 @@ void TasManager::StartPlayback(bool presentationMode) {
     m_playbackUiHidden = presentationMode;
     auto* frameHistory = WindowManager::GetInstance().GetWindowContainer()
         ->GetWindow<FrameHistoryWindow>(WindowType_FrameHistory);
-    m_frameHistoryWasOpenBeforePlayback = frameHistory && frameHistory->IsOpen();
     if (frameHistory) {
-        frameHistory->Close();
+        m_frameHistoryForcedBeforePlayback = frameHistory->GetForced();
+        frameHistory->SetForced(0);
     }
 
     if (presentationMode) {
@@ -588,10 +631,11 @@ void TasManager::StopPlayback(bool completed) {
     m_presentationMode = false;
     auto* frameHistory = WindowManager::GetInstance().GetWindowContainer()
         ->GetWindow<FrameHistoryWindow>(WindowType_FrameHistory);
-    if (frameHistory && m_frameHistoryWasOpenBeforePlayback) {
-        frameHistory->Open();
+    // Only what StartPlayback saved: a stop with no playback started leaves the bar alone.
+    if (frameHistory && m_frameHistoryForcedBeforePlayback != kFrameHistoryNothingSaved) {
+        frameHistory->SetForced(m_frameHistoryForcedBeforePlayback);
     }
-    m_frameHistoryWasOpenBeforePlayback = false;
+    m_frameHistoryForcedBeforePlayback = kFrameHistoryNothingSaved;
     if (restoreB) {
         m_runState = TasRunState::PausedAtMovieFrame;
         LoadBaseSnapshot();

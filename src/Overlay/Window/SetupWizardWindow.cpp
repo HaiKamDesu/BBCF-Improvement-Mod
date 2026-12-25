@@ -71,8 +71,10 @@ namespace
 bool SetupWizardWindow::IsNewPlayer()
 {
 	const auto& s = Settings::settingsIni;
+	// LargeAddressSpace is not looked at: since 9.0.1 the first start turns it on by itself
+	// (LaaExe::OnProcessAttach), before this runs, so it is 1 on a brand-new install too.
 	return !s.setupWizardDone && s.uploadReplayData == -1 && s.allowPaletteDownloads == -1 &&
-		!s.musicShareAsked && s.largeAddressSpace == -1;
+		!s.musicShareAsked;
 }
 
 void SetupWizardWindow::AddQuestion(const std::string& name, const std::string& title, LabUi::Icon icon, std::function<void()> draw,
@@ -108,7 +110,8 @@ void SetupWizardWindow::Start(bool askWine)
 	m_steps.push_back(welcome);
 
 	// The questions, in the order the separate popups come in (WindowContainer's queue), with
-	// 4 GB mode last: choosing it restarts the game when the wizard finishes.
+	// 4 GB mode last: choosing it restarts the game when the wizard finishes. 4 GB mode is only
+	// asked under plain Wine (LaaExe::ShouldAsk); everywhere else it is on by default.
 	AddQuestion("Replays", "Replay uploads", LabUi::Icon_Upload,
 		[this]() { ReplayDBPopupWindow::DrawBody(&m_upload, false); },
 		[this]() { return std::string(ReplayDBPopupWindow::AnswerName(m_upload)); },

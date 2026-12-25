@@ -1,4 +1,5 @@
 #include "PaletteFolderLoader.h"
+#include "PaletteSlots.h"
 
 #include "impl_format.h"
 #include "impl_templates.h"
@@ -251,6 +252,7 @@ namespace
 		}
 		else
 		{
+			TerminatePalInfoStrings(fileContents.palData.palInfo);
 			OverwritePalNameFromFileName(entry.fileName, fileContents.palData);
 			PushPaletteInto(charIndex, charSet, fileContents.palData);
 		}
@@ -356,12 +358,14 @@ namespace
 void PaletteFolderLoader_ReadSlots(PaletteSlotsResult& out)
 {
 	const int charCount = getCharactersCount();
+	// 24, or 48/100 with more colour slots; palettes.ini keys past it are ignored (and kept).
+	const int slotCount = PaletteSlots::Count();
 
 	out.slots.clear();
 	out.slots.resize(charCount);
 	for (int i = 0; i < charCount; i++)
 	{
-		out.slots[i].assign(PALETTE_SLOT_COUNT, std::string());
+		out.slots[i].assign(slotCount, std::string());
 	}
 	out.loadOnlinePalettes = true;
 	out.read = false;
@@ -412,7 +416,7 @@ void PaletteFolderLoader_ReadSlots(PaletteSlotsResult& out)
 				break;
 			sectionBuffer.assign(sectionBuffer.size() * 2, L'\0');
 		}
-		std::vector<bool> seen(PALETTE_SLOT_COUNT, false);
+		std::vector<bool> seen(slotCount, false);
 
 		for (const wchar_t* line = sectionBuffer.data();
 			line < sectionBuffer.data() + length && *line; line += wcslen(line) + 1)
@@ -440,7 +444,7 @@ void PaletteFolderLoader_ReadSlots(PaletteSlotsResult& out)
 			wchar_t* keyEnd = nullptr;
 			const long slot = wcstol(key.c_str(), &keyEnd, 10);
 			if (key.empty() || *keyEnd != L'\0' || std::to_wstring(slot) != key ||
-				slot < 1 || slot > PALETTE_SLOT_COUNT || seen[slot - 1])
+				slot < 1 || slot > slotCount || seen[slot - 1])
 			{
 				continue;
 			}

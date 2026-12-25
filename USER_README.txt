@@ -19,6 +19,7 @@ What this mod provides
 - PC & connection stats (Ctrl+F2): whose PC or connection is causing lag, with optional on-screen icons
 - Any keyboard or controller on either side, with separate keyboards for P1 and P2
 - 4 GB mode: runs the game with 4 GB of memory instead of 2, against out-of-memory crashes
+  (on by default: the first start turns it on and restarts the game once; Settings turns it off)
 - Options to improve the performance of the game even further
 - More flexibility to change the graphics options
 - Change avatars and accessories in online rooms/lobbies without going back into menu

@@ -2,7 +2,7 @@
 #include <cstdint>
 
 // Test automation support: lets a script drive the game as fast as it can safely go.
-// Off for players. On only when the automation tool (bbcf-agentctl) asked for it, by writing
+// Off for players. On only when the automation tool (bbcfctl) asked for it, by writing
 // BBCF_IM\automation.flag in the game folder with an expiry time, or by the environment
 // variable BBCF_IM_AUTOMATION=1. A flag left behind expires on its own, so a forgotten file can
 // never change a normal session.
@@ -141,6 +141,18 @@ namespace Automation
 		Cmd_ReplayAiPackage = 10,  // dev: BBCF_IM\replayai_package.txt "export <steamid> <char> <path>" or "import <path>" (BotPackage)
 		Cmd_OpenWindow = 12,       // dev: args WindowType_ index, 1 open / 0 close (UI screenshots without clicking through the menu)
 		Cmd_ReplayAiEval = 11,     // dev: plays the evaluation plan BBCF_IM\replayai_eval.txt (BotEval), log in replayai_eval.txt.out.csv
+		// args: 1 opens the game's own text box (GAMESTEAM_VirtualKeyboard, the one lobby chat and
+		// names use) through its open function, the way room chat opens it; 0 logs its state (open,
+		// step, input focus, text). Test helper for keyboard input while the box is open: -4 when
+		// it is already open, -2 when the box does not exist yet.
+		Cmd_TextBox = 13,
+		// dev: arg sample index (-1 = all) - measures sample names with a '^' byte through the game's
+		// own text layout (CaretTextGuard), result in DEBUG.txt. Unfixed, a bad sample asserts.
+		Cmd_TextWidth = 14,
+		// dev: args sample index (-1 = all), vanilla (1 = the game's own strncpy_s: a long sample
+		// fast-fails the game, the bug). Runs sample Steam names through the lobby name copy at
+		// 0x0046B8D4 (LongNameCopyGuard), result in DEBUG.txt.
+		Cmd_LongNameCopy = 15,
 	};
 
 	enum TeleportTarget

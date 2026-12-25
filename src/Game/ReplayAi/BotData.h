@@ -346,6 +346,11 @@ namespace BotData
 	int ReplayColour(const char* filename, int side);
 	// The match date in a cached replay file (year*10000 + month*100 + day), 0 when unknown.
 	int ReplayDate(const char* filename);
+	// Dates every replay of a bot's frames.bin missing from its dates.tsv, from the replay files on
+	// this PC, and adds them to dates.tsv. The load dates only the replays it reads in, and a build's
+	// tests hold a fifth of them out: an export right after a build carried the dates of the rest
+	// only. Returns how many replays stay undated (their replay file is not here).
+	int FillReplayDates(const std::wstring& botFolder);
 
 	// The versions a bot was made with: the oldest recording version in its frames.bin
 	// (against kSegmentVersion) and its network's model version in model.bin (against
