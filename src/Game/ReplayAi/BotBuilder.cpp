@@ -8,6 +8,7 @@
 #include "ReplaySim.h"
 
 #include "Core/Localization.h"
+#include "Core/crashdump.h"
 #include "Core/OfflineMode.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
@@ -119,6 +120,9 @@ namespace
 	// <plan>.copy<pid>.out.csv; when the test is over the logs are put together, in plan order, as
 	// the plan's log. g_evalWholePlan: the plan of the test this copy plays.
 	std::wstring g_evalWholePlan;
+	// A test that may go on after it was cut short (StartEval, resume; BotEval::PrepareResume): this copy logs to its
+	// copy log as well, and the logs (the kept ones of the runs that stopped too) are put together at the end.
+	bool g_evalMerge = false;
 	bool MergeTestLogs(std::string& error);
 	void PlayTest(const BotEval::Plan& plan);
 	std::wstring CopyLogPath(const std::wstring& plan) { return plan + L".copy" + std::to_wstring(GetCurrentProcessId()); }
@@ -723,6 +727,16 @@ namespace
 		return BotData::IsPool(g_status.request.steamId) ? BotData::PoolShard(filename) : g_status.request.character;
 	}
 
+	// The address space at the end of every replay: a long test (Ghost Bots' combo routes) plays hundreds in
+	// one session beside the bots it loaded, and a crash for want of room shows here first.
+	void LogAddressSpace()
+	{
+		char space[200], heaps[600];
+		DescribeAddressSpaceForLog(space, sizeof(space));
+		DescribeHeapsForLog(heaps, sizeof(heaps));
+		LOG(1, "[BotBuilder] %s; %s\n", space, heaps);
+	}
+
 	// Every replay of a build is played on the training stage (54): one loaded battle serves
 	// replays of every stage (battle reuse), and it is the lightest stage to simulate (2026-11-20:
 	// 600 replays 207 s against 222-230 s on stage 16; a stage's own scene update costs 145 to
@@ -1036,19 +1050,39 @@ namespace
 	// The game's sound while replays play for a build or a test: muted (the Windows mixer's
 	// mute for this process), and put back as it was when it ends, muted or not. The hidden
 	// copies mute themselves for good (BotFarm).
+	//
+	// Windows remembers an app's mute in the mixer from one run to the next, so a game that
+	// crashed (or was killed) mid-build started muted every time after, until the player found
+	// BBCF in the volume mixer (Vega 12-25). A file says "the mod muted it": written before the
+	// mute, removed once the sound is put back, and found at the next start (RestoreSoundAfterCrash).
 	bool g_muteSaved = false, g_wasMuted = false;
+	std::wstring MuteMarkerPath() { return GamePathW(L"BBCF_IM\\sound_muted_by_bot_build.txt"); }
 	void MuteForReplays()
 	{
 		if (g_muteSaved || BotFarm::IsWorker())
 			return;
 		bool was = false;
+		if (!BotFarm::ProcessMute(&was, nullptr))
+			return;
+		// Only a mute of ours needs undoing: a player who had BBCF muted already keeps it muted.
+		if (!was)
+		{
+			FILE* f = nullptr;
+			if (_wfopen_s(&f, MuteMarkerPath().c_str(), L"wb") == 0 && f)
+			{
+				fputs("The game's sound was muted for a bot build or test. If this file is still here when the game starts, the mod unmutes it.\r\n", f);
+				fclose(f);
+			}
+		}
 		const bool on = true;
-		if (BotFarm::ProcessMute(&was, &on))
+		if (BotFarm::ProcessMute(nullptr, &on))
 		{
 			g_muteSaved = true;
 			g_wasMuted = was;
 			LOG(1, "[BotBuilder] sound muted while replays play (it was %s)\n", was ? "muted already" : "on");
 		}
+		else if (!was)
+			DeleteFileW(MuteMarkerPath().c_str());
 	}
 	void RestoreSound()
 	{
@@ -1056,7 +1090,47 @@ namespace
 			return;
 		g_muteSaved = false;
 		BotFarm::ProcessMute(nullptr, &g_wasMuted);
+		DeleteFileW(MuteMarkerPath().c_str());
 		LOG(1, "[BotBuilder] sound put back (%s)\n", g_wasMuted ? "muted" : "on");
+	}
+
+	// The start after a build that never got to RestoreSound. The game opens its audio some
+	// seconds into the boot and Windows applies the remembered mute to the session then, so the
+	// unmute is repeated a few times, 3 s apart, before the file goes.
+	void RestoreSoundAfterCrash()
+	{
+		static int state = 0;   // 0 not looked yet, 1 restoring, 2 done
+		static int done = 0;
+		static ULONGLONG lastTry = 0;
+		if (state == 2 || BotFarm::IsWorker())
+			return;
+		if (state == 0)
+		{
+			state = GetFileAttributesW(MuteMarkerPath().c_str()) != INVALID_FILE_ATTRIBUTES ? 1 : 2;
+			if (state == 1)
+				LOG(1, "[BotBuilder] the last bot build or test ended without putting the sound back; unmuting\n");
+			return;
+		}
+		if (g_muteSaved)
+		{
+			state = 2;   // a new build muted it again and owns the file now
+			return;
+		}
+		if (GetTickCount64() - lastTry < 3000)
+			return;
+		lastTry = GetTickCount64();
+		bool was = false;
+		const bool off = false;
+		if (BotFarm::ProcessMute(&was, &off))
+		{
+			if (done == 0 || was)
+				LOG(1, "[BotBuilder] sound unmuted after the interrupted build (it was %s)\n", was ? "muted" : "on");
+			if (++done >= 4)
+			{
+				DeleteFileW(MuteMarkerPath().c_str());
+				state = 2;
+			}
+		}
 	}
 
 	void Finish(Stage stage, const std::string& messageIn)
@@ -1073,7 +1147,7 @@ namespace
 			BotEval::Close();
 			BotRuntime::Stop();
 			g_eval = false;
-			if (g_farm && BotFarm::IsMain() && !g_evalWholePlan.empty())
+			if (((g_farm && BotFarm::IsMain()) || g_evalMerge) && !g_evalWholePlan.empty())
 			{
 				// this copy's log is closed: the test's log is every copy's
 				std::string error;
@@ -1083,6 +1157,10 @@ namespace
 					shownMessage = error;
 				}
 			}
+			// a test that does not go on (one copy, logged as the plan's own log): nothing reads its commit lines
+			else if (!g_farm && !BotFarm::IsWorker() && !g_evalWholePlan.empty())
+				DeleteFileW((g_evalWholePlan + L".commit").c_str());
+			g_evalMerge = false;
 		}
 		BotRecorder::Abort();
 		ReplaySim::SetTickObserver(nullptr);
@@ -1350,7 +1428,7 @@ namespace
 	{
 		if (g_eval)
 		{
-			BotEval::EndReplay();
+			BotEval::EndReplay(!g_cancel);
 			if (g_currentJob >= 0)
 			{
 				std::lock_guard<std::mutex> lock(g_mutex);
@@ -1408,13 +1486,29 @@ namespace
 				BotRecorder::MarkRejected(g_status.request.steamId, TargetCharacter(filename), filename, "desync");
 			}
 		}
+		// With hidden copies, the bot gets this replay only if the request still has a place for it
+		// (BotFarm::ReserveRecord, taken before the frames are packed and written, which is when the
+		// main copy hears of it).
+		bool reserved = false, refused = false;
+		if (g_farm && BotRecorder::Active() && BotRecorder::FramesCollected() > 0)
+		{
+			reserved = BotFarm::ReserveRecord();
+			if (!reserved)
+			{
+				LOG(1, "[BotBuilder] the build has all its replays: this one is not written\n");
+				BotRecorder::Abort();
+				refused = true;
+			}
+		}
 		const int frames = BotRecorder::Finish();
+		if (reserved && frames <= 0)
+			BotFarm::ReleaseRecord();
 		if (frames > 0)
 		{
 			++g_status.recorded;
 			g_status.frames += frames;
 		}
-		else if (!g_cancel)
+		else if (!g_cancel && !refused)
 			++g_status.skipped;   // a replay left half way because the build stopped is not a bad replay
 		{
 			std::lock_guard<std::mutex> lock(g_mutex);
@@ -1459,6 +1553,7 @@ namespace
 		LOG(1, "[BotBuilder] timing: load %llu ms, intro %llu ms, play %llu ms (intro frames %d, %d at 4x, %ld draws skipped so far)\n",
 			g_tBattle - g_tStart, (g_tFight ? g_tFight : g_tOver) - g_tBattle, g_tOver - (g_tFight ? g_tFight : g_tBattle),
 			g_introFrames, g_introFastFrames, ReplaySim::DrawCommandsSkipped());
+		LogAddressSpace();
 		g_introFrames = 0;
 		g_introFastFrames = 0;
 		FinishReplay(total);
@@ -2045,6 +2140,7 @@ namespace
 	// How long the copies sat with nothing downloaded to play (the downloads behind the
 	// recording): logged every minute and at the end, the number the time estimate is checked on.
 	unsigned long long g_starvedMs = 0, g_lastFarmTick = 0, g_lastStarveLog = 0;
+	unsigned long long g_allTakenSinceMs = 0;   // a build's places all taken since (FarmTick)
 
 	void FarmTick()
 	{
@@ -2107,6 +2203,15 @@ namespace
 					}
 				}
 				bool done = t.recorded >= target;
+				// Every place taken (BotFarm::ReserveRecord) but not every count in: a copy that took one
+				// writes it in the same frame, so a count still missing after a few seconds belongs to a
+				// copy that died writing it, and nothing more can be recorded anyway.
+				if (BotFarm::RecordsLeft() > 0)
+					g_allTakenSinceMs = 0;
+				else if (!g_allTakenSinceMs)
+					g_allTakenSinceMs = GetTickCount64();
+				else if (!done && GetTickCount64() - g_allTakenSinceMs > 5000)
+					done = true;
 				if (!done && waiting + flying == 0 && exhausted)
 					done = true;   // nothing left anywhere
 				else if (!done && !exhausted && waiting < t.copies + 1 && g_moreAskedAt != (int)fetchSize)
@@ -2233,6 +2338,7 @@ bool StartFarmWorker(std::string& whyNot)
 		g_eval = true;
 		g_exhausted = true;
 		g_evalWholePlan.clear();   // the copy that started the test puts the logs together
+		g_evalMerge = false;
 		g_status.request.playerName = "evaluation";
 		PlayTest(plan);
 		LOG(1, "[BotBuilder] worker joined the test of steam %llu char %d\n", (unsigned long long)g_status.request.steamId, g_status.request.character);
@@ -2271,13 +2377,15 @@ namespace
 	}
 
 	// Every <plan>.copy*.out.csv (from an earlier test of the plan too: deleted at the start).
-	std::vector<std::wstring> TestLogs(const std::wstring& plan)
+	// suffix ".done": the copies' progress markers (BotEval), which a copy deletes when its log
+	// closes; only a copy that crashed leaves one, deleted at the start of the next test as well.
+	std::vector<std::wstring> TestLogs(const std::wstring& plan, const wchar_t* suffix = L".out.csv")
 	{
 		std::vector<std::wstring> out;
 		const size_t slash = plan.find_last_of(L"\\/");
 		const std::wstring folder = slash == std::wstring::npos ? std::wstring() : plan.substr(0, slash + 1);
 		WIN32_FIND_DATAW fd;
-		HANDLE h = FindFirstFileW((plan + L".copy*.out.csv").c_str(), &fd);
+		HANDLE h = FindFirstFileW((plan + L".copy*" + suffix).c_str(), &fd);
 		if (h == INVALID_HANDLE_VALUE)
 			return out;
 		do
@@ -2289,16 +2397,28 @@ namespace
 
 	// Every copy's log as the plan's: one header, the rows in plan order (the order one copy
 	// writes them). A replay played twice (a copy restarted after hanging in it) keeps the
-	// copy that wrote the most of it.
+	// copy that wrote the most of it. With the logs kept from runs of the test that were cut
+	// short (BotEval::KeptLogs). Read twice instead of held: where each replay's rows are, then
+	// copied from there (a test's rows run to hundreds of MB, in a 32-bit game).
 	bool MergeTestLogs(std::string& error)
 	{
+		std::vector<std::wstring> logs = TestLogs(g_evalWholePlan);
+		for (const std::wstring& kept : BotEval::KeptLogs(g_evalWholePlan))
+			logs.push_back(kept);
+		struct Piece { long long at = 0, bytes = 0; };
+		struct Rows { size_t file = 0; size_t count = 0; std::vector<Piece> pieces; };
 		std::string header;
-		// job -> (file, rows)
-		std::map<int, std::pair<size_t, std::vector<std::string>>> best;
-		const std::vector<std::wstring> logs = TestLogs(g_evalWholePlan);
+		std::map<int, Rows> best;   // job -> the log that holds the most of it
+		std::vector<FILE*> files(logs.size(), nullptr);
+		auto closeAll = [&files]() {
+			for (FILE*& f : files)
+				if (f)
+					fclose(f);
+		};
+		static char line[16384];
 		for (size_t k = 0; k < logs.size(); ++k)
 		{
-			FILE* f = nullptr;
+			FILE*& f = files[k];
 			// shared, and asked again for a few seconds: a copy that just stopped may still hold it
 			for (int attempt = 0; attempt < 50 && !f; ++attempt)
 			{
@@ -2310,46 +2430,99 @@ namespace
 			{
 				LOG(1, "[BotBuilder] test: %ls cannot be read (%lu)\n", logs[k].c_str(), GetLastError());
 				error = L("the results of one of the game copies could not be read");
+				closeAll();
 				return false;
 			}
-			std::map<int, std::vector<std::string>> mine;
-			static char line[4096];
+			std::map<int, Rows> mine;
 			bool first = true;
+			int lastJob = INT_MIN;
+			long long at = _ftelli64(f);
 			while (fgets(line, sizeof(line), f))
 			{
+				const size_t n = strlen(line);
+				const long long next = _ftelli64(f);
+				if (n == 0 || line[n - 1] != '\n')
+				{
+					if (feof(f))
+						break;   // a row cut short (a copy that died writing it)
+					LOG(1, "[BotBuilder] test: %ls has a row over %zu bytes\n", logs[k].c_str(), sizeof(line));
+					error = L("the results of one of the game copies could not be read");
+					closeAll();
+					return false;
+				}
 				if (first)
 				{
 					first = false;
 					if (header.empty())
 						header = line;
-					continue;
 				}
-				mine[atoi(line)].push_back(line);
+				else
+				{
+					const int job = atoi(line);
+					Rows& r = mine[job];
+					if (job == lastJob && r.pieces.back().at + r.pieces.back().bytes == at)
+						r.pieces.back().bytes += next - at;
+					else
+						r.pieces.push_back({ at, next - at });
+					++r.count;
+					lastJob = job;
+				}
+				at = next;
 			}
-			fclose(f);
 			for (auto& job : mine)
 			{
+				if (job.second.count == 0)
+					continue;
+				job.second.file = k;
 				auto it = best.find(job.first);
-				if (it == best.end() || job.second.size() > it->second.second.size())
-					best[job.first] = { k, std::move(job.second) };
+				if (it == best.end() || job.second.count > it->second.count)
+					best[job.first] = std::move(job.second);
 			}
 		}
 		FILE* out = nullptr;
 		if (header.empty() || _wfopen_s(&out, (g_evalWholePlan + L".out.csv").c_str(), L"wb") != 0 || !out)
 		{
 			error = L("cannot write the test log");
+			closeAll();
 			return false;
 		}
 		fputs(header.c_str(), out);
 		size_t rows = 0;
+		bool readOk = true;
+		static char buf[65536];
 		for (const auto& job : best)
-			for (const std::string& r : job.second.second)
+		{
+			FILE* f = files[job.second.file];
+			for (const Piece& p : job.second.pieces)
 			{
-				fputs(r.c_str(), out);
-				++rows;
+				if (_fseeki64(f, p.at, SEEK_SET) != 0)
+				{
+					readOk = false;
+					continue;
+				}
+				for (long long left = p.bytes; left > 0; )
+				{
+					const size_t want = (size_t)(std::min)(left, (long long)sizeof(buf));
+					const size_t got = fread(buf, 1, want, f);
+					if (got == 0)
+					{
+						readOk = false;
+						break;
+					}
+					fwrite(buf, 1, got, out);
+					left -= (long long)got;
+				}
 			}
-		fclose(out);
-		LOG(1, "[BotBuilder] test: %zu copies' logs put together: %zu replays, %zu rows\n", logs.size(), best.size(), rows);
+			rows += job.second.count;
+		}
+		const bool written = fclose(out) == 0;
+		closeAll();
+		if (!readOk || !written)
+		{
+			error = L("cannot write the test log");
+			return false;
+		}
+		LOG(1, "[BotBuilder] test: %zu logs put together: %zu replays, %zu rows\n", logs.size(), best.size(), rows);
 		return true;
 	}
 
@@ -2376,8 +2549,10 @@ namespace
 	}
 }
 
-bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
+bool StartEval(const std::wstring& planPathIn, std::string& whyNot, bool resume, int* playedBefore)
 {
+	if (playedBefore)
+		*playedBefore = -1;
 	std::wstring planPath = planPathIn;
 	if (Busy())
 	{
@@ -2391,22 +2566,52 @@ bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
 		return false;
 	// Its replays over hidden copies of the game as well, on a build's queue (BotFarm).
 	const int wholeJobs = (int)plan.jobs.size();
+	// The same test cut short before: only the replays it had not played to their end (BotEval::PrepareResume),
+	// each still under its place in the plan (its seed, its rows), and the kept logs put together with this run's.
+	std::vector<bool> playedJobs;
+	const int played = resume ? BotEval::PrepareResume(planPath, wholeJobs, playedJobs) : -1;
+	const int jobsLeft = wholeJobs - (std::max)(0, played);
+	if (playedBefore)
+		*playedBefore = played;
 	int workers = 0, maxWorkers = 0;
 	if (!BotFarm::IsWorker())
-		TestWorkers(wholeJobs, workers, maxWorkers);
-	for (const std::wstring& old : TestLogs(planPath))
-		DeleteFileW(old.c_str());
+		TestWorkers(jobsLeft, workers, maxWorkers);
+	for (const wchar_t* suffix : { L".out.csv", L".done", L".commit" })
+		for (const std::wstring& old : TestLogs(planPath, suffix))
+			DeleteFileW(old.c_str());
 	g_evalWholePlan = planPath;
-	g_farm = workers > 0 && BotFarm::Create(plan.steamId, plan.character, wholeJobs, workers, maxWorkers, planPath);
+	g_evalMerge = resume;
+	if (resume && jobsLeft <= 0)
+	{
+		// every replay played already (it stopped after the last one): its log is the kept ones
+		std::string error;
+		if (!MergeTestLogs(error))
+		{
+			g_evalMerge = false;
+			whyNot = error;
+			return false;
+		}
+		g_evalMerge = false;
+		g_status = Status();
+		g_status.stage = Stage_Done;
+		g_status.progress = 1.f;
+		g_status.request.steamId = plan.steamId;
+		g_status.request.character = plan.character;
+		g_status.request.playerName = "evaluation";
+		LOG(1, "[BotBuilder] evaluation: all %d replay plays were played before it stopped: their logs put together\n", wholeJobs);
+		return true;
+	}
+	g_farm = workers > 0 && BotFarm::Create(plan.steamId, plan.character, jobsLeft, workers, maxWorkers, planPath);
 	g_launchesHeld = false;
 	LoadWaitLimits();
 	if (g_farm)
 		HoldWorkerLaunches();
-	if (!BotEval::Open(g_farm ? CopyLogPath(planPath) : planPath, plan, whyNot))
+	if (!BotEval::Open(g_farm || g_evalMerge ? CopyLogPath(planPath) : planPath, plan, whyNot))
 	{
 		if (g_farm)
 			BotFarm::Close();
 		g_farm = false;
+		g_evalMerge = false;
 		return false;
 	}
 	{
@@ -2415,6 +2620,7 @@ bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
 		{
 			whyNot = "the last build is still stopping";
 			BotEval::Close();
+			g_evalMerge = false;
 			return false;
 		}
 		g_jobs.clear();
@@ -2425,7 +2631,7 @@ bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
 		// Each replay is played from the side the bot recorded it from (its frames.bin): a
 		// bot whose key is not a player (a group bot, a replay search) has no player to look
 		// for in the file, and "the player is not in this replay" skipped its whole exam
-		// (Kisshin+'s group bot, 2026-11-22). The same side as before for a player's own bot.
+		// (Kishin+'s group bot, 2026-11-22). The same side as before for a player's own bot.
 		std::map<std::string, int> recordedSide;
 		BotData::ForEachSegment(BotData::BotFolder(plan.steamId, plan.character) + L"\\frames.bin", [&recordedSide](const BotData::SegmentHeader& h) {
 			if (h.filename[31] != BotData::kAugmentMark)
@@ -2435,6 +2641,8 @@ bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
 		g_evalSidesKnown = !plan.jobs.empty();
 		for (size_t i = 0; i < plan.jobs.size(); ++i)
 		{
+			if (i < playedJobs.size() && playedJobs[i])
+				continue;
 			Job job;
 			job.entry.filename = plan.jobs[i].filename;
 			job.entry.winner = -1;
@@ -2466,7 +2674,7 @@ bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
 	MuteForReplays();
 	g_status.request.steamId = plan.steamId;
 	g_status.request.character = plan.character;
-	g_status.request.replayCount = wholeJobs;
+	g_status.request.replayCount = jobsLeft;
 	g_status.request.playerName = "evaluation";
 	g_status.request.fromList = g_evalSidesKnown || (BotFarm::IsWorker() && BotFarm::FromList());   // play the recorded sides
 	g_status.message = "Loading the bot for the evaluation...";
@@ -2482,6 +2690,8 @@ bool StartEval(const std::wstring& planPathIn, std::string& whyNot)
 	PlayTest(plan);
 	LOG(1, "[BotBuilder] evaluation start: %d replay plays, holdout %d/%d, %d-frame windows%s\n", (int)plan.jobs.size(),
 		plan.holdoutRem, plan.holdoutMod, plan.windowFrames, g_farm ? ", with hidden copies of the game" : "");
+	if (played > 0)
+		LOG(1, "[BotBuilder] evaluation goes on where it stopped: %d of %d replay plays played already, %d left\n", played, wholeJobs, jobsLeft);
 	return true;
 }
 
@@ -2881,6 +3091,7 @@ bool WatchReplay(const std::wstring& path, std::string& whyNot)
 
 void OnFrame()
 {
+	RestoreSoundAfterCrash();
 	LeaveForWatchTick();
 	WatchTick();
 	if (!Busy())
@@ -3008,6 +3219,7 @@ void OnFrame()
 				LOG(1, "[BotBuilder] timing: load %llu ms, intro %llu ms, play %llu ms (intro frames %d, %d at 4x, %ld draws skipped so far)\n",
 					g_tBattle - g_tStart, (g_tFight ? g_tFight : g_tOver) - g_tBattle, g_tOver - (g_tFight ? g_tFight : g_tBattle),
 					g_introFrames, g_introFastFrames, ReplaySim::DrawCommandsSkipped());
+				LogAddressSpace();
 				g_introFrames = 0;
 				g_introFastFrames = 0;
 				FinishReplay(total);

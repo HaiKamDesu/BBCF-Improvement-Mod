@@ -11,6 +11,7 @@
 //   ui.shot <path>          the next frame, overlay included, saved as a 32-bit BMP
 //   ui.drag x1 y1 x2 y2 [r|alt]  press, glide, release (alt: Alt held)
 //   ui.key [ctrl+][shift+]<a-z|enter|space|left|right|up|down|[|]|delete|escape>
+//   ui.hotkey <binding>     a mod hotkey pressed ("Ctrl+F12"), focus or not; also answers a rebind prompt
 //   ui.wheel x y n [ctrl]   n notches there (ctrl: Ctrl held)
 //   ui.colours <char> [slot]  every colour slot of a character (Palette/ColourSlotArt.h); -1 closes
 // The overlay's mouse comes from these, not from Windows, until ui.release.

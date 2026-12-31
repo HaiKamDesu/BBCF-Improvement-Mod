@@ -108,6 +108,7 @@ namespace MusicShare
 		std::string deciderTitle; // what they play
 		bool synced = false;      // this side hears it
 		bool overridden = false;  // this side chose something else
+		bool leftByChoice = false;   // ...by leaving the party (LeaveParty): until "Listen along"
 		bool downloading = false;
 		std::string downloadTitle;
 		float progress = 0.0f;
@@ -172,6 +173,15 @@ namespace MusicShare
 	// first (play it just here, or suggest it / as a DJ play it for everyone).
 	bool ShouldAskBeforePlaying();
 	std::string OwnerName();
+	// In someone else's party and listening along right now (not left it): an action that would
+	// change the song here (Next, Stop, a CD just for this side) leaves the party, so asks first.
+	bool InParty();
+	// Leaves the owner's party on purpose (Kam 12-29: Next, Stop, "Play it just for me"): this side
+	// plays its own music, a match start does not bring it back, until "Listen along"
+	// (ListenAlongNow) or the room ends. Logged, and a notice on the toast. False (nothing done)
+	// when not in someone's party (deciding, not listening along, or left already).
+	bool LeaveParty(const char* why);
+	bool LeftByChoice();
 
 	// ---- Requests (suggestions) ------------------------------------------------------------
 	bool CanSuggest();            // online and the other side decides
@@ -201,6 +211,7 @@ namespace MusicShare
 	// Short notices for the in-game toast ("Kam played your request"...), oldest first.
 	struct Notice { std::string text; bool good = true; uint32_t frame = 0; };
 	bool PopNotice(Notice& out);
+	void Notify(const std::string& text, bool good);   // one more of them
 	uint32_t Frame();
 
 	// Debug: the whole path a shared song takes except Steam (made ready, checked, stored,

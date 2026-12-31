@@ -34,8 +34,13 @@ static void LogMusic(const char* fmt, ...) {
     vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, args);
     va_end(args);
     
-    LOG(1, "%s", buf);
-    if (g_imGuiLogger) {
+    // The overlay logger copies every line into DEBUG.txt itself ("[Overlay] [music] ..."), so
+    // writing it here too put each music line in the file twice.
+    if (!g_imGuiLogger || !g_imGuiLogger->IsLogEnabled()) {
+        LOG(1, "%s", buf);
+        return;
+    }
+    {
         std::ostringstream oss;
         oss << "[music] ";
         oss << buf;
@@ -63,21 +68,54 @@ int MusicManager::RegisterSharedTrack(const std::string& pacRelNoExt, const std:
 
 namespace {
 	// The match song's slot buffer as the last load left it (streaming, see WritePlaying).
-	struct PlayingBuffer { int trackId = -1; unsigned serial = 0; unsigned char* data = nullptr; size_t size = 0; uintptr_t slotMgr = 0; uintptr_t getSoundObj = 0; };
+	// slot: 0x3E (the mod's PlayTrack) or 0x3F (the match's first song, loaded by the game's match
+	// loader in place of the game's song, see MatchSongEntry: 2026-12-28, a shared song that opens
+	// the match while it still arrives is filled in there).
+	struct PlayingBuffer { int trackId = -1; unsigned serial = 0; unsigned char* data = nullptr; size_t size = 0; uintptr_t slotMgr = 0; uintptr_t getSoundObj = 0; int slot = 0x3E; };
 	PlayingBuffer g_playing;
 	unsigned g_playingSerial = 0;
 
 	void* CurrentSlotObject() {
 		typedef void* (__thiscall *Fn)(void*, int);
-		__try { return g_playing.getSoundObj ? ((Fn)g_playing.getSoundObj)((void*)g_playing.slotMgr, 0x3E) : nullptr; }
+		__try { return g_playing.getSoundObj ? ((Fn)g_playing.getSoundObj)((void*)g_playing.slotMgr, g_playing.slot) : nullptr; }
 		__except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 	}
+}
+
+// GetSoundObj (0x47CA50) is *(slotMgr + slot * 8): the file slots are {data, size} pairs.
+static void NotePlayingFromLoaderSlot(int trackId) {
+	const uintptr_t modBase = (uintptr_t)GetModuleHandleA(nullptr);
+	const uintptr_t slotMgr = modBase + 0x0088E4C8;   // SOUND_SLOT_MGR_RVA
+	constexpr int kMatchSongSlot = 0x3F;
+	unsigned char* data = nullptr;
+	uint32_t size = 0;
+	__try {
+		data = *(unsigned char* const*)(slotMgr + kMatchSongSlot * 8);
+		size = *(const uint32_t*)(slotMgr + kMatchSongSlot * 8 + 4);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) { data = nullptr; size = 0; }
+	if (!data || !size) return;
+	g_playing.trackId = trackId;
+	g_playing.serial = ++g_playingSerial;
+	g_playing.data = data;
+	g_playing.size = size;
+	g_playing.slotMgr = slotMgr;
+	g_playing.getSoundObj = modBase + 0x0007CA50;     // GET_SOUND_OBJ_RVA
+	g_playing.slot = kMatchSongSlot;
 }
 
 unsigned MusicManager::PlayingSerial(int trackId) {
 	MusicManager& mm = GetMusicManager();
 	if (!mm.IsInMatch() || mm.m_currentTrackId != trackId || g_playing.trackId != trackId || !g_playing.data) return 0;
+	// The loader's slot: once the match's load is done (the game reads the file into it meanwhile).
+	if (g_playing.slot != 0x3E && !mm.MatchStarted()) return 0;
 	return CurrentSlotObject() == g_playing.data ? g_playing.serial : 0;
+}
+
+bool MusicManager::PlayingHolds(int trackId, unsigned serial, size_t offset, const void* data, size_t size) {
+	if (!serial || PlayingSerial(trackId) != serial || offset > g_playing.size || size > g_playing.size - offset) return false;
+	__try { return memcmp(g_playing.data + offset, data, size) == 0; }
+	__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 bool MusicManager::WritePlaying(int trackId, unsigned serial, size_t offset, const void* data, size_t size) {
@@ -341,6 +379,84 @@ static int GameSongToTrackId(int gameValue) {
 		return -1;
 	}
 }
+int MusicManager::TrackIdOfGameSong(int gameValue) { return GameSongToTrackId(gameValue); }
+
+// netData (FUN_004A0FE0 returns its static at 0xCAD0C0): +0x6A20 is the match's BGM id as
+// Battle_SetupOnline 0x69C3B0 reads it (docs/Decompilation/MusicSelect.md, "Online sync").
+// +0x6A66 is its "decided" flag: Msg16_Handler 0x49BE10 stores the id only while it is 0 and
+// then sets it.
+static bool ReadOnlineMatchSetting(int& raw, bool& decided) {
+	constexpr uintptr_t kNetDataRva = 0x008AD0C0;   // 0xCAD0C0 - 0x400000
+	raw = -1;
+	decided = false;
+	__try {
+		const uintptr_t net = (uintptr_t)GetModuleHandleA(nullptr) + kNetDataRva;
+		raw = *reinterpret_cast<const unsigned short*>(net + 0x6A20);
+		decided = *reinterpret_cast<const unsigned char*>(net + 0x6A66) != 0;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		raw = -1;
+		decided = false;
+	}
+	return raw >= 0;
+}
+
+// The flag is not cleared when a match ends: a set flag after a match is that match's song until
+// the game clears it for the next one (a ranked match's flow start, a rematch). Kam vs Creigh,
+// 12-28 ranked: the coming match was announced as the last one's song (024, Science Fiction)
+// 3 s before the game cleared the flag and 4 s before the real one (010) was decided. So once
+// a match ran with the flag set, it counts only after the game has cleared it (or stored
+// another id).
+static bool g_onlineSettingStale = false;
+static int g_onlineSettingStaleRaw = -1;
+
+void MusicManager::TrackOnlineMatchSetting() {
+	int raw;
+	bool decided;
+	if (!ReadOnlineMatchSetting(raw, decided)) return;
+	if (GetMusicManager().IsInMatch()) {
+		if (decided) {
+			if (!g_onlineSettingStale)
+				LogMusic("MusicManager: online song setting 0x%X belongs to this match from now on\n", raw);
+			g_onlineSettingStale = true;
+			g_onlineSettingStaleRaw = raw;
+		}
+		return;
+	}
+	if (g_onlineSettingStale && (!decided || raw != g_onlineSettingStaleRaw)) {
+		LogMusic("MusicManager: online song setting %s (0x%X, was 0x%X): the next match's counts again\n",
+			decided ? "changed" : "cleared by the game", raw, g_onlineSettingStaleRaw);
+		g_onlineSettingStale = false;
+	}
+}
+
+bool MusicManager::OnlineMatchSettingStale() { return g_onlineSettingStale; }
+
+bool MusicManager::TestWriteOnlineMatchSetting(int raw, bool decided) {
+	constexpr uintptr_t kNetDataRva = 0x008AD0C0;
+	__try {
+		const uintptr_t net = (uintptr_t)GetModuleHandleA(nullptr) + kNetDataRva;
+		*reinterpret_cast<unsigned short*>(net + 0x6A20) = (unsigned short)raw;
+		*reinterpret_cast<unsigned char*>(net + 0x6A66) = decided ? 1 : 0;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+	LogMusic("MusicManager: test: online song setting 0x%X%s written\n", raw, decided ? " decided" : "");
+	return true;
+}
+
+int MusicManager::OnlineMatchGameSong(int* rawOut) {
+	TrackOnlineMatchSetting();
+	int raw = -1;
+	bool decided = false;
+	ReadOnlineMatchSetting(raw, decided);
+	if (rawOut) *rawOut = raw;
+	if (raw < 0 || !decided || g_onlineSettingStale) return -1;
+	const int slot = raw & ~0x300;
+	return slot < kGameSongSlots && GameSongToTrackId(slot) >= 0 ? slot : -1;
+}
+
 static int TrackIdToGameSong(int trackId) {
 	if (trackId < 0) return -1;
 	for (int slot = 0; slot < kGameSongSlots; ++slot)
@@ -474,38 +590,55 @@ std::string MusicManager::GetSongTimeString() const {
 // "BGM_<id>_<FILE>" is followed by that track's title (the keys are BBCF.exe's table at
 // 0x9DC4D0). English is read because the Jukebox UI is not in the game's languages and the
 // titles are English in every one of them anyway.
+// Runs on the mod's init thread (BgmReplacementManager builds its catalogue from this list
+// before the game's boot audio init), so it reads the file in one go and walks the UTF-16 text
+// in place: through a char-by-char istreambuf_iterator and a wistringstream, the 700 KB file
+// took ~390 ms there in a Debug build.
 static std::map<int, std::string> ReadGameBattleTrackTitles() {
     std::map<int, std::string> titles;
-    std::ifstream file(GetGameDirectoryW() + L"\\data\\localize\\eng_idlist.txt", std::ios::binary);
-    if (!file) {
+    const std::wstring path = GetGameDirectoryW() + L"\\data\\localize\\eng_idlist.txt";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    LARGE_INTEGER size = {};
+    std::vector<wchar_t> text;
+    bool ok = file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &size) && size.QuadPart < 64ll * 1024 * 1024;
+    if (ok) {
+        // UTF-16LE, read straight into wchar_t (x86 is little-endian); a trailing odd byte is dropped.
+        text.resize((size_t)(size.QuadPart / 2));
+        DWORD read = 0;
+        ok = text.empty() || (ReadFile(file, text.data(), (DWORD)(text.size() * 2), &read, NULL) && read == text.size() * 2);
+    }
+    if (file != INVALID_HANDLE_VALUE)
+        CloseHandle(file);
+    if (!ok) {
         LogMusic("MusicManager: eng_idlist.txt not readable; keeping built-in track titles\n");
         return titles;
     }
-    std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    size_t start = (bytes.size() >= 2 && (unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE) ? 2 : 0;
-    std::wstring text;
-    text.reserve(bytes.size() / 2);
-    for (size_t i = start; i + 1 < bytes.size(); i += 2) {
-        text.push_back(static_cast<wchar_t>((unsigned char)bytes[i] | ((unsigned char)bytes[i + 1] << 8)));
-    }
 
-    std::wistringstream lines(text);
-    std::wstring line;
+    const size_t start = (!text.empty() && text[0] == 0xFEFF) ? 1 : 0;
     int pendingId = -1;
-    while (std::getline(lines, line)) {
-        if (!line.empty() && line.back() == L'\r') line.pop_back();
+    for (size_t at = start; at < text.size(); ) {
+        size_t endOfLine = at;
+        while (endOfLine < text.size() && text[endOfLine] != L'\n') ++endOfLine;
+        const size_t next = endOfLine + 1;
+        if (endOfLine > at && text[endOfLine - 1] == L'\r') --endOfLine;
+        const wchar_t* line = text.data() + at;
+        const size_t length = endOfLine - at;
+        at = next;
         if (pendingId >= 0) {
             // A full-width space sits in "Plastic Night II"; the overlay font has no glyph.
-            std::replace(line.begin(), line.end(), L'\x3000', L' ');
-            const int size = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), nullptr, 0, nullptr, nullptr);
-            std::string utf8(size, '\0');
-            WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), &utf8[0], size, nullptr, nullptr);
+            std::wstring title(line, length);
+            std::replace(title.begin(), title.end(), L'\x3000', L' ');
+            const int bytes = WideCharToMultiByte(CP_UTF8, 0, title.c_str(), (int)title.size(), nullptr, 0, nullptr, nullptr);
+            std::string utf8(bytes, '\0');
+            if (bytes > 0)
+                WideCharToMultiByte(CP_UTF8, 0, title.c_str(), (int)title.size(), &utf8[0], bytes, nullptr, nullptr);
             if (!utf8.empty()) titles[pendingId] = utf8;
             pendingId = -1;
             continue;
         }
-        if (line.size() > 8 && line.compare(0, 4, L"BGM_") == 0 && iswdigit(line[4])) {
-            pendingId = _wtoi(line.c_str() + 4);
+        if (length > 8 && wcsncmp(line, L"BGM_", 4) == 0 && iswdigit(line[4])) {
+            pendingId = (int)wcstol(line + 4, nullptr, 10);
         }
     }
     LogMusic("MusicManager: read %d battle track titles from the game\n", (int)titles.size());
@@ -1164,6 +1297,8 @@ namespace {
     volatile LONG g_openerLoaded = -1;     // the track the loader took for the coming match
     volatile LONG g_openerLoadedFor = -1;  // the game song slot it stood in for
     volatile LONG g_openerLoadedTick = 0;
+    volatile LONG g_loaderSlot = -1;       // the game song the loader was last asked for (any match)
+    volatile LONG g_loaderSlotTick = 0;
     uintptr_t g_matchSongBack = 0;
     bool g_matchSongHooked = false;
 
@@ -1177,6 +1312,8 @@ namespace {
             original = nullptr;
         }
         InterlockedExchange(&g_openerLoaded, -1);
+        InterlockedExchange(&g_loaderSlot, slot);
+        InterlockedExchange(&g_loaderSlotTick, (LONG)GetTickCount());
         if (slot < 0 || slot >= kGameSongSlots) return original;
         int track = -1;
         AcquireSRWLockShared(&g_openerLock);
@@ -1274,6 +1411,11 @@ namespace {
 
 void MusicManager::SetPeekFollowOpener(int (*provider)()) { g_peekFollowOpener = provider; }
 
+int MusicManager::LastMatchLoaderSlot(unsigned* tick) {
+    if (tick) *tick = (unsigned)g_loaderSlotTick;
+    return (int)g_loaderSlot;
+}
+
 void MusicManager::ClearPublishedOpener() {
     AcquireSRWLockExclusive(&g_openerLock);
     g_openerShared.track = -1;
@@ -1352,6 +1494,9 @@ void MusicManager::AdoptLoadedOpener(int trackId, int gameSong) {
     }
     AdoptGameSong(trackId);
     m_reclockGameSong = false;
+    // The file the loader read sits in the match song's file slot (0x3F): a shared song still
+    // arriving is filled in there as it comes (WritePlaying), as it is in the mod's own slot.
+    NotePlayingFromLoaderSlot(trackId);
     // The song playing is this track, whatever the game's song id reads; but the banks are the
     // game's own (m_modControllingBgm / m_customBgmLoaded stay false: nothing to clear at the
     // match's end, the confirm dialog or a scene exit, exactly as for the game's own song).
@@ -3060,6 +3205,7 @@ bool MusicManager::PlayTrackPhysically(uintptr_t modBase, int trackId, const cha
 	g_playing.size = fileSize;
 	g_playing.slotMgr = soundSlotMgrAddr;
 	g_playing.getSoundObj = (uintptr_t)getSoundObj;
+	g_playing.slot = BGM_SLOT_INDEX;
 
 	// Parse the FPAC container to locate the .xsb (Sound Bank) and .xwb (Wave
 	// Bank) streams. Walks the file table so it works for ANY filename length

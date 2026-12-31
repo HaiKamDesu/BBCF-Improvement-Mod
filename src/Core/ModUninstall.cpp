@@ -5,6 +5,7 @@
 #include "Core/logger.h"
 #include "Core/NvidiaProfileMirror.h"
 #include "Core/utils.h"
+#include "Core/FileImport.h"
 #include "Game/ReplayFiles/ReplayLinks.h"
 
 #include <Windows.h>
@@ -29,6 +30,7 @@ namespace ModUninstall
 	bool UninstallAndExit(bool keepUserData, std::string* error)
 	{
 		ReplayLinks::Unregister();   // bbcfim:// (the link program goes with the BBCF_IM folder)
+		FileImport::Unregister();    // double-click on the mod's file types
 		std::string updater;
 		if (!LoadEmbeddedResource(L"BBCFIMUpdater.exe", updater) || updater.size() < 2 || updater[0] != 'M' || updater[1] != 'Z')
 		{

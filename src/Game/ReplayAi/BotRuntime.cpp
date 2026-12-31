@@ -1,6 +1,7 @@
 #include "BotRuntime.h"
 #include "Palette/PaletteSlots.h"
 
+#include "Core/crashdump.h"
 #include "Core/HighMemoryReserve.h"
 #include "BotData.h"
 #include "BotCharRules.h"
@@ -4190,6 +4191,12 @@ namespace
 			LOG(1, "[BotRuntime] loaded %s (char %d): %d replays, %zu cases, %zu actions, %llu ms (%d replays left out: player away); cap %zu, against %d first, %llu MB of address space free\n",
 				name.c_str(), character, replays, model->cases.size(), model->actionIds.size(), (unsigned long long)(GetTickCount64() - t0), model->replaysAway,
 				args.maxCases, preferOpp, FreeAddressMB());
+			{
+				char space[200], heaps[600];
+				DescribeAddressSpaceForLog(space, sizeof(space));
+				DescribeHeapsForLog(heaps, sizeof(heaps));
+				LOG(1, "[BotRuntime] after the load: %s; %s\n", space, heaps);
+			}
 		}).detach();
 	}
 
@@ -8805,3 +8812,113 @@ void EvalReset(uint32_t seed, int bot)
 	g_snapCount[g_b] = 0;
 }
 }
+
+#ifdef BBCF_DEV_TOOLS
+namespace BotRuntime
+{
+namespace
+{
+	// FNV-1a over bytes, chained.
+	uint64_t Fnv(uint64_t h, const void* data, size_t size)
+	{
+		const unsigned char* p = static_cast<const unsigned char*>(data);
+		for (size_t i = 0; i < size; ++i)
+			h = (h ^ p[i]) * 1099511628211ull;
+		return h;
+	}
+	template <class V> uint64_t FnvVec(uint64_t h, const V& v)
+	{
+		const uint64_t n = v.size();
+		h = Fnv(h, &n, sizeof(n));
+		return v.empty() ? h : Fnv(h, v.data(), v.size() * sizeof(v[0]));
+	}
+	// A case-index list map, in key order (an unordered_map iterates in hash order).
+	template <class M> uint64_t FnvLists(uint64_t h, const M& m)
+	{
+		std::vector<typename M::key_type> keys;
+		for (const auto& e : m)
+			keys.push_back(e.first);
+		std::sort(keys.begin(), keys.end());
+		for (const auto& k : keys)
+		{
+			h = Fnv(h, &k, sizeof(k));
+			h = FnvVec(h, m.at(k));
+		}
+		return h;
+	}
+}
+}
+
+// Dev (no game needed): reads bots the way a test does - every key at once, each on its own thread - and
+// writes what they hold (a hash of the cases, the per-case columns and the case lists) and the address
+// space after, to `out`. spec: "<steamId> <character> <holdoutMod> <holdoutRem> <maxCases>" per bot, ';' between.
+extern "C" __declspec(dllexport) int __cdecl BBCF_IM_DevLoadBots(const char* spec, char* out, int outSize)
+{
+	using namespace BotRuntime;
+	struct Job { unsigned long long steam = 0; int character = 0, mod = 0, rem = 0; size_t cap = kMaxCases; };
+	std::vector<Job> jobs;
+	std::string all(spec ? spec : "");
+	size_t at = 0;
+	while (at <= all.size())
+	{
+		const size_t end = (std::min)(all.find(';', at), all.size());
+		Job j;
+		unsigned cap = 0;
+		if (sscanf_s(all.substr(at, end - at).c_str(), "%llu %d %d %d %u", &j.steam, &j.character, &j.mod, &j.rem, &cap) >= 4)
+		{
+			if (cap)
+				j.cap = cap;
+			jobs.push_back(j);
+		}
+		at = end + 1;
+	}
+	std::vector<std::shared_ptr<Model>> models(jobs.size());
+	std::vector<std::string> lines(jobs.size());
+	std::vector<std::thread> threads;
+	for (size_t i = 0; i < jobs.size(); ++i)
+		threads.emplace_back([&, i] {
+			auto model = std::make_shared<Model>();
+			int replays = 0;
+			std::string name, error;
+			bool ok = false;
+			try
+			{
+				ok = LoadModel(jobs[i].steam, jobs[i].character, jobs[i].mod, jobs[i].rem, false, *model, replays, name, error, -1, jobs[i].cap);
+			}
+			catch (...)
+			{
+				error = "threw";
+			}
+			const Model& m = *model;
+			uint64_t h = 1469598103934665603ull;
+			for (size_t c = 0; c < m.cases.size(); ++c)
+				h = Fnv(h, &m.cases[c], sizeof(Case));
+			uint64_t cols = 1469598103934665603ull;
+			for (const auto* v : { &m.comboLeft, &m.comboLeftTrue, &m.comboLeftHit, &m.comboLeftLock, &m.oppHitstun, &m.sinceHit,
+				&m.oppBurst, &m.burstCut, &m.wallUse, &m.dropTry, &m.routeMinMargin, &m.routeNextMargin, &m.routeHits, &m.selfLand,
+				&m.oppLand, &m.odAge, &m.odLeft })
+				cols = FnvVec(cols, *v);
+			uint64_t lists = FnvLists(FnvLists(1469598103934665603ull, m.byPair), m.byPlan);
+			char line[400];
+			sprintf_s(line, "%llu_%d %s: %s, %d replays, %zu cases, cut by memory %d, cases %016llx, columns %016llx, lists %016llx",
+				jobs[i].steam, jobs[i].character, name.c_str(), ok ? "ok" : error.c_str(), replays, m.cases.size(), m.cutByMemory ? 1 : 0,
+				h, cols, lists);
+			lines[i] = line;
+			models[i] = model;
+		});
+	for (auto& t : threads)
+		t.join();
+	std::string text;
+	for (const auto& l : lines)
+		text += l + "\n";
+	char space[200], heaps[600];
+	DescribeAddressSpaceForLog(space, sizeof(space));
+	DescribeHeapsForLog(heaps, sizeof(heaps));
+	text += std::string(space) + "\n" + heaps + "\n";
+	strncpy_s(out, outSize, text.c_str(), _TRUNCATE);
+	LOG(1, "[BotRuntime] dev load:\n%s", text.c_str());
+	static std::vector<std::shared_ptr<Model>> s_kept;   // loaded until the next call, as a test holds them
+	s_kept = models;
+	return (int)jobs.size();
+}
+#endif

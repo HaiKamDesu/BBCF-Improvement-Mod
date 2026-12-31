@@ -104,7 +104,7 @@ namespace
 
 	void BigText(const char* text, ImU32 color, float scale)
 	{
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
+		LabUi::PushFontPx(ImGui::GetFontSize() * scale);
 		ImGui::PushStyleColor(ImGuiCol_Text, color);
 		ImGui::TextUnformatted(text);
 		ImGui::PopStyleColor();
@@ -846,7 +846,7 @@ void LocalInputPanel::Draw()
 	const std::vector<DeviceView> devices = manager.Devices();
 #ifdef BBCF_DEV_TOOLS
 	static bool s_registered = false;
-	if (!s_registered && TestLink::Active())
+	if (!s_registered && TestLink::TestCopy())
 	{
 		s_registered = true;
 		TestLink::RegisterCommand("ctl.ui", [](const std::string& what) { g_devOpen = what; });

@@ -155,7 +155,7 @@ namespace
 		}
 		char text[16];
 		_snprintf_s(text, _TRUNCATE, score >= 0 ? "%.0f%%" : "-", score);
-		ImGui::PushFont(nullptr, radius * 0.62f);
+		LabUi::PushFontPx(radius * 0.62f);
 		const ImVec2 ts = ImGui::CalcTextSize(text);
 		draw->AddText(ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), text);
 		ImGui::PopFont();
@@ -281,14 +281,17 @@ void Draw(const Card& card, const std::string& playerName, View& view, float bot
 	ImGui::SameLine(0, 18);
 	ImGui::BeginGroup();
 	ImGui::Dummy(ImVec2(0, radius * 0.25f));
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.6f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.6f);
 	// The player name comes from the replay server and the date from the card file: sized to fit.
 	ImGui::TextUnformatted(FormatText(L("Plays %.0f%% like %s").c_str(), card.overall, playerName.c_str()).c_str());
 	ImGui::PopFont();
+	// wrapped at the dialog's edge: in Spanish, or at the larger menu sizes, these lines ran past it
+	ImGui::PushTextWrapPos(0.0f);
 	ImGui::TextColored(Muted(), "%s", FormatText(L("Tested on %s moments of %d replays it never learned from, %s.").c_str(),
 		Commas(card.windows).c_str(), card.replays, LongDate(card.date).c_str()).c_str());
 	ImGui::TextColored(Muted(), "%s", L("Each score compares the bot with what the player really did from the same moments: 100 = the same.").c_str());
 	ImGui::TextColored(Muted(), "%s", L("Mistakes the bot makes less often than the player score above 100 (in blue).").c_str());
+	ImGui::PopTextWrapPos();
 	ImGui::SameLine();
 	ImGui::TextDisabled("(?)");
 	if (ImGui::IsItemHovered())
@@ -326,7 +329,7 @@ void Draw(const Card& card, const std::string& playerName, View& view, float bot
 		if (selected)
 			draw->AddRect(p, ImVec2(p.x + tileW, p.y + tileH), ImGui::GetColorU32(Accent()), rounding, 0, 1.5f * LabUi::Em());
 		const float pad = 10;
-		draw->AddText(ImVec2(p.x + pad, p.y + pad * 0.7f), ImGui::GetColorU32(ImGuiCol_Text), c.title.c_str());
+		draw->AddText(ImVec2(p.x + pad, p.y + pad * 0.7f), ImGui::GetColorU32(ImGuiCol_Text), L(c.title).c_str());
 		char score[16];
 		_snprintf_s(score, _TRUNCATE, c.score >= 0 ? "%.0f" : "-", c.score);
 		const float big = ImGui::GetFontSize() * 1.5f;
@@ -343,7 +346,7 @@ void Draw(const Card& card, const std::string& playerName, View& view, float bot
 	ImGui::Dummy(ImVec2(0, 4));
 	if (view.category >= 0 && view.category < (int)card.categories.size())
 	{
-		ImGui::TextColored(Muted(), (L("Showing %s only.") + " ").c_str(), card.categories[view.category].title.c_str());
+		ImGui::TextColored(Muted(), (L("Showing %s only.") + " ").c_str(), L(card.categories[view.category].title).c_str());
 		ImGui::SameLine();
 		if (LabUi::Button(L("Show all").c_str()))
 			view.category = -1;
@@ -387,7 +390,7 @@ void Draw(const Card& card, const std::string& playerName, View& view, float bot
 			ImGui::TableNextRow();
 			ImGui::TableSetColumnIndex(0);
 			ImGui::Dummy(ImVec2(0, 2));
-			ImGui::TextColored(Accent(), "%s", c.title.c_str());
+			ImGui::TextColored(Accent(), "%s", L(c.title).c_str());
 		}
 		for (int mi = 0; mi < (int)card.metrics.size(); ++mi)
 		{

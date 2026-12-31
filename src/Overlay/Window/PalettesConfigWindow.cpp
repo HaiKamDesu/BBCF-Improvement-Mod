@@ -359,10 +359,20 @@ namespace
 	// window almost nobody has open - so a failed import looked exactly like the button
 	// doing nothing at all. Every outcome now also goes to the on-screen notification bar,
 	// which is visible whatever window has focus.
+	// ImportFilesQuietly: outcomes are collected for one summary instead of a notification each.
+	bool g_quietImport = false;
+	std::vector<std::string>* g_quietFailures = nullptr;
+
 	void ReportPaletteOutcome(const char* logLine, const std::string& notification)
 	{
 		if (g_imGuiLogger)
 			g_imGuiLogger->Log("%s", logLine);
+		if (g_quietImport)
+		{
+			if (g_quietFailures && strncmp(logLine, "[error]", 7) == 0)
+				g_quietFailures->push_back(notification);
+			return;
+		}
 		if (g_notificationBar)
 			g_notificationBar->AddNotification(notification.c_str());
 	}
@@ -708,7 +718,7 @@ namespace
 	}
 }
 
-void PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int charIndex)
+bool PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int charIndex)
 {
 	const std::string fileName = FileNameFromPath(sourcePath);
 	const std::string folder = std::string("BBCF_IM\\Palettes\\") + getCharacterNameByIndexA(charIndex) + "\\";
@@ -737,7 +747,7 @@ void PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int 
 	for (int suffix = 2; suffix < 1000; ++suffix)
 	{
 		const std::string candidate = folder + finalName + extension;
-		if (GetFileAttributesA(candidate.c_str()) == INVALID_FILE_ATTRIBUTES)
+		if (GetFileAttributesW(utf8_to_utf16(candidate).c_str()) == INVALID_FILE_ATTRIBUTES)
 			break;
 
 		finalName = baseName + "_" + std::to_string(suffix);
@@ -753,7 +763,7 @@ void PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int 
 		{
 			ReportPaletteOutcome(("[error] Unable to import '" + fileName + "' : " + error + "\n").c_str(),
 				"Could not import " + fileName + ": " + error);
-			return;
+			return false;
 		}
 
 		// One page of a palette exported from the editor, not a palette: taken as the
@@ -763,7 +773,7 @@ void PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int 
 			const std::string message = FormatText(L("'%s' is the Effect %d page of a palette, not a whole palette. Open a palette in the editor, go to that effect file and use Import page.").c_str(),
 				fileName.c_str(), imported.paletteFile);
 			ReportPaletteOutcome(("[error] " + message + "\n").c_str(), message);
-			return;
+			return false;
 		}
 
 		// A PNG carries only the 1024 bytes of character colors - not the seven effect
@@ -823,7 +833,7 @@ void PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int 
 		{
 			ReportPaletteOutcome(("[error] Failed to import palette '" + fileName + "' into '" + destPath + "'\n").c_str(),
 				"Could not save the imported palette to " + destPath);
-			return;
+			return false;
 		}
 	}
 	// Wide: an imported file can be named anything the user's filesystem allows.
@@ -831,7 +841,7 @@ void PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int 
 	{
 		ReportPaletteOutcome(("[error] Failed to import palette '" + fileName + "' into '" + destPath + "'\n").c_str(),
 			"Could not copy the palette to " + destPath);
-		return;
+		return false;
 	}
 
 	ReportPaletteOutcome(("[system] Imported palette '" + finalName + extension + "' for " +
@@ -840,7 +850,9 @@ void PalettesConfigWindow::ImportPaletteFile(const std::string& sourcePath, int 
 
 	// Register the new file. This re-reads palette folders and palettes.ini, but
 	// the modal keeps its own draft, so unsaved assignment edits survive.
-	g_interfaces.pPaletteManager->ReloadAllPalettes([this]() { RebuildGroupsFromDraft(); });
+	if (!g_quietImport)   // (a batch reloads once, at its end)
+		g_interfaces.pPaletteManager->ReloadAllPalettes([this]() { RebuildGroupsFromDraft(); });
+	return true;
 }
 
 void PalettesConfigWindow::DeletePalette(int charIndex, const std::string& palName)
@@ -1143,6 +1155,31 @@ void PalettesConfigWindow::ConsumeFinishedFileDialog()
 	}
 }
 
+int PalettesConfigWindow::ImportFilesQuietly(const std::vector<std::pair<std::string, int>>& files, std::vector<std::string>* failures)
+{
+	if (!g_interfaces.pPaletteManager)
+		return 0;
+	g_quietImport = true;
+	g_quietFailures = failures;
+	int imported = 0;
+	for (const auto& f : files)
+	{
+		if (isCharacterIndexOutOfBound(f.second))
+		{
+			if (failures)
+				failures->push_back(FileNameFromPath(f.first) + ": no character");
+			continue;
+		}
+		if (ImportPaletteFile(f.first, f.second))
+			++imported;
+	}
+	g_quietImport = false;
+	g_quietFailures = nullptr;
+	if (imported > 0)
+		g_interfaces.pPaletteManager->ReloadAllPalettes([this]() { RebuildGroupsFromDraft(); });
+	return imported;
+}
+
 // One picked file. Split out of the dialog handler so the handler can simply run it over
 // every file the user selected.
 void PalettesConfigWindow::ImportPickedFile(const std::string& path)
@@ -1333,8 +1370,8 @@ void PalettesConfigWindow::DrawImportButton()
 	if (LabUi::IconTextButton("##palettes_import", LabUi::Icon_Import, importLabel.c_str(), false, dialogBusy))
 	{
 		NativeFileDialog::Request request;
-		request.title = "Import palette";
-		request.filters.push_back({ "BBCF Palettes (*.cfpl;*.hpl;*.png)", "*.cfpl;*.hpl;*.png" });
+		request.title = L("Import palette");
+		request.filters.push_back({ L("BBCF palettes") + " (*.cfpl;*.hpl;*.png)", "*.cfpl;*.hpl;*.png" });
 		request.contextId = kFileDialogImportPalette;
 		// Palettes arrive in folders, not one at a time.
 		request.allowMultiple = true;
@@ -1368,18 +1405,18 @@ void PalettesConfigWindow::ExportPalette(const CharacterGroup& group, const Pale
 
 	NativeFileDialog::Request request;
 	request.save = true;
-	request.title = "Export palette";
+	request.title = L("Export palette");
 	// One button per format, so the format is chosen before the dialog rather than by
 	// remembering to change the extension inside it.
 	if (asPng)
 	{
-		request.filters.push_back({ "PNG Palette (*.png)", "*.png" });
+		request.filters.push_back({ L("PNG palette") + " (*.png)", "*.png" });
 		request.defaultExtension = "png";
 		request.initialPath = row.name + ".png";
 	}
 	else
 	{
-		request.filters.push_back({ "BBCF Palette (*.cfpl)", "*.cfpl" });
+		request.filters.push_back({ L("BBCF palette") + " (*.cfpl)", "*.cfpl" });
 		request.defaultExtension = "cfpl";
 		request.initialPath = row.name + IMPL_FILE_EXTENSION;
 	}
@@ -1773,7 +1810,7 @@ void PalettesConfigWindow::DrawDetailPanel()
 
 	// Character, then palette, then what it is bound to - most general to most specific.
 	ImGui::TextDisabled("%s", group.charName.c_str());
-	ImGui::PushFont(NULL, ImGui::GetFontSize() * 1.2f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.2f);
 	ImGui::TextWrapped("%s", row.name.c_str());
 	ImGui::PopFont();
 
@@ -2097,7 +2134,7 @@ void PalettesConfigWindow::DrawBlockedModal()
 {
 	// "pal.blocked <0 palettes | 1 players>" (TestLink copies): opens this dialog on that tab.
 	static bool s_command = false;
-	if (!s_command && TestLink::Active())
+	if (!s_command && TestLink::TestCopy())
 	{
 		s_command = true;
 		TestLink::RegisterCommand("pal.blocked", [this](const std::string& a) { m_blockedTab = atoi(a.c_str()) ? 1 : 0; m_openBlocked = true; });

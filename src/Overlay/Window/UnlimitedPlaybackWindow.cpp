@@ -1515,7 +1515,7 @@ void DrawUnlimitedPlaybackLoopSetupIndicatorStandalone() {
     auto& mgr = UnlimitedPlaybackManager::Instance();
 #ifdef BBCF_DEV_TOOLS
     static bool s_registered = false;
-    if (!s_registered && TestLink::Active()) {
+    if (!s_registered && TestLink::TestCopy()) {
         s_registered = true;
         TestLink::RegisterCommand("loop.ui", [](const std::string& what) {
             if (what == "banner") g_devLoopBannerUntil = GetTickCount64() + 5000;

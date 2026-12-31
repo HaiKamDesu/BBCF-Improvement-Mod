@@ -5,6 +5,7 @@
 
 #include "Core/Localization.h"
 #include "Core/utils.h"
+#include "Core/logger.h"
 #include "Core/interfaces.h"
 #include "Palette/PaletteManager.h"
 #include "Game/ReplayAi/BotBuilder.h"
@@ -30,6 +31,9 @@
 #include "Core/BackgroundIo.h"
 #include "Palette/PaletteThumbnails.h"
 #include "Palette/impl_format.h"
+#include "Overlay/OffscreenImage.h"
+#ifdef BBCF_DEV_TOOLS
+#endif
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -91,7 +95,7 @@ namespace
 		LabUi::DrawIcon(draw, icon, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.6f, ImGui::GetColorU32(tint));
 		ImGui::Dummy(ImVec2(side, side));
 		ImGui::SameLine(0, 10.0f * em);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.15f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.15f);
 		ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (side - ImGui::GetFontSize()) * 0.5f);
 		ImGui::TextUnformatted(title.c_str());
 		ImGui::PopFont();
@@ -172,7 +176,7 @@ namespace
 
 	void Heading(const char* text, float scale = 1.3f)
 	{
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
+		LabUi::PushFontPx(ImGui::GetFontSize() * scale);
 		ImGui::TextUnformatted(text);
 		ImGui::PopFont();
 	}
@@ -207,7 +211,7 @@ namespace
 		draw->AddText(ImVec2(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 255), num);
 		ImGui::Dummy(ImVec2(size, size));
 		ImGui::SameLine(0, 8);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.25f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.25f);
 		ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (size - ImGui::GetFontSize()) * 0.5f);
 		ImGui::TextUnformatted(title);
 		ImGui::PopFont();
@@ -266,7 +270,7 @@ namespace
 		else
 		{
 			const char* any = character == -2 ? "=" : "?";
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 2.2f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 2.2f);
 			const ImVec2 ts = ImGui::CalcTextSize(any);
 			draw->AddText(ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + 4 + (iconH - ts.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_TextDisabled), any);
 			ImGui::PopFont();
@@ -407,6 +411,9 @@ namespace
 	std::string g_shareMessage;
 	bool g_shareFailed = false;
 	bool g_shareRefresh = false;   // the bot list changed
+	BotPackageFormat::Progress g_shareProgress;
+	std::atomic<int> g_shareKind{ 0 };   // 1 exporting, 2 importing (the progress window is up)
+	std::string g_shareWho;              // "Zubreska's Es", for the progress window (g_shareMutex)
 
 	void SetShareResult(const std::string& message, bool failed, bool refresh)
 	{
@@ -416,35 +423,149 @@ namespace
 		g_shareRefresh = refresh;
 	}
 
-	void StartExport(uint64_t steamId, int character, const std::string& path)
+	void ResetShareProgress(const std::string& who)
+	{
+		g_shareProgress.total = 0;
+		g_shareProgress.done = 0;
+		g_shareProgress.stage = BotPackageFormat::Stage_Starting;
+		g_shareProgress.cancel = false;
+		std::lock_guard<std::mutex> lock(g_shareMutex);
+		g_shareWho = who;
+	}
+
+	void StartExport(uint64_t steamId, int character, const std::string& path, const std::string& who = std::string())
 	{
 		if (g_shareBusy.exchange(true))
 			return;
 		SetShareResult(L("Exporting..."), false, false);
+		ResetShareProgress(who);
+		g_shareKind = 1;
 		std::thread([steamId, character, path]() {
 			std::string error;
-			if (BotPackage::Export(steamId, character, path, error))
+			const bool ok = BotPackage::Export(steamId, character, path, error, &g_shareProgress);
+			g_shareKind = 0;
+			if (ok)
 				SetShareResult(L("Exported to ") + path, false, false);
+			else if (g_shareProgress.cancel)
+				SetShareResult(L("Export cancelled."), false, false);
 			else
 				SetShareResult(L("Could not export: ") + error, true, false);
 			g_shareBusy = false;
 		}).detach();
 	}
 
-	void StartImport(const std::string& path)
+	void StartImport(const std::string& path, const std::string& who = std::string())
 	{
 		if (g_shareBusy.exchange(true))
 			return;
 		SetShareResult(L("Importing..."), false, false);
+		ResetShareProgress(who);
+		g_shareKind = 2;
 		std::thread([path]() {
 			BotPackage::Info info;
 			std::string error;
-			if (BotPackage::Import(path, info, error))
+			const bool ok = BotPackage::Import(path, info, error, &g_shareProgress);
+			g_shareKind = 0;
+			if (ok)
 				SetShareResult(L("Imported") + " " + info.name + "'s " + getCharacterNameByIndexA(info.character) + ".", false, true);
+			else if (g_shareProgress.cancel)
+				SetShareResult(L("Import cancelled: nothing was installed."), false, false);
 			else
 				SetShareResult(L("Could not import: ") + error, true, false);
 			g_shareBusy = false;
 		}).detach();
+	}
+
+	// The export / import progress window: what it is doing, a bar, and Cancel (which stops within
+	// about a second and leaves nothing behind: no half-written file, no half-installed bot).
+	void DrawShareProgressModal()
+	{
+		static bool s_open = false;
+		const int kind = g_shareKind;
+		const char* id = "###replayai_share_progress";
+		if (kind && !s_open)
+		{
+			ImGui::OpenPopup(id);
+			s_open = true;
+		}
+		const ImVec2 display = ImGui::GetIO().DisplaySize;
+		const float em = LabUi::Em();
+		std::string who;
+		{
+			std::lock_guard<std::mutex> lock(g_shareMutex);
+			who = g_shareWho;
+		}
+		const bool exporting = kind != 2;
+		const std::string title = exporting ? L("Exporting the bot") : L("Importing the bot");
+		const int stage = g_shareProgress.stage;
+		const char* stageKey = stage == BotPackageFormat::Stage_Files ? (exporting ? "Packing the bot's files..." : "Unpacking the bot's files...") :
+			stage == BotPackageFormat::Stage_Replays ? (exporting ? "Packing the replays..." : "Unpacking the replays...") :
+			stage == BotPackageFormat::Stage_Finishing ? (exporting ? "Writing the file..." : "Checking the files...") :
+			stage == BotPackageFormat::Stage_Installing ? "Installing the bot..." : "Starting...";
+		const bool cancelling = g_shareProgress.cancel;
+		const std::string stageText = cancelling ? L("Cancelling...") : L(stageKey);
+		// Wide enough for the longest line in this language (the Spanish ones run longer).
+		const float side = ImGui::GetFrameHeight();
+		float width = 24.0f * em;
+		width = (std::max)(width, side + 10.0f * em + ImGui::CalcTextSize(title.c_str()).x * 1.15f);
+		width = (std::max)(width, ImGui::CalcTextSize(who.c_str()).x);
+		width = (std::max)(width, ImGui::CalcTextSize(stageText.c_str()).x);
+		width = (std::min)(width, display.x * 0.8f);
+		ImGui::SetNextWindowSize(ImVec2(width + 32.0f * em, 0), ImGuiCond_Always);
+		ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+		ImGui::SetNextWindowBgAlpha(1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * em, 14.0f * em));
+		ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10.0f * em);
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+		const bool open = ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize |
+			ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar);
+		ImGui::PopStyleVar(3);
+		if (!open)
+		{
+			if (!kind || !ImGui::IsPopupOpen(id))   // done, or closed by another popup: open it again next frame
+				s_open = false;
+			return;
+		}
+		if (!kind)
+		{
+			ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+			s_open = false;
+			return;
+		}
+		// title row: the icon on a tinted square, then the title (as the Ghost Bots dialogs)
+		{
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			ImDrawList* draw = ImGui::GetWindowDrawList();
+			draw->AddRectFilled(p, ImVec2(p.x + side, p.y + side), LabUi::Accent(0.18f), 6.0f * em);
+			LabUi::DrawIcon(draw, exporting ? LabUi::Icon_Export : LabUi::Icon_Import, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f),
+				side * 0.6f, LabUi::Accent());
+			ImGui::Dummy(ImVec2(side, side));
+			ImGui::SameLine(0, 10.0f * em);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 1.15f);
+			ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (side - ImGui::GetFontSize()) * 0.5f);
+			ImGui::TextUnformatted(title.c_str());
+			ImGui::PopFont();
+			ImGui::Dummy(ImVec2(0, 2.0f * em));
+		}
+		if (!who.empty())
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Soft()), "%s", who.c_str());
+		const uint64_t total = g_shareProgress.total, done = g_shareProgress.done;
+		const float fraction = total ? (float)((double)done / (double)total) : 0.0f;
+		char overlay[64];
+		sprintf_s(overlay, "%d%%  (%.0f / %.0f MB)", (int)(fraction * 100), done / 1048576.0, total / 1048576.0);
+		Seasonal::ProgressBar(fraction, ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.2f), total ? overlay : "");
+		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Faint()), "%s", stageText.c_str());
+		ImGui::Dummy(ImVec2(0, 4.0f * em));
+		const std::string cancel = L("Cancel");
+		ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(cancel.c_str(), nullptr, true).x -
+			ImGui::GetStyle().FramePadding.x * 2);
+		if (LabUi::Button(cancel.c_str(), false, cancelling))
+		{
+			g_shareProgress.cancel = true;
+			LOG(1, "[BotPackage] %s cancelled by the player\n", exporting ? "export" : "import");
+		}
+		ImGui::EndPopup();
 	}
 
 	bool DeleteFolder(const std::wstring& folder)
@@ -685,12 +806,54 @@ void ReplayAiWindow::BeforeDraw()
 void ReplayAiWindow::RegisterDevCommands()
 {
 	static bool s_commands = false;
-	if (s_commands || !TestLink::Active())
+	if (s_commands || !TestLink::TestCopy())
 		return;
 	s_commands = true;
 	TestLink::RegisterCommand("rs.nogate", [this](const std::string& on) { m_devNoGate = on != "0"; });
 	TestLink::RegisterCommand("rs.build", [this](const std::string& on) { m_devBuildWindow = on != "0"; });
+	// "rs.addplayer <steam id> <character> <name>": what Build does to a bot's custom.ini when another player's
+	// replays are added to it (NoteOtherPlayer), without downloading them; then botcard.export shows the card.
+	TestLink::RegisterCommand("rs.addplayer", [](const std::string& args) {
+		unsigned long long steam = 0;
+		int character = -1, used = 0;
+		if (sscanf_s(args.c_str(), "%llu %d %n", &steam, &character, &used) < 2 || used <= 0)
+			return;
+		NoteOtherPlayer(steam, character, args.substr(used));
+		LOG(1, "[ReplayAi] rs.addplayer %llu_%d: Players=%s\n", steam, character,
+			utf16_to_utf8(BotData::ReadCustom(steam, character, L"Players")).c_str());
+	});
 	TestLink::RegisterCommand("rs.wizard", [this](const std::string&) { m_windowOpen = true; m_step = 0; });
+	// "rs.step <0-3> [steam id] [character]": the build steps with a player chosen (default the test player,
+	// Ragna from step 2 on), to look at each step's screen
+	TestLink::RegisterCommand("rs.step", [this](const std::string& args) {
+		int step = 0, character = -1;
+		unsigned long long steam = 76561198083330827ull;
+		sscanf_s(args.c_str(), "%d %llu %d", &step, &steam, &character);
+		if (character < 0 && step >= 2)
+			character = 0;
+		DevOpenAt(steam, steam == 76561198083330827ull ? "Heythan" : "Test player", character, step);
+	});
+	// "rs.export <steamid>_<character> <path>" / "rs.import <path>": the share bar's export and import (its
+	// worker thread, its progress), without the file picker. The outcome is in the log ([BotPackage]).
+	TestLink::RegisterCommand("rs.export", [](const std::string& args) {
+		unsigned long long steam = 0;
+		int character = -1, used = 0;
+		if (sscanf_s(args.c_str(), "%llu_%d %n", &steam, &character, &used) >= 2 && used > 0)
+			StartExport(steam, character, args.substr(used));
+	});
+	TestLink::RegisterCommand("rs.import", [](const std::string& path) { StartImport(path); });
+	// the progress window's Cancel
+	TestLink::RegisterCommand("rs.cancel", [](const std::string&) { g_shareProgress.cancel = true; LOG(1, "[BotPackage] cancel (TestLink)\n"); });
+	// "rs.retrain [steam id] [character]": a bot's Retrain (its trainings, test and scorecard again), as its menu
+	// starts it (default the first bot)
+	TestLink::RegisterCommand("rs.retrain", [this](const std::string& args) {
+		unsigned long long steam = m_bots.empty() ? 0 : m_bots[0].steamId;
+		int character = m_bots.empty() ? -1 : m_bots[0].character;
+		sscanf_s(args.c_str(), "%llu %d", &steam, &character);
+		std::string why;
+		const bool ok = steam && BotPipeline::Retrain(steam, character, why);
+		LOG(1, "[ReplayAi] rs.retrain: %s\n", ok ? "started" : why.c_str());
+	});
 	TestLink::RegisterCommand("rs.modal", [this](const std::string& what) {
 		// "<settings|palette|delete|scorecard|train|memerr|folder|folderdel|data|create>", about the first bot
 		const BotRef first = m_bots.empty() ? BotRef() : BotRef{ m_bots[0].steamId, m_bots[0].character };
@@ -698,7 +861,8 @@ void ReplayAiWindow::RegisterDevCommands()
 		else if (what == "palette") { m_paletteBot = first; m_openPalette = true; }
 		else if (what == "delete") { m_deleteBot = first; m_openDelete = true; }
 		else if (what == "scorecard" && !m_bots.empty()) OpenScorecard(m_bots[0]);
-		else if (what == "train") { m_trainAskSteam = first.steamId; m_trainAskCharacter = first.character; m_trainAskForPipeline = false; m_trainAskOpen = true; }
+		else if (what == "train") { m_trainAskSteam = first.steamId; m_trainAskCharacter = first.character; m_trainGpu = BotTrainer::CardTrains(); m_trainAskForPipeline = false; m_trainAskOpen = true; }
+		else if (what == "tools") { m_trainAskToolsOnly = true; m_trainGpu = BotTrainer::CardTrains(); m_trainAskOpen = true; }   // the "..." menu's Training tools...
 		else if (what == "folder") { m_renameFolder.clear(); m_folderName[0] = 0; m_openFolderName = true; }
 		else if (what == "folderdel") { m_deleteFolder = m_folders.empty() ? std::string("Test folder") : m_folders[0]; m_openDeleteFolder = true; }
 		else if (what == "data" && first.Set()) { m_dataBot = first; m_createMode = Create_TrainingData; }
@@ -742,7 +906,7 @@ void ReplayAiWindow::Update()
 			m_pipelineAsked = { ps.steamId, ps.character };
 			m_trainAskSteam = ps.steamId;
 			m_trainAskCharacter = ps.character;
-			m_trainGpu = BotTrainer::HasNvidiaCard();
+			m_trainGpu = BotTrainer::CardTrains();
 			m_trainAskForPipeline = true;
 			m_trainAskOpen = true;
 		}
@@ -961,7 +1125,7 @@ void ReplayAiWindow::DevShowBots(bool askTrain)
 	{
 		m_trainAskSteam = m_bots[0].steamId;
 		m_trainAskCharacter = m_bots[0].character;
-		m_trainGpu = BotTrainer::HasNvidiaCard();
+		m_trainGpu = BotTrainer::CardTrains();
 		m_trainAskOpen = true;
 	}
 	OpenFocused();
@@ -1056,7 +1220,7 @@ void ReplayAiWindow::DrawPlayerCard()
 		const float top = ImGui::GetCursorPosY();
 		SteamAvatars::Draw(ImGui::GetWindowDrawList(), m_steamId, picAt, ImVec2(picAt.x + pic, picAt.y + pic));
 		ImGui::Indent(pic + 14);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.15f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.15f);
 		ImGui::TextUnformatted(m_playerName.c_str());
 		SteamUserMenu::Attach(m_steamId, m_playerName, m_character);
 		ImGui::PopFont();
@@ -2378,7 +2542,11 @@ void ReplayAiWindow::DrawShareBar(bool addButton)
 	NativeFileDialog::Result picked;
 	if (NativeFileDialog::Consume("ReplayAiExport", &picked) && picked.accepted && picked.contextId >= 0 &&
 		picked.contextId < (int)m_bots.size())
-		StartExport(m_bots[picked.contextId].steamId, m_bots[picked.contextId].character, picked.path);
+		StartExport(m_bots[picked.contextId].steamId, m_bots[picked.contextId].character, picked.path,
+			m_bots[picked.contextId].name + "'s " + CharName(m_bots[picked.contextId].character));
+	if (NativeFileDialog::Consume("ReplayAiCard", &picked) && picked.accepted && picked.contextId >= 0 &&
+		picked.contextId < (int)m_bots.size())
+		ExportBotCard(m_bots[picked.contextId].folder, picked.path);
 	if (NativeFileDialog::Consume("ReplayAiImport", &picked) && picked.accepted)
 	{
 		BotPackage::Info info;
@@ -2391,8 +2559,9 @@ void ReplayAiWindow::DrawShareBar(bool addButton)
 			m_importName = info.name + "'s " + CharName(info.character);
 		}
 		else
-			StartImport(picked.path);
+			StartImport(picked.path, info.name + "'s " + CharName(info.character));
 	}
+	DrawShareProgressModal();
 
 	const bool busy = g_shareBusy || NativeFileDialog::IsOpen();
 	// "Add a bot": make one from a player's replays (the wizard), or bring in a .bbcfbot file.
@@ -2432,7 +2601,7 @@ void ReplayAiWindow::DrawShareBar(bool addButton)
 			const BotRuntime::Status rt = BotRuntime::GetStatus();
 			if (BotRuntime::Active())
 				BotRuntime::Stop();   // its files are about to be swapped
-			StartImport(m_importPath);
+			StartImport(m_importPath, m_importName);
 			m_importPath.clear();
 		}
 		ImGui::SameLine();
@@ -2441,7 +2610,11 @@ void ReplayAiWindow::DrawShareBar(bool addButton)
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_shareMutex);
-		if (!g_shareMessage.empty())
+		const int kind = g_shareKind;
+		const uint64_t total = g_shareProgress.total, done = g_shareProgress.done;
+		if (kind && total)
+			g_shareMessage = FormatText(L(kind == 1 ? "Exporting... %d%%" : "Importing... %d%%").c_str(), (int)(done * 100 / total));
+		if (!g_shareMessage.empty() && !kind)   // while it runs, the progress window shows it
 		{
 			ImGui::PushTextWrapPos(0);
 			ImGui::TextColored(g_shareFailed ? Bad() : Good(), "%s", g_shareMessage.c_str());
@@ -2453,6 +2626,7 @@ void ReplayAiWindow::DrawShareBar(bool addButton)
 			m_botsReadMs = 0;
 		}
 	}
+	DrawBotCardStatus();
 	ImGui::Dummy(ImVec2(0, 4));
 }
 
@@ -2559,7 +2733,7 @@ bool ReplayAiWindow::ArtBounds(int character, ImVec2& uv0, ImVec2& uv1)
 	return uv1.x > uv0.x;
 }
 
-void ReplayAiWindow::DrawArt(ImDrawList* draw, int c, ImVec2 min, ImVec2 max, const char* colours, const std::string& key)
+void ReplayAiWindow::DrawArt(ImDrawList* draw, int c, ImVec2 min, ImVec2 max, const char* colours, const std::string& key, bool hat)
 {
 	int w = 0, h = 0;
 	ImTextureID tex = 0;
@@ -2585,12 +2759,14 @@ void ReplayAiWindow::DrawArt(ImDrawList* draw, int c, ImVec2 min, ImVec2 max, co
 		if (ImTextureID big = PaletteThumbnails::GetLarge(c, colours ? key : std::string("\x01template"), palette, b0, b1))
 		{
 			draw->AddImage(big, a, ImVec2(a.x + dw, a.y + dh), b0, b1);
-			Seasonal::HatOnLargeSprite(draw, c, a, ImVec2(a.x + dw, a.y + dh), b0, b1);
+			if (hat)
+				Seasonal::HatOnLargeSprite(draw, c, a, ImVec2(a.x + dw, a.y + dh), b0, b1);
 			return;
 		}
 	}
 	draw->AddImage(tex, a, ImVec2(a.x + dw, a.y + dh), uv0, uv1);
-	Seasonal::HatOnSprite(draw, c, a, ImVec2(a.x + dw, a.y + dh), uv0, uv1);
+	if (hat)
+		Seasonal::HatOnSprite(draw, c, a, ImVec2(a.x + dw, a.y + dh), uv0, uv1);
 }
 
 std::string ReplayAiWindow::BotVersionText(const BotEntry& b)
@@ -2653,7 +2829,7 @@ void ReplayAiWindow::StartTraining(const BotEntry& b)
 	{
 		m_trainAskSteam = b.steamId;
 		m_trainAskCharacter = b.character;
-		m_trainGpu = BotTrainer::HasNvidiaCard();
+		m_trainGpu = BotTrainer::CardTrains();
 		m_trainAskOpen = true;
 	}
 }
@@ -2908,7 +3084,7 @@ namespace
 	{
 		if (!first)
 			ImGui::Dummy(ImVec2(0, 2));
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.78f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.78f);
 		ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s", L(title).c_str());
 		ImGui::PopFont();
 	}
@@ -3113,11 +3289,51 @@ void ReplayAiWindow::DrawBotMenuItems(int i)
 		request.contextId = i;
 		NativeFileDialog::Open("ReplayAiExport", request);
 	}
+	// The bot card: one picture of the bot for Discord, next to its .bbcfbot.
+	if (ImGui::MenuItem(L("Export Bot Card PNG...").c_str(), nullptr, false, !shareBusy && !OffscreenImage::Busy()))
+	{
+		NativeFileDialog::Request request;
+		request.save = true;
+		request.title = L("Export Bot Card PNG");
+		request.filters.push_back({ L("PNG image") + " (*.png)", "*.png" });
+		request.defaultExtension = "png";
+		std::string fileName = b.title.empty() ? b.name + " " + CharName(b.character) : b.title;
+		for (char& c : fileName)
+			if (strchr("<>:\"/\\|?*", c) || static_cast<unsigned char>(c) < 32)
+				c = '_';
+		while (!fileName.empty() && (fileName.back() == '.' || fileName.back() == ' '))
+			fileName.pop_back();
+		request.initialPath = (fileName.empty() ? std::string("Ghost Bot") : fileName) + "_card.png";
+		request.contextId = i;
+		NativeFileDialog::Open("ReplayAiCard", request);
+	}
+	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+		ImGui::SetTooltip("%s", L("Saves a picture of this bot: its character, who it plays like, who made it and its scorecard. Post it next to the .bbcfbot file.").c_str());
 	if (ImGui::MenuItem(L("Delete...").c_str()))
 	{
 		m_deleteBot = { b.steamId, b.character };
 		m_openDelete = true;
 	}
+}
+
+// Another player's replays added to a bot (Add replays > From another player): no longer one
+// player's bot (no picture of them), and whose they are, for its card's "Plays like A, B +2"
+// (custom.ini Players, tab-separated, in order, each name once).
+void ReplayAiWindow::NoteOtherPlayer(uint64_t steamId, int character, const std::string& name)
+{
+	BotData::WriteCustom(steamId, character, L"Mixed", L"1");
+	const std::wstring who = utf8_to_utf16(name);
+	std::wstring players = BotData::ReadCustom(steamId, character, L"Players");
+	bool listed = who.empty();
+	for (size_t at = 0; !listed && at <= players.size(); )
+	{
+		const size_t tab = players.find(L'\t', at);
+		const size_t end = tab == std::wstring::npos ? players.size() : tab;
+		listed = players.compare(at, end - at, who) == 0;
+		at = end + 1;
+	}
+	if (!listed)
+		BotData::WriteCustom(steamId, character, L"Players", players.empty() ? who : players + L"\t" + who);
 }
 
 // Download / Build for what step 4 chose (m_pendingRequest): on step 4 when adding to a bot,
@@ -3161,7 +3377,9 @@ void ReplayAiWindow::DrawBuildButtons()
 				ApplyPendingConfig(started.steamId, started.character);
 			// another player's replays in it: no longer one player's bot (no picture of them)
 			if (started.sourceSteam)
-				BotData::WriteCustom(started.steamId, started.character, L"Mixed", L"1");
+			{
+				NoteOtherPlayer(started.steamId, started.character, m_playerName);
+			}
 			BotPipeline::FollowBuild(started.steamId, started.character);   // then trained, tested, scored
 			m_buildResultSeen = false;
 			m_windowOpen = false;   // only the small progress window stays (Update)
@@ -3496,7 +3714,9 @@ void ReplayAiWindow::DrawBotPaletteModal()
 	// Default colours / custom colours, as two halves of one switch.
 	const IMPL_data_t* wearing = CustomPalette(c, b.palette);
 	{
-		const float half = ImGui::GetFontSize() * 9;
+		// both halves as wide as the longer label (9 font sizes cut the Spanish "Colores personalizados")
+		const float half = (std::max)(ImGui::GetFontSize() * 9, (std::max)(ImGui::CalcTextSize(L("Custom colors").c_str()).x,
+			ImGui::CalcTextSize(L("Default colors").c_str()).x) + ImGui::GetStyle().FramePadding.x * 2);
 		for (int tab = 0; tab < 2; ++tab)
 		{
 			if (tab)
@@ -3775,6 +3995,10 @@ void ReplayAiWindow::DrawTrainerCard()
 			ImGui::TextColored(Muted(), "%s", L("You can keep playing meanwhile. The download goes into BBCF_IM\\ReplayAI\\Trainer.").c_str());
 		else if (st.phase == BotTrainer::Phase_Training)
 			ImGui::TextColored(Muted(), "%s", L("Training uses your PC heavily: the game may stutter until it is done. Closing the game stops it.").c_str());
+		if (st.phase == BotTrainer::Phase_Training && !st.gpuFallback.empty())
+			ImGui::TextColored(Bad(), "%s", (L("The graphics card did not work, so this training runs on the processor (slower): ") + st.gpuFallback).c_str());
+		else if (st.phase == BotTrainer::Phase_Training && !st.processorWhy.empty())
+			ImGui::TextColored(Muted(), "%s", (L("This training runs on the processor (slower): ") + st.processorWhy).c_str());
 		ImGui::PopTextWrapPos();
 		if (st.phase != BotTrainer::Phase_Removing && ImGui::Button(L("Cancel").c_str()))
 			BotTrainer::Cancel();
@@ -3783,9 +4007,17 @@ void ReplayAiWindow::DrawTrainerCard()
 	{
 		ImGui::PushTextWrapPos(0);
 		if (!st.error.empty())
+		{
 			ImGui::TextColored(Bad(), "%s", (L("Training tools: ") + st.error).c_str());
+			// a graphics card failure: what to do about it (the job card offers the processor)
+			const BotTrainer::CudaFailure cuda = BotTrainer::ClassifyCudaError(st.error);
+			if (cuda != BotTrainer::Cuda_None)
+				ImGui::TextColored(Muted(), "%s", BotTrainer::CudaAdvice(cuda).c_str());
+		}
 		else if (st.lastTrainingDone && !who.empty())
 			ImGui::TextColored(Good(), "%s", (who + " " + L("is trained. Press Fight to play against it.")).c_str());
+		if (!st.gpuFallback.empty())
+			ImGui::TextColored(Bad(), "%s", (L("The graphics card did not work, so the last training ran on the processor (slower): ") + st.gpuFallback).c_str());
 		if (st.installed)
 		{
 			ImGui::TextColored(Muted(), "%s", (st.gpuBuild ? L("Training tools installed (graphics card build) in BBCF_IM\\ReplayAI\\Trainer.")
@@ -3872,6 +4104,11 @@ void ReplayAiWindow::DrawTrainConsent()
 		{
 			ImGui::TextColored(Good(), "%s", (tools.gpuBuild ? L("Installed and ready: the version for NVIDIA graphics cards.")
 				: L("Installed and ready: the processor-only version.")).c_str());
+			{
+				bool good = false;
+				const std::string line = BotTrainer::CardLine(good);
+				ImGui::TextColored(good ? Muted() : Bad(), "%s", line.c_str());
+			}
 			ImGui::Dummy(ImVec2(0, 4));
 			bullet(L("Where: BBCF_IM\\ReplayAI\\Trainer, in the game's folder. Nothing is installed in Windows."));
 			bullet(L("The game does not load them: training runs as a separate hidden program that closes with the game."));
@@ -3926,6 +4163,8 @@ void ReplayAiWindow::DrawTrainConsent()
 	if (m_trainAskToolsOnly)
 	{
 		ImGui::TextColored(Muted(), "%s", L("Not installed.").c_str());
+		if (tools.outdated)
+			ImGui::TextColored(Bad(), "%s", L("The installed tools are too old for this PC's graphics card (RTX 50 series). Download replaces them with the version for it.").c_str());
 		if (!tools.error.empty())
 			ImGui::TextColored(Bad(), "%s", (L("The last download did not finish: ") + tools.error).c_str());
 	}
@@ -3940,18 +4179,52 @@ void ReplayAiWindow::DrawTrainConsent()
 		bullet(L("Removing them: \"Training tools...\" in the Ghost Bots page's \"...\" menu, or delete that folder. Trained bots keep working."));
 	bullet(L("Only training needs them. Playing, exporting and importing bots never does."));
 	ImGui::Dummy(ImVec2(0, 6));
+	// tools from before RTX 50 cards had their own build, asked for again from a bot (the tools window says it above)
+	if (!m_trainAskToolsOnly && tools.outdated)
+	{
+		ImGui::TextColored(Bad(), "%s", L("The installed tools are too old for this PC's graphics card (RTX 50 series). Download replaces them with the version for it.").c_str());
+		ImGui::Dummy(ImVec2(0, 4));
+	}
 	const bool nvidia = BotTrainer::HasNvidiaCard();
+	const bool newGpu = BotTrainer::NeedsNewGpuBuild();   // RTX 50 or newer: the larger CUDA 12.8 build
 	const uint64_t freeMb = BotTrainer::FreeDiskMb();
+	// This PC's card, said before anything is chosen: whether it trains, or why the processor does.
+	// The check runs on a thread; the choice follows its answer when it arrives while this is open.
+	const BotTrainer::CardInfo card = BotTrainer::GetCardInfo();
+	static BotTrainer::CardVerdict s_cardSeen = BotTrainer::Card_Checking;
+	if (card.verdict != s_cardSeen)
+	{
+		if (s_cardSeen == BotTrainer::Card_Checking)
+			m_trainGpu = BotTrainer::CardTrains();
+		s_cardSeen = card.verdict;
+	}
+	// a card no build can drive: only the processor version
+	const bool cardUnsupported = card.verdict == BotTrainer::Card_TooOld || card.verdict == BotTrainer::Card_TooNew;
+	if (cardUnsupported)
+		m_trainGpu = false;
+	{
+		bool good = false;
+		const std::string line = BotTrainer::CardLine(good);
+		ImGui::PushTextWrapPos(0);
+		ImGui::TextColored(card.verdict == BotTrainer::Card_Checking ? Muted() : good ? Good() : Bad(), "%s", line.c_str());
+		ImGui::PopTextWrapPos();
+		ImGui::Dummy(ImVec2(0, 4));
+	}
 	ImGui::PushStyleColor(ImGuiCol_Text, Muted());
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.85f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 0.85f);
 	ImGui::TextUnformatted(L("WHICH VERSION").c_str());
 	ImGui::PopFont();
 	ImGui::PopStyleColor();
+	if (cardUnsupported)
+		ImGui::BeginDisabled();
 	if (Radio(L("For NVIDIA graphics cards").c_str(), m_trainGpu))
 		m_trainGpu = true;
+	if (cardUnsupported)
+		ImGui::EndDisabled();
 	ImGui::Indent(28);
 	ImGui::PushStyleColor(ImGuiCol_Text, Muted());
-	ImGui::TextWrapped("%s", L("About 2.5 GB to download and 5 GB on disk. Training takes a few minutes per bot.").c_str());
+	ImGui::TextWrapped("%s", (newGpu ? L("About 3.3 GB to download and 6 GB on disk (the version for RTX 50 series cards). Training takes a few minutes per bot.")
+		: L("About 2.5 GB to download and 5 GB on disk. Training takes a few minutes per bot.")).c_str());
 	ImGui::PopStyleColor();
 	if (!nvidia)
 		ImGui::TextColored(Bad(), "%s", L("No NVIDIA card was found on this PC: this version would be no faster here.").c_str());
@@ -3964,7 +4237,8 @@ void ReplayAiWindow::DrawTrainConsent()
 	ImGui::PopStyleColor();
 	ImGui::Unindent(28);
 	ImGui::Dummy(ImVec2(0, 4));
-	const uint64_t needMb = m_trainGpu ? 8500 : 1800;   // the download and the unpacked files side by side
+	// the download and the unpacked files side by side (old tools are deleted before the download starts)
+	const uint64_t needMb = m_trainGpu ? (newGpu ? 10000 : 8500) : 1800;
 	char space[200];
 	sprintf_s(space, L("Free space on this drive: %.1f GB.").c_str(), freeMb / 1024.0);
 	ImGui::TextColored(freeMb >= needMb ? Muted() : Bad(), "%s%s", space, freeMb >= needMb ? "" : (" " + L("Not enough for this version.")).c_str());

@@ -398,8 +398,9 @@ namespace
 	}
 
 	// Pulls the wanted images out of one archive, decoding each as it completes.
+	// `matched` (optional) counts the wanted entries the archive held, decoded or not.
 	bool ExtractSprites(const std::string& path, const std::map<std::string, const MapEntry*>& wanted,
-		std::vector<Sprite>& out, std::string& error)
+		std::vector<Sprite>& out, std::string& error, size_t* matched = nullptr)
 	{
 		if (wanted.empty())
 			return true;
@@ -419,6 +420,8 @@ namespace
 		auto collect = [&]() {
 			for (auto& done : streamer.TakeDone())
 			{
+				if (matched)
+					(*matched)++;
 				Sprite sprite;
 				if (DecodeHip(done.second, sprite))
 				{
@@ -930,26 +933,45 @@ namespace EffectSheets
 			const char* tag = NativePalettes::CharTag(charIndex);
 			std::shared_ptr<Sprite> sprite;
 			std::string error;
-			if (tag)
+			if (!tag)
+				error = "no character archive is known for this character";
+			else
 			{
-				// The archive's sprites mostly carry its own tag; Lambda's are Nu's (ny) and
-				// Izanami's are mi (tools/build_palette_thumbnails.py takes the archive's
-				// dominant prefix; these are the two that differ, checked 2026-11-22).
+				// The archive's sprites mostly carry its own tag; Lambda's are Nu's (ny)
+				// (tools/build_palette_thumbnails.py takes the archive's dominant prefix).
+				// Entry names are matched without their extension: PacStreamer drops it.
 				const std::string t = tag;
-				const std::string prefix = t == "rm" ? "ny" : t == "ta" ? "mi" : t;
+				const std::string name = (t == "rm" ? std::string("ny") : t) + "000_00";
+				const std::string path = GamePath("data\\Char\\char_" + t + "_img.pac");
 				MapEntry entry{};
 				std::map<std::string, const MapEntry*> wanted;
-				wanted[prefix + "000_00.hip"] = &entry;
+				wanted[name] = &entry;
 				std::vector<Sprite> found;
-				if (ExtractSprites(GamePath("data\\Char\\char_" + t + "_img.pac"), wanted, found, error) && !found.empty())
-					sprite = std::make_shared<Sprite>(std::move(found[0]));
+				size_t matched = 0;
+				if (ExtractSprites(path, wanted, found, error, &matched))
+				{
+					if (!found.empty())
+						sprite = std::make_shared<Sprite>(std::move(found[0]));
+					else if (matched == 0)
+						error = path + " has no " + name + ".hip";
+					else
+						error = name + ".hip in " + path + " is not an indexed image this build can decode";
+				}
+				else if (error.empty())
+					error = "could not read " + name + ".hip from " + path;
 			}
 			std::lock_guard<std::mutex> lock(g_idleMutex);
 			Idle& idle = g_idle[charIndex];
 			idle.sprite = sprite;
 			idle.status = sprite ? Status_Ready : Status_Failed;
-			if (!sprite)
+			if (sprite)
+			{
+				LOG(2, "EffectSheets: idle sprite for character %d: %dx%d\n", charIndex, sprite->width, sprite->height);
+			}
+			else
+			{
 				LOG(2, "EffectSheets: no idle sprite for character %d (%s)\n", charIndex, error.c_str());
+			}
 		}
 	}
 
@@ -969,5 +991,12 @@ namespace EffectSheets
 		if (width) *width = idle.sprite->width;
 		if (height) *height = idle.sprite->height;
 		return true;
+	}
+
+	bool IdleSettled(int charIndex)
+	{
+		std::lock_guard<std::mutex> lock(g_idleMutex);
+		const auto it = g_idle.find(charIndex);
+		return it != g_idle.end() && (it->second.status == Status_Ready || it->second.status == Status_Failed);
 	}
 }

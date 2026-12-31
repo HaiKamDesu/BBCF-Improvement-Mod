@@ -62,7 +62,9 @@ public:
 			WindowType_PaletteSharePopup,
 			WindowType_MusicSharePopup,
 			WindowType_LargeAddressPopup,
+			WindowType_ReplayBrowser, // the replay database: opened by the player, waits behind the questions
 			WindowType_UpdateNotifier,
+			WindowType_BugReport,     // the "Report a bug" dialog and its after-a-crash offer
 		};
 
 		for (const WindowType_ type : kExclusiveOrder)

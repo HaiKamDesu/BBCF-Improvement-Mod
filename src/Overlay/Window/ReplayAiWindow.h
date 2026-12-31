@@ -78,7 +78,25 @@ public:
 	// Train a bot now (asks about the training tools first if they are not installed).
 	void TrainBot(uint64_t steamId, int character);
 	// A bot was just made from a search: the build started from the browser.
+	// A bot arrived from outside the window (a dropped or opened .bbcfbot, FileImport): the list is read again.
+	void RefreshBots() { m_botsReadMs = 0; }
 	void NoteBuildStarted() { m_buildResultSeen = false; m_createMode = Create_None; m_botsReadMs = 0; }
+
+	// The bot card (its menu: "Export Bot Card PNG..."): one picture of the bot to post next to
+	// its .bbcfbot (Discord's #ghost-bot-entries), drawn like this window and saved as a PNG
+	// (ReplayAiBotCard.cpp). Reads the bot's files on a worker thread, draws it offscreen
+	// (OffscreenImage), shows how it went under the bot list. False when one is already being made.
+	static bool ExportBotCard(const std::wstring& botFolder, const std::string& pngPath);
+	// Every frame from WindowManager (registers the dev commands botcard.*).
+	static void BotCardFrame();
+	// The card's "Replays per matchup" tiles (ReplayAiBotCard.cpp). A tile's size on the card;
+	// one tile drawn at p (the head, the count under it; false while its art loads); and the
+	// part of the character's thumbnail its head shows, in thumbnail pixels: the crop's centre x,
+	// top and height (its width follows the tile's shape).
+	struct HeadCropPx { float cx = 0, top = 0, height = 0; };
+	static void MatchupCellSize(float& cellW, float& cellH);
+	static bool DrawMatchupCell(ImDrawList* draw, int c, ImVec2 p, float cellW, float cellH, int count);
+	static bool CardHeadCrop(int c, int texW, int texH, HeadCropPx& out);
 
 protected:
 	void BeforeDraw() override;
@@ -164,6 +182,7 @@ private:
 	void FillConfigureDefaults();
 	void ApplyPendingConfig(uint64_t steamId, int character);
 	void DrawBuildButtons();
+	static void NoteOtherPlayer(uint64_t steamId, int character, const std::string& name);
 	void DrawBotPaletteModal();
 	// The colours the bot wears (its custom palette, its fixed colour, or the player's usual
 	// one), as a palette's file0 for PaletteThumbnails, with a cache key for it. nullptr when
@@ -173,7 +192,15 @@ private:
 	// with wide empty margins), as texture coordinates; false when the build has no sprite.
 	static bool ArtBounds(int character, ImVec2& uv0, ImVec2& uv1);
 	// The character's thumbnail, its sprite part fitted into the box, feet on the bottom.
-	static void DrawArt(ImDrawList* draw, int character, ImVec2 min, ImVec2 max, const char* colours, const std::string& key);
+	// hat: the seasonal hat on it (Seasonal.h); the bot card has none.
+	static void DrawArt(ImDrawList* draw, int character, ImVec2 min, ImVec2 max, const char* colours, const std::string& key, bool hat = true);
+	// The bot card (ReplayAiBotCard.cpp): what it shows, and drawing it (true once everything
+	// on it has loaded).
+	struct BotCardData;
+	static bool DrawBotCard(ImDrawList* draw, ImVec2 size, const BotCardData& card);
+	static bool LoadBotCard(const std::wstring& botFolder, BotCardData& out, std::string& error);   // (worker thread)
+	// "Making the bot card...", where it was saved (with "Open folder") or why it failed.
+	static void DrawBotCardStatus();
 	void DrawScorecardModal();
 	void DrawDeleteModal();
 	void OpenScorecard(const BotEntry& b);

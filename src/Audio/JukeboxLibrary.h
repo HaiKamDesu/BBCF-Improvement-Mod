@@ -135,6 +135,9 @@ namespace JukeboxLibrary
 	// The volume in the file this side shares of one of its songs (MusicShare); the rest of its
 	// volume is told to listeners to play (Msg_Loudness).
 	float SharedFileVolumeDb(const std::string& cdKey);
+	// The same without waiting on the table of measured files (for a scan on the game thread):
+	// false when its answer is not at hand yet (see FindBakeRoomNoWait).
+	bool SharedFileVolumeDbNoWait(const std::string& cdKey, float& db);
 	// The loudest volume a CD can be given that is heard in full (its room plus how far the
 	// game's music can be turned up from the player's setting), at most `limit`.
 	float MaxHeardVolumeDb(const std::string& cdKey, float limit);
@@ -208,10 +211,17 @@ namespace JukeboxLibrary
 	bool PlayCdNow(const std::string& cdKey);
 	bool CanPlay(const std::string& cdKey);
 	// The .pac the game's player plays for a CD (the converted copy of the user's songs), "" none.
-	std::string PacPathOf(const std::string& cdKey);
+	// `checkFile` false: a user's song's converted copy is not looked for on disk (the caller does).
+	std::string PacPathOf(const std::string& cdKey, bool checkFile = true);
 	// The Jukebox is playing a CD outside a match (through the game's player).
 	bool PlayerActive();
 	void PlayerNext();
+	// The next song, as the Next hotkey and the Now playing button do it, once it is settled this
+	// side may change the song (PartyLeavePrompt asks first inside someone's listening party). In
+	// a match the rotation's next; out of one the player's queue. After leaving someone's party
+	// (menus): this side's own music (its playlist, else its "Every match" playlist, else the
+	// screen's own song), never the owner's upcoming songs.
+	void Next();
 	// The playlist playing now (several CDs), -1 for one CD or nothing: decides whether "next"
 	// and "shuffle" mean anything.
 	int PlayingPlaylist();

@@ -1,5 +1,6 @@
 #include "MainMenuPages.h"
 
+#include "Audio/GameMute.h"
 #include "Core/HotkeyManager.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
@@ -402,7 +403,7 @@ namespace MainMenu
 			// "overlays.ui fhsize": the box size popup, for screenshots of it (TestLink copies).
 			static bool s_registered = false;
 			static bool s_devOpen = false;
-			if (!s_registered && TestLink::Active())
+			if (!s_registered && TestLink::TestCopy())
 			{
 				s_registered = true;
 				TestLink::RegisterCommand("overlays.ui", [](const std::string& what) { if (what == "fhsize") s_devOpen = true; });
@@ -537,7 +538,7 @@ namespace MainMenu
 	static void TickFreezeTestCommands()
 	{
 		static bool s_registered = false;
-		if (!s_registered && TestLink::Active())
+		if (!s_registered && TestLink::TestCopy())
 		{
 			s_registered = true;
 			TestLink::RegisterCommand("freeze.step", [](const std::string&) { s_testStep = true; });
@@ -593,7 +594,7 @@ namespace MainMenu
 		// "freeze.toggle": the freeze key's press, for focus-free tests (TestLink copies).
 		static bool s_registered = false;
 		static bool s_testToggle = false;
-		if (!s_registered && TestLink::Active())
+		if (!s_registered && TestLink::TestCopy())
 		{
 			s_registered = true;
 			TestLink::RegisterCommand("freeze.toggle", [](const std::string&) { s_testToggle = true; });
@@ -677,6 +678,40 @@ namespace MainMenu
 		return true;
 	}
 
+	// "Press <key> to ...": the key drawn as a key, the sentence around it from the translation
+	// (formatWithKey has one %s). With nothing bound, `unbound` instead.
+	static void DrawPressKeyLine(HotkeyManager::Action action, const char* formatWithKey, const char* unbound)
+	{
+		const float em = LabUi::Em();
+		const HotkeyBinding& binding = HotkeyManager::GetBinding(action);
+		const ImVec4 soft = ImGui::ColorConvertU32ToFloat4(LabUi::Soft());
+		if (binding.IsBound())
+		{
+			const std::string format = L(formatWithKey);
+			const size_t at = format.find("%s");
+			const std::string before = at == std::string::npos ? format : format.substr(0, at);
+			const std::string after = at == std::string::npos ? std::string() : format.substr(at + 2);
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextColored(soft, "%s", before.c_str());
+			if (at != std::string::npos)
+			{
+				ImGui::SameLine(0.0f, 4.0f * em);
+				LabUi::KeyTag(HotkeyManager::DisplayString(binding).c_str());
+				if (!after.empty())
+				{
+					ImGui::SameLine(0.0f, 4.0f * em);
+					ImGui::AlignTextToFramePadding();
+					ImGui::TextColored(soft, "%s", after.c_str());
+				}
+			}
+		}
+		else
+		{
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextColored(soft, "%s", L(unbound).c_str());
+		}
+	}
+
 	// "Paused by the Improvement Mod - press C to unpause", under the round timer for as long
 	// as the freeze holds (2026-12-17). People with the freeze key also bound as a game button
 	// froze the match by accident and had no idea what had happened or how to get out.
@@ -691,36 +726,30 @@ namespace MainMenu
 		{
 			GameToast::Header(LabUi::Icon_Pause, L("Paused by the Improvement Mod"), LabUi::Text());
 			ImGui::SameLine(0.0f, 14.0f * em);
-			const HotkeyBinding& binding = HotkeyManager::GetBinding(HotkeyManager::Hotkey_FreezeFrame);
-			const ImVec4 soft = ImGui::ColorConvertU32ToFloat4(LabUi::Soft());
-			if (binding.IsBound())
-			{
-				// The key drawn as a key; the sentence around it comes from the translation.
-				const std::string format = L("Press %s to unpause");
-				const size_t at = format.find("%s");
-				const std::string before = at == std::string::npos ? format : format.substr(0, at);
-				const std::string after = at == std::string::npos ? std::string() : format.substr(at + 2);
-				ImGui::AlignTextToFramePadding();
-				ImGui::TextColored(soft, "%s", before.c_str());
-				if (at != std::string::npos)
-				{
-					ImGui::SameLine(0.0f, 4.0f * em);
-					LabUi::KeyTag(HotkeyManager::DisplayString(binding).c_str());
-					if (!after.empty())
-					{
-						ImGui::SameLine(0.0f, 4.0f * em);
-						ImGui::AlignTextToFramePadding();
-						ImGui::TextColored(soft, "%s", after.c_str());
-					}
-				}
-			}
-			else
-			{
-				ImGui::AlignTextToFramePadding();
-				ImGui::TextColored(soft, "%s", L("Unpause it from the mod menu: Overlays, Freeze & frame step").c_str());
-			}
+			DrawPressKeyLine(HotkeyManager::Hotkey_FreezeFrame, "Press %s to unpause",
+				"Unpause it from the mod menu: Overlays, Freeze & frame step");
 		}
 		GameToast::End(GameToast::Slot_Freeze);
+	}
+
+	// "Game muted by the Improvement Mod - press Ctrl+F12 to unmute", for as long as the mute
+	// hotkey has the game muted, anywhere the overlay draws: whoever muted it by accident sees
+	// why there is no sound and how to get it back.
+	void DrawMuteToast()
+	{
+		if (!GameMute::IsMuted())
+			return;
+
+		LabUi::Scope look;
+		const float em = LabUi::Em();
+		if (GameToast::Begin("##mute_toast", GameToast::Slot_Mute, 0.0f, false))
+		{
+			GameToast::Header(LabUi::Icon_Muted, L("Game muted by the Improvement Mod"), LabUi::Text());
+			ImGui::SameLine(0.0f, 14.0f * em);
+			DrawPressKeyLine(HotkeyManager::Hotkey_MuteGame, "Press %s to unmute",
+				"Bind the mute hotkey in Settings, Hotkeys, then press it to unmute");
+		}
+		GameToast::End(GameToast::Slot_Mute);
 	}
 
 	void DrawOverlaysPage(const PageContext& ctx)

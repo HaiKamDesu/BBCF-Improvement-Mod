@@ -485,22 +485,24 @@ void FrameHistory::updateHistory(bool stopWhenIdle, int idleFramesToStop, bool s
                 // Evidence for the marker count: which column each marker landed on, by the
                 // dummy's actionTime there, and how many history columns separate a firing
                 // from the actionable frame that follows it. Columns, not frames, because the
-                // columns are what the user counts.
+                // columns are what the user counts. Developer features only: debug logs are on
+                // for every player since 9.1 and these were 100+ lines a minute in training.
+                const bool logMarkers = Settings::settingsIni.enableInDevelopmentFeatures;
                 static int columnOfFired[UnlimitedPlaybackManager::Trigger_Count] = {};
                 static bool haveFired[UnlimitedPlaybackManager::Trigger_Count] = {};
                 if (mark & PlayerFrameState::Mark_Fired) {
                     columnOfFired[i] = m_columnSerial;
                     haveFired[i] = true;
-                    LOG(1, "[FrameHistory] marker fired (first input applied): trigger %d on column %d (game frame %d, dummy %s actionTime %d)\n",
+                    if (logMarkers) LOG(1, "[FrameHistory] marker fired (first input applied): trigger %d on column %d (game frame %d, dummy %s actionTime %d)\n",
                         i, m_columnSerial, eventsFrame, TrainingSide::Dummy().GetData()->currentAction, dummyState.actionTime);
                 }
                 if (events[i].actionable) {
-                    LOG(1, "[FrameHistory] marker actionable (first frame a move can start): trigger %d on column %d (game frame %d, dummy %s actionTime %d)%s\n",
+                    if (logMarkers) LOG(1, "[FrameHistory] marker actionable (first frame a move can start): trigger %d on column %d (game frame %d, dummy %s actionTime %d)%s\n",
                         i, m_columnSerial, eventsFrame, TrainingSide::Dummy().GetData()->currentAction, dummyState.actionTime,
                         haveFired[i] ? FormatText(" - %d column(s) after the fired marker", m_columnSerial - columnOfFired[i]).c_str() : "");
                     haveFired[i] = false;
                 }
-                if (events[i].windowStart) {
+                if (events[i].windowStart && logMarkers) {
                     LOG(1, "[FrameHistory] marker window began: trigger %d on column %d (game frame %d, dummy actionTime %d)\n",
                         i, m_columnSerial, eventsFrame, dummyState.actionTime);
                 }

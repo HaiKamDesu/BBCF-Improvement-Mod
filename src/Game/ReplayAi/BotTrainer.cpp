@@ -17,7 +17,9 @@
 #include <atomic>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -34,8 +36,16 @@ namespace
 	const char* const kPackages = "numpy torch==2.6.0";
 	const char* const kIndexGpu = "https://download.pytorch.org/whl/cu124";
 	const char* const kIndexCpu = "https://download.pytorch.org/whl/cpu";
+	// RTX 50 series cards (Blackwell, sm_120) and newer: torch 2.6's CUDA 12.4 build has no kernels
+	// for them (every CUDA call fails: "no kernel image is available", brookie 2026-12-25). The first
+	// build that has them is CUDA 12.8, from torch 2.7; 2.7.1 is the closest to the measured 2.6 (its
+	// Windows wheel carries CUDA itself, like 2.6's, and needs the 570+ driver every RTX 50 ships with).
+	// Only those cards get it: everyone else keeps the build the bots were measured with.
+	const char* const kPackagesNewGpu = "numpy torch==2.7.1";
+	const char* const kIndexNewGpu = "https://download.pytorch.org/whl/cu128";
+	const char* const kNewGpuTag = "+cu128";   // in torch.__version__, so in the marker's Check line
 	// Rough download sizes, for the progress bar only.
-	constexpr double kBytesGpu = 2700.0 * 1024 * 1024, kBytesCpu = 260.0 * 1024 * 1024;
+	constexpr double kBytesGpu = 2700.0 * 1024 * 1024, kBytesNewGpu = 3300.0 * 1024 * 1024, kBytesCpu = 260.0 * 1024 * 1024;
 
 	std::mutex g_mutex;
 	Status g_status;
@@ -228,7 +238,8 @@ namespace
 
 	// Runs a hidden process and hands its output over line by line. The process is in a job
 	// that dies with the game. Returns its exit code, -1 when it could not start, -2 cancelled.
-	int Run(const std::wstring& commandLine, const std::function<void(const std::string&)>& onLine)
+	int Run(const std::wstring& commandLine, const std::function<void(const std::string&)>& onLine,
+		const std::vector<std::wstring>& extraEnv = {})
 	{
 		SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
 		HANDLE readEnd = nullptr, writeEnd = nullptr;
@@ -259,6 +270,8 @@ namespace
 		for (const std::wstring& add : { L"TMP=" + tmp, L"TEMP=" + tmp, std::wstring(L"PIP_NO_CACHE_DIR=1"),
 			std::wstring(L"PIP_DISABLE_PIP_VERSION_CHECK=1"), std::wstring(L"PYTHONNOUSERSITE=1"),
 			std::wstring(L"PYTHONIOENCODING=utf-8"), std::wstring(L"PYTHONUNBUFFERED=1") })
+			env.append(add).push_back(L'\0');
+		for (const std::wstring& add : extraEnv)
 			env.append(add).push_back(L'\0');
 		env.push_back(L'\0');
 
@@ -417,7 +430,8 @@ namespace
 		}
 
 		// The library itself. "--progress-bar raw" prints "Progress <bytes> of <bytes>" lines.
-		const double expected = gpu ? kBytesGpu : kBytesCpu;
+		const bool newGpu = gpu && NeedsNewGpuBuild();
+		const double expected = newGpu ? kBytesNewGpu : gpu ? kBytesGpu : kBytesCpu;
 		double finished = 0, current = 0, currentTotal = 0;
 		std::string what = "the training library";
 		auto onLine = [&](const std::string& line) {
@@ -456,32 +470,76 @@ namespace
 			Set((std::min)(0.97f, 0.06f + 0.9f * (float)((finished + current) / (std::max)(expected, finished + currentTotal))), text);
 		};
 		Set(0.06f, L("Downloading the training library..."));
-		code = Run(Quote(PythonExe()) + L" -m pip install --no-warn-script-location --progress-bar raw " +
-			utf8_to_utf16(kPackages) + L" --index-url " + utf8_to_utf16(gpu ? kIndexGpu : kIndexCpu), onLine);
+		code = Run(Quote(PythonExe()) + L" -m pip install --no-cache-dir --no-warn-script-location --progress-bar raw " +
+			utf8_to_utf16(newGpu ? kPackagesNewGpu : kPackages) + L" --index-url " + utf8_to_utf16(newGpu ? kIndexNewGpu : gpu ? kIndexGpu : kIndexCpu), onLine);
 		if (code != 0)
 		{
 			error = code == -2 ? "cancelled" : "the training library could not be installed: " + tail;
 			return false;
 		}
 		Set(0.98f, L("Checking the training tools..."));
-		std::string check;
-		code = Run(Quote(PythonExe()) + L" -c \"import numpy, torch; print('TOOLS', torch.__version__, torch.cuda.is_available())\"",
-			[&check](const std::string& line) {
+		// The library starts, and with the graphics card build, the card really runs it: which card,
+		// its compute capability, the generations the build has code for, and a matrix product on it.
+		// A card the build cannot drive is said here, once, and every training then runs on the
+		// processor without trying it (CardCheck in the marker).
+		const std::wstring checkScript = Root() + L"\\toolcheck.py";
+		{
+			FILE* f = nullptr;
+			if (_wfopen_s(&f, checkScript.c_str(), L"wb") != 0 || !f)
+			{
+				error = "could not write into the training tools' folder";
+				return false;
+			}
+			fputs("import os, numpy, torch\n"
+				"print('TOOLS', torch.__version__, torch.cuda.is_available(), flush=True)\n"
+				"if torch.version.cuda:\n"
+				"    try:\n"
+				"        if not torch.cuda.is_available():\n"
+				"            raise RuntimeError('no usable NVIDIA graphics card or driver was found')\n"
+				"        print('CARD %s | %d.%d | %s' % ((torch.cuda.get_device_name(0),) + torch.cuda.get_device_capability(0) + (' '.join(torch.cuda.get_arch_list()),)), flush=True)\n"
+				"        if os.environ.get('BBCF_TRAINER_TEST_GPU_FAIL'):\n"
+				"            raise RuntimeError('CUDA error: forced by BBCF_TRAINER_TEST_GPU_FAIL')\n"
+				"        a = torch.ones(256, 256, device='cuda')\n"
+				"        (a @ a).sum().item(); torch.cuda.synchronize()\n"
+				"        print('CARDOK', flush=True)\n"
+				"    except Exception as e:\n"
+				"        print('CARDFAIL ' + (' '.join(str(e).split(chr(10))[0].split()) or type(e).__name__), flush=True)\n", f);
+			fclose(f);
+		}
+		std::string check, cardCheck;
+		code = Run(Quote(PythonExe()) + L" " + Quote(checkScript),
+			[&check, &cardCheck](const std::string& line) {
 				if (line.compare(0, 5, "TOOLS") == 0)
 					check = line;
+				else if (line == "CARDOK")
+					cardCheck = "ok";
+				else if (line.compare(0, 9, "CARDFAIL ") == 0)
+					cardCheck = line.substr(9);
+				else if (line.compare(0, 5, "CARD ") == 0)
+				{
+					LOG(1, "[BotTrainer] %s\n", line.c_str());
+				}
 				else
+				{
 					LOG(2, "[BotTrainer] %s\n", line.c_str());
+				}
 			});
+		DeleteFileW(checkScript.c_str());
 		if (code != 0 || check.empty())
 		{
 			error = code == -2 ? "cancelled" : "the training library does not start on this PC";
 			return false;
 		}
-		LOG(1, "[BotTrainer] installed (%s build): %s\n", gpu ? "graphics card" : "processor", check.c_str());
+		if (gpu && cardCheck.empty())
+			cardCheck = "the graphics card check gave no answer";
+		LOG(1, "[BotTrainer] installed (%s build): %s%s%s\n", newGpu ? "graphics card, CUDA 12.8" : gpu ? "graphics card" : "processor", check.c_str(),
+			gpu ? ", card check: " : "", gpu ? cardCheck.c_str() : "");
 		FILE* f = nullptr;
 		if (_wfopen_s(&f, Marker().c_str(), L"wb") == 0 && f)
 		{
 			fprintf(f, "[Trainer]\r\nBuild=%s\r\nCheck=%s\r\n", gpu ? "gpu" : "cpu", check.c_str());
+			if (gpu)
+				fprintf(f, "CardCheck=%s\r\n", cardCheck.c_str());
 			fclose(f);
 		}
 		return true;
@@ -509,11 +567,43 @@ namespace
 			return false;
 		const std::wstring bot = BotData::BotFolder(steamId, character);
 		Set(0.0f, test ? L("Training the practice brain (on four of every five replays)...") : L("Training the final brain (on every replay)..."));
-		std::string tail;
+		std::vector<std::string> tail;   // the output that is not the protocol's, for the error text
 		const std::wstring extra = test ? L" --holdout 5 --out " + Quote(bot + L"\\model_test.bin") : std::wstring();
 		// A bot with few replays starts from its character's base model when this PC has one
 		// (ReplayAI\\Base\\<character>.bin, replayai_pool.py): the trainer decides (--base-below).
 		const std::wstring base = L" --base-auto " + Quote(GamePathW(L"BBCF_IM\\ReplayAI\\Base"));
+		// Decided before it starts: the processor when the player asked for it after a graphics card
+		// error, when the install's card check failed, or when the card is one no build can drive
+		// (the graphics card build was installed anyway: tools copied from another PC, or chosen by
+		// hand). The script then does not try the card at all (BBCF_TRAIN_ON_CPU).
+		std::string processorWhy;
+		{
+			const CardInfo card = GetCardInfo();
+			std::string cardProblem;
+			bool gpuBuild;
+			{
+				std::lock_guard<std::mutex> lock(g_mutex);
+				cardProblem = g_status.cardProblem;
+				gpuBuild = g_status.gpuBuild;
+			}
+			if (gpuBuild)
+			{
+				if (UsesProcessor())
+					processorWhy = L("you chose it after a graphics card error");
+				else if (!cardProblem.empty())
+					processorWhy = L("the graphics card failed the tools' check: ") + cardProblem;
+				else if (card.verdict == Card_TooOld || card.verdict == Card_TooNew)
+					processorWhy = FormatText(L("%s is not supported by the training tools").c_str(), card.name.c_str());
+			}
+		}
+		std::vector<std::wstring> env;
+		if (!processorWhy.empty())
+		{
+			LOG(1, "[BotTrainer] training on the processor: %s\n", processorWhy.c_str());
+			env.push_back(L"BBCF_TRAIN_ON_CPU=1");
+			std::lock_guard<std::mutex> lock(g_mutex);
+			g_status.processorWhy = processorWhy;
+		}
 		const int code = Run(Quote(PythonExe()) + L" -u " + Quote(script) + L" " + Quote(bot) + extra + base, [&](const std::string& line) {
 			float fraction = 0;
 			int used = 0;
@@ -523,17 +613,37 @@ namespace
 				error = line.substr(6);
 			else if (line.compare(0, 5, "DONE ") == 0)
 				summary = line.substr(5);
+			else if (line.compare(0, 7, "RESUME ") == 0)
+			{
+				// the script found a save point of this same training (closed or crashed part way)
+				int done = 0, epochs = 0;
+				if (sscanf_s(line.c_str() + 7, "%d %d", &done, &epochs) == 2)
+				{
+					LOG(1, "[BotTrainer] resuming training at epoch %d of %d (%d done before it stopped)\n", done + 1, epochs, done);
+					std::lock_guard<std::mutex> lock(g_mutex);
+					g_status.resumedEpochs = done;
+				}
+			}
+			else if (line.compare(0, 8, "GPUFAIL ") == 0)
+			{
+				// the script's startup check: the card did not work, it trains on the processor
+				LOG(1, "[BotTrainer] graphics card not usable, training on the processor: %s\n", line.c_str() + 8);
+				std::lock_guard<std::mutex> lock(g_mutex);
+				g_status.gpuFallback = line.substr(8);
+			}
 			else
 			{
 				LOG(1, "[BotTrainer] %s\n", line.c_str());
-				tail = line;
+				tail.push_back(line);
+				if (tail.size() > 60)
+					tail.erase(tail.begin());
 			}
-		});
+		}, env);
 		DeleteFileW((bot + L"\\model.bin.tmp").c_str());
 		if (code == -2)
 			error = "cancelled";
 		else if (code != 0 && error.empty())
-			error = "the training stopped: " + tail;
+			error = "the training stopped: " + PythonErrorLine(tail);
 		else if (code == 0 && summary.empty() && error.empty())
 			error = "the training ended without a result";
 		return error.empty();
@@ -546,11 +656,36 @@ Status GetStatus()
 	if (g_status.phase == Phase_Idle)
 	{
 		g_status.installed = FileExists(Marker()) && FileExists(PythonExe());
+		g_status.outdated = false;
 		if (g_status.installed)
 		{
 			wchar_t build[16] = {};
 			GetPrivateProfileStringW(L"Trainer", L"Build", L"cpu", build, 16, Marker().c_str());
 			g_status.gpuBuild = !wcscmp(build, L"gpu");
+			g_status.cardProblem.clear();
+			if (g_status.gpuBuild)
+			{
+				// the install's own check of the card ("ok", or the error it hit; tools installed before 9.1 have none)
+				wchar_t card[512] = {};
+				GetPrivateProfileStringW(L"Trainer", L"CardCheck", L"", card, 512, Marker().c_str());
+				if (card[0] && wcscmp(card, L"ok") != 0)
+					g_status.cardProblem = utf16_to_utf8(card);
+			}
+			// A graphics card build from before RTX 50 cards got their own (9.0.1 and older): torch
+			// 2.6 + CUDA 12.4 on a card it has no code for. The tools count as not installed, so
+			// every way into training (the bot's build, Train, the tools window) offers the download
+			// again, saying why; the download replaces them. Asked here, not at install time, so it
+			// also catches tools copied over from another PC.
+			if (g_status.gpuBuild && NeedsNewGpuBuild())
+			{
+				wchar_t check[128] = {};
+				GetPrivateProfileStringW(L"Trainer", L"Check", L"", check, 128, Marker().c_str());
+				if (!wcsstr(check, utf8_to_utf16(kNewGpuTag).c_str()))
+				{
+					g_status.outdated = true;
+					g_status.installed = false;
+				}
+			}
 		}
 	}
 	return g_status;
@@ -562,45 +697,401 @@ bool Busy()
 	return g_status.phase != Phase_Idle;
 }
 
-bool HasNvidiaCard()
+namespace
 {
+	struct GpuInfo
+	{
+		bool nvidia = false;
+		bool newGpu = false;   // RTX 50 series (Blackwell) or newer
+		// the first NVIDIA adapter DXGI listed: what the card check falls back to without nvidia-smi
+		std::string name;
+		UINT deviceId = 0;
+		std::string driver;    // from its user-mode driver version: 32.0.16.1062 -> "610.62"
+	};
+
+	// NVIDIA chips newer than the CUDA 12.4 build knows. NVIDIA numbers its PCI device ids by chip
+	// generation: Ada (RTX 40, sm_89) ends at 0x28xx (AD107), Hopper is 0x23xx; Blackwell starts at
+	// 0x29xx (B200 0x2901, sm_100) and the RTX 50 series is 0x2Bxx-0x2Fxx (5090 0x2B85, 5080 0x2C02,
+	// 5070 0x2F04, 5060 0x2D05, laptops 0x2C58-0x2DB9; sm_120). The name is a second check for an id
+	// this table has not seen.
+	bool IsNewGpu(UINT deviceId, const wchar_t* name)
+	{
+		if (deviceId >= 0x2900)
+			return true;
+		for (const wchar_t* series : { L"RTX 50", L"Blackwell" })
+			if (wcsstr(name, series))
+				return true;
+		return false;
+	}
+
 	// Every graphics adapter (DXGI), not only the ones driving a screen: a laptop's NVIDIA
 	// card (Optimus) or a desktop with its monitor on the processor's graphics has no display
 	// of its own, so EnumDisplayDevices alone said "no NVIDIA card" on PCs where the training
 	// then ran on it fine (MorphRed 2026-12-21). dxgi.dll is loaded here, not linked: nothing
 	// else of the mod needs it. Asked once; the answer does not change while the game runs.
-	static const bool found = []
+	const GpuInfo& Gpu()
 	{
-		bool nvidia = false;
-		if (HMODULE dxgi = LoadLibraryW(L"dxgi.dll"))
+		static const GpuInfo info = []
 		{
-			using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-			if (auto create = reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1")))
+			GpuInfo found;
+			if (HMODULE dxgi = LoadLibraryW(L"dxgi.dll"))
 			{
-				IDXGIFactory1* factory = nullptr;
-				if (SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory)
+				using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+				if (auto create = reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1")))
 				{
-					IDXGIAdapter1* adapter = nullptr;
-					for (UINT i = 0; !nvidia && SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
+					IDXGIFactory1* factory = nullptr;
+					if (SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory)
 					{
-						DXGI_ADAPTER_DESC1 desc = {};
-						if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10DE)   // NVIDIA's PCI vendor id
-							nvidia = true;
-						adapter->Release();
+						IDXGIAdapter1* adapter = nullptr;
+						for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
+						{
+							DXGI_ADAPTER_DESC1 desc = {};
+							if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10DE)   // NVIDIA's PCI vendor id
+							{
+								if (!found.nvidia)
+								{
+									found.name = utf16_to_utf8(desc.Description);
+									found.deviceId = desc.DeviceId;
+									// The driver's user-mode version (only answered for this interface). Its last
+									// five digits are NVIDIA's driver number: 32.0.16.1062 -> 61062 -> 610.62.
+									LARGE_INTEGER umd = {};
+									if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
+									{
+										const unsigned number = (HIWORD(umd.LowPart) % 10) * 10000 + LOWORD(umd.LowPart);
+										char text[16];
+										sprintf_s(text, "%u.%02u", number / 100, number % 100);
+										found.driver = text;
+									}
+								}
+								found.nvidia = true;
+								const bool isNew = IsNewGpu(desc.DeviceId, desc.Description);
+								found.newGpu |= isNew;
+								LOG(1, "[BotTrainer] NVIDIA adapter: %s (device 0x%04X)%s\n", utf16_to_utf8(desc.Description).c_str(),
+									desc.DeviceId, isNew ? ": RTX 50 or newer, CUDA 12.8 build" : "");
+							}
+							adapter->Release();
+						}
+						factory->Release();
 					}
-					factory->Release();
+				}
+				FreeLibrary(dxgi);
+			}
+			DISPLAY_DEVICEW device = { sizeof(device) };
+			for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); ++i)
+				if (wcsstr(device.DeviceString, L"NVIDIA"))
+				{
+					found.nvidia = true;
+					found.newGpu |= IsNewGpu(0, device.DeviceString);
+				}
+			LOG(1, "[BotTrainer] NVIDIA graphics card: %s\n", found.nvidia ? (found.newGpu ? "found (RTX 50 or newer)" : "found") : "not found");
+			return found;
+		}();
+		return info;
+	}
+}
+
+bool HasNvidiaCard()
+{
+	return Gpu().nvidia;
+}
+
+bool NeedsNewGpuBuild()
+{
+	const CardInfo card = GetCardInfo();
+	if (card.ccMajor > 0)
+		return card.ccMajor >= 10;   // Blackwell: 10.x (B200), 12.x (RTX 50)
+	return Gpu().newGpu;
+}
+
+namespace
+{
+	std::mutex g_cardMutex;
+	CardInfo g_card;
+	std::atomic<bool> g_cardStarted{ false };
+	std::atomic<bool> g_useProcessor{ false };
+
+	// The oldest driver for CUDA 12 (12.0's minimum with minor version compatibility on Windows): both
+	// torch builds run on it. RTX 50 cards only exist with 570+ drivers.
+	constexpr double kMinDriver = 528.33;
+
+	// Runs a short hidden program and keeps its output (nvidia-smi). Not Run(): that one is the
+	// trainer's (its job is what Cancel stops) and may be busy with a training.
+	bool Capture(const std::wstring& exe, const std::wstring& args, std::string& out, DWORD timeoutMs)
+	{
+		out.clear();
+		if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+			return false;
+		SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+		HANDLE readEnd = nullptr, writeEnd = nullptr;
+		if (!CreatePipe(&readEnd, &writeEnd, &sa, 1 << 16))
+			return false;
+		SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+		STARTUPINFOEXW si = {};
+		si.StartupInfo.cb = sizeof(si);
+		si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+		si.StartupInfo.hStdOutput = writeEnd;
+		si.StartupInfo.hStdError = writeEnd;
+		// only the pipe is inherited (see Run)
+		SIZE_T attrSize = 0;
+		InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+		std::vector<char> attrBuffer(attrSize);
+		LPPROC_THREAD_ATTRIBUTE_LIST attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuffer.data());
+		HANDLE inherit[1] = { writeEnd };
+		const bool listed = attrSize && InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize)
+			&& UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
+		if (listed)
+			si.lpAttributeList = attrs;
+		std::wstring line = L"\"" + exe + L"\" " + args;
+		std::vector<wchar_t> cmd(line.begin(), line.end());
+		cmd.push_back(0);
+		PROCESS_INFORMATION pi = {};
+		const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+			CREATE_NO_WINDOW | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0), nullptr, nullptr, &si.StartupInfo, &pi);
+		if (listed)
+			DeleteProcThreadAttributeList(attrs);
+		CloseHandle(writeEnd);
+		if (!started)
+		{
+			CloseHandle(readEnd);
+			return false;
+		}
+		// nvidia-smi writes a few hundred bytes and exits: read until it closes the pipe, then wait
+		char buffer[1024];
+		DWORD got = 0;
+		const ULONGLONG until = GetTickCount64() + timeoutMs;
+		for (;;)
+		{
+			DWORD avail = 0;
+			if (!PeekNamedPipe(readEnd, nullptr, 0, nullptr, &avail, nullptr))
+				break;   // closed: it is done
+			if (avail)
+			{
+				if (!ReadFile(readEnd, buffer, (std::min)(avail, (DWORD)sizeof(buffer)), &got, nullptr) || !got)
+					break;
+				if (out.size() < 16384)
+					out.append(buffer, got);
+			}
+			else if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0)
+			{
+				while (PeekNamedPipe(readEnd, nullptr, 0, nullptr, &avail, nullptr) && avail &&
+					ReadFile(readEnd, buffer, (std::min)(avail, (DWORD)sizeof(buffer)), &got, nullptr) && got)
+					out.append(buffer, got);
+				break;
+			}
+			if (GetTickCount64() > until)
+			{
+				TerminateProcess(pi.hProcess, 1);
+				break;
+			}
+		}
+		DWORD code = 1;
+		WaitForSingleObject(pi.hProcess, 1000);
+		GetExitCodeProcess(pi.hProcess, &code);
+		CloseHandle(pi.hProcess);
+		CloseHandle(pi.hThread);
+		CloseHandle(readEnd);
+		return code == 0;
+	}
+
+	std::string Trim(const std::string& s)
+	{
+		const size_t a = s.find_first_not_of(" \t\r\n");
+		return a == std::string::npos ? std::string() : s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+	}
+
+	// nvidia-smi ships with every NVIDIA driver: System32 since 2019, NVSMI before. The game is a
+	// 32-bit process, so System32 is reached through Sysnative.
+	bool AskNvidiaSmi(CardInfo& card)
+	{
+		wchar_t windows[MAX_PATH] = {};
+		GetSystemWindowsDirectoryW(windows, MAX_PATH);
+		wchar_t programs[MAX_PATH] = {};
+		GetEnvironmentVariableW(L"ProgramW6432", programs, MAX_PATH);
+		const std::wstring paths[] = { std::wstring(windows) + L"\\Sysnative\\nvidia-smi.exe", std::wstring(windows) + L"\\System32\\nvidia-smi.exe",
+			std::wstring(programs[0] ? programs : L"C:\\Program Files") + L"\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe" };
+		for (const std::wstring& exe : paths)
+		{
+			std::string out;
+			bool withCc = true;
+			// compute_cap is a query field since the 510 drivers (2022); older ones answer without it
+			if (!Capture(exe, L"--query-gpu=name,compute_cap,driver_version --format=csv,noheader,nounits", out, 8000))
+			{
+				withCc = false;
+				if (!Capture(exe, L"--query-gpu=name,driver_version --format=csv,noheader,nounits", out, 8000))
+				{
+					if (!out.empty())
+						LOG(1, "[BotTrainer] nvidia-smi (%s): %s\n", utf16_to_utf8(exe).c_str(), Trim(out).c_str());
+					continue;
 				}
 			}
-			FreeLibrary(dxgi);
+			// one line per card, in PCI order: the first one is the card CUDA calls device 0 on nearly
+			// every PC with one NVIDIA card (the rest are rare enough to say the first one's name)
+			const std::string first = Trim(out.substr(0, out.find('\n')));
+			std::vector<std::string> fields;
+			for (size_t a = 0;;)
+			{
+				const size_t comma = first.find(',', a);
+				fields.push_back(Trim(first.substr(a, comma == std::string::npos ? std::string::npos : comma - a)));
+				if (comma == std::string::npos)
+					break;
+				a = comma + 1;
+			}
+			if (fields.size() < (withCc ? 3u : 2u) || fields[0].empty())
+				continue;
+			card.name = fields[0];
+			if (withCc)
+				sscanf_s(fields[1].c_str(), "%d.%d", &card.ccMajor, &card.ccMinor);
+			card.driver = fields[withCc ? 2 : 1];
+			LOG(1, "[BotTrainer] nvidia-smi: %s\n", first.c_str());
+			return true;
 		}
-		DISPLAY_DEVICEW device = { sizeof(device) };
-		for (DWORD i = 0; !nvidia && EnumDisplayDevicesW(nullptr, i, &device, 0); ++i)
-			if (wcsstr(device.DeviceString, L"NVIDIA"))
-				nvidia = true;
-		LOG(1, "[BotTrainer] NVIDIA graphics card: %s\n", nvidia ? "found" : "not found");
-		return nvidia;
-	}();
-	return found;
+		return false;
+	}
+
+	CardVerdict Judge(const CardInfo& card, UINT deviceId, bool newByName)
+	{
+		if (card.name.empty())
+			return Card_None;
+		CardVerdict v;
+		if (card.ccMajor > 0)
+			v = card.ccMajor < 5 ? Card_TooOld : card.ccMajor <= 9 ? Card_Ok : card.ccMajor <= 12 ? Card_OkNew : Card_TooNew;
+		// Without the compute capability, from the PCI device id (numbered by chip generation): Maxwell
+		// starts at 0x1340 (GM108), everything under it is Kepler or older.
+		else if (deviceId && deviceId < 0x1340)
+			v = Card_TooOld;
+		else if (newByName)
+			v = Card_OkNew;
+		else
+			v = Card_Unknown;
+		double driver = 0;
+		if ((v == Card_Ok || v == Card_OkNew || v == Card_Unknown) && sscanf_s(card.driver.c_str(), "%lf", &driver) == 1 && driver > 0 && driver < kMinDriver)
+			v = Card_DriverOld;
+		return v;
+	}
+
+	void CheckCard()
+	{
+		CardInfo card;
+		const GpuInfo& gpu = Gpu();
+		bool asked = false;
+#ifdef BBCF_DEV_TOOLS
+		// Dev: BBCF_TRAINER_TEST_CARD="<name>|<compute capability>|<driver>" stands in for this PC's card
+		// ("none": no NVIDIA card), for testing what every kind of card is told.
+		wchar_t test[256] = {};
+		if (GetEnvironmentVariableW(L"BBCF_TRAINER_TEST_CARD", test, 256))
+		{
+			const std::string t = utf16_to_utf8(test);
+			if (t != "none")
+			{
+				const size_t a = t.find('|'), b = a == std::string::npos ? a : t.find('|', a + 1);
+				card.name = t.substr(0, a);
+				if (a != std::string::npos)
+					sscanf_s(t.c_str() + a + 1, "%d.%d", &card.ccMajor, &card.ccMinor);
+				if (b != std::string::npos)
+					card.driver = t.substr(b + 1);
+			}
+			card.verdict = Judge(card, 0, false);
+			LOG(1, "[BotTrainer] graphics card (BBCF_TRAINER_TEST_CARD): %s\n", t.c_str());
+			asked = true;
+		}
+#endif
+		if (!asked)
+		{
+			if (gpu.nvidia && !AskNvidiaSmi(card))
+			{
+				card.name = gpu.name.empty() ? "NVIDIA graphics card" : gpu.name;
+				card.driver = gpu.driver;
+				LOG(1, "[BotTrainer] nvidia-smi did not answer: judging %s by its device id\n", card.name.c_str());
+			}
+			if (card.driver.empty())
+				card.driver = gpu.driver;
+			card.verdict = gpu.nvidia || !card.name.empty() ? Judge(card, gpu.deviceId, gpu.newGpu) : Card_None;
+		}
+		static const char* const names[] = { "checking", "no NVIDIA card", "trains (CUDA 12.4 build)", "trains (CUDA 12.8 build)",
+			"too old for the training tools", "too new for the training tools", "driver too old", "not known (the card is tried)" };
+		LOG(1, "[BotTrainer] graphics card: %s, compute capability %d.%d, driver %s: %s\n", card.name.empty() ? "none" : card.name.c_str(),
+			card.ccMajor, card.ccMinor, card.driver.empty() ? "?" : card.driver.c_str(), names[card.verdict]);
+		std::lock_guard<std::mutex> lock(g_cardMutex);
+		g_card = card;
+	}
+}
+
+CardInfo GetCardInfo()
+{
+	if (!g_cardStarted.exchange(true))
+		std::thread(CheckCard).detach();
+	std::lock_guard<std::mutex> lock(g_cardMutex);
+	return g_card;
+}
+
+bool CardTrains()
+{
+	const CardVerdict v = GetCardInfo().verdict;
+	if (v == Card_Checking)
+		return HasNvidiaCard();
+	return v == Card_Ok || v == Card_OkNew || v == Card_Unknown;
+}
+
+void SetUseProcessor(bool on)
+{
+	if (g_useProcessor.exchange(on) != on)
+		LOG(1, "[BotTrainer] trainings this session: %s\n", on ? "on the processor (asked for)" : "on the graphics card when it trains");
+}
+
+bool UsesProcessor()
+{
+	return g_useProcessor;
+}
+
+std::string CardLine(bool& good)
+{
+	const CardInfo card = GetCardInfo();
+	const Status st = GetStatus();
+	good = false;
+	const std::string name = card.name;
+	switch (card.verdict)
+	{
+	case Card_Checking:
+		return L("Graphics card: checking...");
+	case Card_None:
+		return L("Graphics card: no NVIDIA card found - training uses the processor (slower).");
+	case Card_TooOld:
+		return FormatText(L("Graphics card: %s - not supported by the training tools, training uses the processor (slower). It is too old for them: they need a GeForce GTX 750, GTX 900 series or newer.").c_str(), name.c_str());
+	case Card_TooNew:
+		return FormatText(L("Graphics card: %s - not supported by the training tools, training uses the processor (slower). It is newer than they know: tell us on Discord.").c_str(), name.c_str());
+	case Card_DriverOld:
+		return FormatText(L("Graphics card: %s - its driver (%s) is too old for the training tools. Update it (528.33 or newer) to train on the card; until then training uses the processor (slower).").c_str(),
+			name.c_str(), card.driver.c_str());
+	default:
+		break;
+	}
+	if (st.installed && !st.gpuBuild)
+		return FormatText(L("Graphics card: %s - not used: the processor-only tools are installed.").c_str(), name.c_str());
+	if (st.installed && !st.cardProblem.empty())
+		return FormatText(L("Graphics card: %s - did not work with the training tools (%s), training uses the processor (slower).").c_str(), name.c_str(), st.cardProblem.c_str());
+	if (UsesProcessor())
+		return FormatText(L("Graphics card: %s - not used this session: you chose to train on the processor.").c_str(), name.c_str());
+	good = true;
+	if (card.verdict == Card_Unknown)
+		return FormatText(L("Graphics card: %s - used for training (each training checks it first and uses the processor if it does not work).").c_str(), name.c_str());
+	return FormatText(L("Graphics card: %s - used for training.").c_str(), name.c_str());
+}
+
+std::string CudaAdvice(CudaFailure failure)
+{
+	switch (failure)
+	{
+	case Cuda_NoKernel:
+		return L("The training tools have no code for this graphics card (it is too old or too new for them). Train on the processor instead: slower, but it always works.");
+	case Cuda_OutOfMemory:
+		return L("The graphics card ran out of its own memory. Close other programs that use it (browsers, recording, other games) and try again, or train on the processor instead.");
+	case Cuda_Driver:
+		return L("The graphics card driver is missing or too old for the training tools. Update it (528.33 or newer) and try again, or train on the processor instead.");
+	case Cuda_Other:
+		return L("The graphics card stopped with an error. Try again; if it happens again, train on the processor instead (slower, but it always works). Updating the graphics card driver can also help.");
+	default:
+		return std::string();
+	}
 }
 
 uint64_t FreeDiskMb()
@@ -617,20 +1108,214 @@ std::wstring PlanPath(uint64_t steamId, int character)
 
 namespace
 {
-	// every <plan>*.picks.bin, with its size
-	template <class F> void EachRouteData(const std::wstring& plan, F f)
+	// Every file of the folder whose name starts with `prefix` (a full path) and ends with `suffix`.
+	template <class F> void EachFile(const std::wstring& prefix, const wchar_t* suffix, F f)
 	{
-		const size_t slash = plan.find_last_of(L"\\/");
-		const std::wstring folder = slash == std::wstring::npos ? std::wstring() : plan.substr(0, slash + 1);
+		const size_t slash = prefix.find_last_of(L"\\/");
+		const std::wstring folder = slash == std::wstring::npos ? std::wstring() : prefix.substr(0, slash + 1);
 		WIN32_FIND_DATAW d = {};
-		HANDLE h = FindFirstFileW((plan + L"*.picks.bin").c_str(), &d);
+		HANDLE h = FindFirstFileW((prefix + L"*" + suffix).c_str(), &d);
 		if (h == INVALID_HANDLE_VALUE)
 			return;
+		std::vector<std::pair<std::wstring, uint64_t>> found;   // (listed first: f may delete them)
 		do
 			if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-				f(folder + d.cFileName, ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow);
+				found.emplace_back(folder + d.cFileName, ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow);
 		while (FindNextFileW(h, &d));
 		FindClose(h);
+		for (const auto& file : found)
+			f(file.first, file.second);
+	}
+
+	// every <plan>*.picks.bin, with its size (the plan's own, one per hidden copy of the game, and
+	// those of what was left of it after a stop: <plan>.r<n>, RoutePlanToPlay)
+	template <class F> void EachRouteData(const std::wstring& plan, F f)
+	{
+		EachFile(plan, L".picks.bin", f);
+	}
+
+	const wchar_t* const kRoutePlanNames[] = { L"\\route_s.txt", L"\\route_o.txt", L"\\route_x1.txt", L"\\route_x2.txt" };
+
+	std::wstring RouteResumeFile(const std::wstring& bot) { return bot + L"\\route_resume.ini"; }
+	std::wstring RouteResumeFileOf(const std::wstring& plan)
+	{
+		const size_t slash = plan.find_last_of(L"\\/");
+		return RouteResumeFile(slash == std::wstring::npos ? std::wstring() : plan.substr(0, slash));
+	}
+	std::wstring PlanKey(const std::wstring& plan)
+	{
+		const size_t slash = plan.find_last_of(L"\\/");
+		return L"Done_" + (slash == std::wstring::npos ? plan : plan.substr(slash + 1));
+	}
+
+	std::string ReadAll(const std::wstring& path, bool* exists = nullptr)
+	{
+		std::string out;
+		FILE* f = nullptr;
+		if (exists)
+			*exists = false;
+		if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+			return out;
+		if (exists)
+			*exists = true;
+		char buf[65536];
+		size_t n;
+		while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+			out.append(buf, n);
+		fclose(f);
+		return out;
+	}
+
+	// "<size> <write time>" of a file, "-" when there is none.
+	std::wstring FileStamp(const std::wstring& path)
+	{
+		WIN32_FILE_ATTRIBUTE_DATA a = {};
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a))
+			return L"-";
+		wchar_t buf[64];
+		_snwprintf_s(buf, _TRUNCATE, L"%llu %llu", ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow,
+			((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime);
+		return buf;
+	}
+
+	// What route data is made from besides its plans: the network it plays (model_test.bin) and its
+	// recordings, the other player's bot that route_o.txt plays against, and this DLL (the exam's own
+	// code). Route data from a stopped step is kept only while all of it is the same.
+	std::wstring RouteInputs(const std::wstring& bot)
+	{
+		std::wstring out;
+		for (const wchar_t* name : { L"model_test.bin", L"frames.bin" })
+			out += std::wstring(name) + L" " + FileStamp(bot + L"\\" + name) + L"; ";
+		const std::string o = ReadAll(bot + L"\\route_o.txt");
+		const size_t at = o.find("\nopp ");
+		unsigned long long oppSteam = 0;
+		int oppChar = -1;
+		if (at != std::string::npos && sscanf_s(o.c_str() + at + 5, "%llu %d", &oppSteam, &oppChar) == 2)
+		{
+			const std::wstring opp = BotData::BotFolder(oppSteam, oppChar);
+			for (const wchar_t* name : { L"model.bin", L"model_test.bin", L"frames.bin" })
+				out += L"opp " + std::wstring(name) + L" " + FileStamp(opp + L"\\" + name) + L"; ";
+		}
+		HMODULE self = nullptr;
+		wchar_t dll[MAX_PATH] = {};
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(&RouteInputs), &self) && GetModuleFileNameW(self, dll, MAX_PATH))
+			out += L"dll " + FileStamp(dll);
+		return out;
+	}
+
+	// RoutePlan wrote the plans as route_next_*.txt. The same plans as the bot's route_*.txt, from the
+	// same inputs (RouteInputs), with a route step that stopped half way: its route data is kept and the
+	// step goes on where it stopped (BotPipeline, RoutePlanToPlay). Anything else: the old plans and all
+	// their data go, the new plans take their names, and the step starts from the beginning.
+	void AdoptRoutePlans(const std::wstring& bot)
+	{
+		const std::wstring resume = RouteResumeFile(bot);
+		wchar_t stored[2048] = {};
+		GetPrivateProfileStringW(L"Routes", L"Inputs", L"", stored, 2048, resume.c_str());
+		bool same = stored[0] != 0;
+		const char* why = same ? nullptr : "no route step was stopped half way";
+		for (const wchar_t* name : kRoutePlanNames)
+		{
+			const std::wstring plan = bot + name, next = bot + L"\\route_next_" + (name + 7);
+			bool hasOld = false, hasNew = false;
+			const std::string a = ReadAll(plan, &hasOld), b = ReadAll(next, &hasNew);
+			if (same && (hasOld != hasNew || a != b))
+			{
+				same = false;
+				why = "its plans changed (its replays or the plan's settings)";
+			}
+		}
+		const std::wstring inputs = RouteInputs(bot);
+		if (same && inputs != stored)
+		{
+			same = false;
+			why = "its network, its recordings, the other bot or the mod changed";
+			LOG(1, "[BotTrainer] routes: inputs were \"%s\", now \"%s\"\n", utf16_to_utf8(stored).c_str(), utf16_to_utf8(inputs).c_str());
+		}
+		if (same)
+		{
+			for (const wchar_t* name : kRoutePlanNames)
+				DeleteFileW((bot + L"\\route_next_" + (name + 7)).c_str());
+			LOG(1, "[BotTrainer] routes: same plans and inputs as the route step that stopped: its route data is kept\n");
+			return;
+		}
+		bool hadData = false;
+		for (const wchar_t* name : kRoutePlanNames)
+		{
+			const std::wstring plan = bot + name;
+			hadData = hadData || RouteDataWritten(plan);
+			DeleteRouteData(plan);
+			DeleteFileW(plan.c_str());
+			MoveFileW((bot + L"\\route_next_" + (name + 7)).c_str(), plan.c_str());
+		}
+		DeleteFileW(resume.c_str());
+		WritePrivateProfileStringW(L"Routes", L"Inputs", inputs.c_str(), resume.c_str());
+		LOG(1, "[BotTrainer] routes: starting from the first plan (%s)%s\n", why, hadData ? ": the old route data is deleted" : "");
+	}
+
+	// LoadPlan's lines (16 KB pieces, as it reads them), and which are replay plays: their place
+	// in the plan (-1 = not one) and the place they stand for ("@<n>", else the same).
+	struct PlanLines
+	{
+		std::vector<std::string> lines;
+		std::vector<int> job, index;
+		int jobs = 0;
+	};
+	bool ReadPlanLines(const std::wstring& path, PlanLines& out)
+	{
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+			return false;
+		static char line[16384];
+		bool header = false;
+		while (fgets(line, sizeof(line), f))
+		{
+			out.lines.push_back(line);
+			out.job.push_back(-1);
+			out.index.push_back(-1);
+			char first[512] = {};
+			int used = 0;
+			if (sscanf_s(line, "%511s%n", first, (unsigned)sizeof(first), &used) != 1)
+				continue;
+			if (!header)
+			{
+				header = !strcmp(first, "eval");
+				if (!header)
+					break;
+				continue;
+			}
+			bool notJob = false;
+			for (const char* word : { "seatside", "seat", "opp", "envaxis", "envvar", "set" })
+				notJob = notJob || !strcmp(first, word);
+			if (notJob)
+				continue;
+			int index = -1;
+			const char* rest = line + used;
+			if (first[0] == '@' && first[1])
+			{
+				index = atoi(first + 1);
+				if (sscanf_s(rest, "%511s%n", first, (unsigned)sizeof(first), &used) != 1)
+					continue;
+				rest += used;
+			}
+			// a replay play has at least one window (round:frame[:kind])
+			bool window = false;
+			char token[512];
+			while (!window && sscanf_s(rest, "%511s%n", token, (unsigned)sizeof(token), &used) == 1)
+			{
+				int round = 0, frame = 0;
+				window = sscanf_s(token, "%d:%d", &round, &frame) >= 2;
+				rest += used;
+			}
+			if (!window)
+				continue;
+			out.job.back() = out.jobs;
+			out.index.back() = index >= 0 ? index : out.jobs;
+			++out.jobs;
+		}
+		fclose(f);
+		return header;
 	}
 }
 
@@ -643,10 +1328,155 @@ bool RouteDataWritten(const std::wstring& plan)
 
 void DeleteRouteData(const std::wstring& plan)
 {
-	std::vector<std::wstring> files;
-	EachRouteData(plan, [&](const std::wstring& path, uint64_t) { files.push_back(path); });
-	for (const std::wstring& path : files)
-		DeleteFileW(path.c_str());
+	auto erase = [](const std::wstring& path, uint64_t) { DeleteFileW(path.c_str()); };
+	EachRouteData(plan, erase);
+	EachFile(plan, L".picks.jobs", erase);
+	EachFile(plan + L".r", L"", erase);   // what was left of it after a stop, and its logs
+	// the exam log of the plan (route data is the branch log only), its commit lines and the progress marker a copy
+	// stopped in the middle leaves (BotEval)
+	for (const wchar_t* suffix : { L".out.csv", L".commit", L".done" })
+		DeleteFileW((plan + suffix).c_str());
+}
+
+bool RoutePlanFinished(const std::wstring& plan)
+{
+	return GetPrivateProfileIntW(L"Routes", PlanKey(plan).c_str(), 0, RouteResumeFileOf(plan).c_str()) != 0;
+}
+
+void MarkRoutePlanFinished(const std::wstring& plan)
+{
+	WritePrivateProfileStringW(L"Routes", PlanKey(plan).c_str(), L"1", RouteResumeFileOf(plan).c_str());
+}
+
+std::wstring RoutePlanToPlay(const std::wstring& plan, int& done, int& total)
+{
+	done = total = 0;
+	PlanLines lines;
+	if (!ReadPlanLines(plan, lines))
+	{
+		DeleteRouteData(plan);
+		return plan;
+	}
+	total = lines.jobs;
+	// The replays played to their end: every <log>.picks.jobs line ("<job> <bytes>", BotEval::EndReplay)
+	// says its branch log was whole up to <bytes>. What a log holds past its last line is a replay
+	// cut short: cut off. A log without its list is from before lists were kept: gone.
+	std::vector<bool> finished(total, false);
+	std::vector<int> place(total, -1);
+	std::map<int, int> byIndex;
+	for (int i = 0; i < (int)lines.lines.size(); ++i)
+		if (lines.job[i] >= 0)
+			byIndex[lines.index[i]] = lines.job[i];
+	std::set<std::wstring> listed;
+	EachFile(plan, L".picks.jobs", [&](const std::wstring& path, uint64_t) {
+		const std::wstring data = path.substr(0, path.size() - 5) + L".bin";   // .picks.jobs -> .picks.bin
+		std::vector<int> jobs;
+		long long bytes = 0;
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, path.c_str(), L"rb") == 0 && f)
+		{
+			int job = -1;
+			long long at = 0;
+			char line[128];
+			while (fgets(line, sizeof(line), f))
+				if (sscanf_s(line, "%d %lld", &job, &at) == 2 && strchr(line, '\n'))
+				{
+					jobs.push_back(job);
+					bytes = at;
+				}
+			fclose(f);
+		}
+		WIN32_FILE_ATTRIBUTE_DATA a = {};
+		const long long size = GetFileAttributesExW(data.c_str(), GetFileExInfoStandard, &a)
+			? (long long)(((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow) : -1;
+		if (jobs.empty() || size < bytes)
+		{
+			DeleteFileW(path.c_str());
+			DeleteFileW(data.c_str());
+			return;
+		}
+		if (size > bytes)
+		{
+			HANDLE h = CreateFileW(data.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			LARGE_INTEGER to;
+			to.QuadPart = bytes;
+			const bool cut = h != INVALID_HANDLE_VALUE && SetFilePointerEx(h, to, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+			if (h != INVALID_HANDLE_VALUE)
+				CloseHandle(h);
+			if (!cut)
+			{
+				DeleteFileW(path.c_str());
+				DeleteFileW(data.c_str());
+				return;
+			}
+			LOG(1, "[BotTrainer] routes: %lld bytes of a replay cut short dropped from %s\n", size - bytes, utf16_to_utf8(data).c_str());
+		}
+		listed.insert(data);
+		for (int job : jobs)
+		{
+			const auto it = byIndex.find(job);
+			if (it != byIndex.end())
+				finished[it->second] = true;
+		}
+	});
+	EachRouteData(plan, [&](const std::wstring& path, uint64_t) {
+		if (!listed.count(path))
+			DeleteFileW(path.c_str());
+	});
+	for (bool f : finished)
+		done += f ? 1 : 0;
+	if (done == 0)
+	{
+		DeleteRouteData(plan);
+		return plan;
+	}
+	if (done >= total)
+		return std::wstring();
+	// What is left of it: the same header, the replays not played to their end under their place in
+	// the whole plan (the bot's seed and the branch log's job column come from it, so they give what
+	// they would have given in one go). <plan>.r<n>: a name its route data is found under (EachRouteData).
+	std::wstring rest;
+	for (int n = 1; n < 1000 && rest.empty(); ++n)
+	{
+		wchar_t suffix[16];
+		_snwprintf_s(suffix, _TRUNCATE, L".r%03d", n);
+		if (GetFileAttributesW((plan + suffix).c_str()) == INVALID_FILE_ATTRIBUTES)
+		{
+			bool used = false;
+			EachFile(plan + suffix, L"", [&](const std::wstring&, uint64_t) { used = true; });
+			if (!used)
+				rest = plan + suffix;
+		}
+	}
+	FILE* f = nullptr;
+	if (rest.empty() || _wfopen_s(&f, rest.c_str(), L"wb") != 0 || !f)
+	{
+		DeleteRouteData(plan);
+		done = 0;
+		return plan;
+	}
+	for (size_t i = 0; i < lines.lines.size(); ++i)
+	{
+		const int job = lines.job[i];
+		if (job >= 0 && finished[job])
+			continue;
+		const std::string& line = lines.lines[i];
+		const size_t first = line.find_first_not_of(" \t");
+		if (job >= 0 && (first == std::string::npos || line[first] != '@'))
+			fprintf(f, "@%d %s", lines.index[i], line.c_str());
+		else
+			fputs(line.c_str(), f);
+	}
+	fclose(f);
+	return rest;
+}
+
+void FinishRouteData(uint64_t steamId, int character)
+{
+	const std::wstring bot = BotData::BotFolder(steamId, character);
+	for (const wchar_t* name : kRoutePlanNames)
+		DeleteRouteData(bot + name);   // the data: large, and only for this training
+	DeleteFileW(RouteResumeFile(bot).c_str());
 }
 
 std::wstring EdgePlanPath(uint64_t steamId, int character)
@@ -657,7 +1487,7 @@ std::wstring EdgePlanPath(uint64_t steamId, int character)
 std::vector<std::wstring> RoutePlans(uint64_t steamId, int character)
 {
 	std::vector<std::wstring> plans;
-	for (const wchar_t* name : { L"\\route_s.txt", L"\\route_o.txt", L"\\route_x1.txt", L"\\route_x2.txt" })
+	for (const wchar_t* name : kRoutePlanNames)
 	{
 		const std::wstring path = BotData::BotFolder(steamId, character) + name;
 		if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -687,7 +1517,8 @@ namespace
 		}
 		g_cancel = false;
 		std::thread([steamId, character, job]() {
-			std::string error, tail;
+			std::string error;
+			std::vector<std::string> tail;
 			const bool routes = job == Job_RoutePlan || job == Job_RouteTrain, edges = job == Job_EdgePlan || job == Job_EdgeExport;
 			if (WriteScript(L"replayai_eval.py", error) && WriteScript(L"replayai_scorecard.py", error) &&
 				(!routes || (WriteScript(L"replayai_routes.py", error) && WriteScript(L"replayai_pickscore.py", error))) &&
@@ -709,13 +1540,11 @@ namespace
 				}
 				else if (job == Job_RoutePlan)
 				{
-					// a new set of route data: none of the last one's plans or results stay
-					for (const wchar_t* name : { L"\\route_s.txt", L"\\route_o.txt", L"\\route_x1.txt", L"\\route_x2.txt" })
-					{
-						DeleteRouteData(bot + name);
-						DeleteFileW((bot + name).c_str());
-					}
-					cmd = Quote(PythonExe()) + L" -u " + Quote(Root() + L"\\replayai_routes.py") + L" plan " + Quote(bot) + L" " + Quote(bot + L"\\route");
+					// The plans are written next to the bot's (route_next_*.txt): the same plans from the
+					// same inputs as a route step that stopped keep its route data (AdoptRoutePlans).
+					for (const wchar_t* name : kRoutePlanNames)
+						DeleteFileW((bot + L"\\route_next_" + (name + 7)).c_str());
+					cmd = Quote(PythonExe()) + L" -u " + Quote(Root() + L"\\replayai_routes.py") + L" plan " + Quote(bot) + L" " + Quote(bot + L"\\route_next");
 				}
 				else if (job == Job_RouteTrain)
 				{
@@ -728,15 +1557,31 @@ namespace
 						(job == Job_ScorePlan ? L" plan " : L" score ") + Quote(bot) + L" " + Quote(plan);
 				// at most 120 held-out replays (half of them when the test keeps to half B): a test of a few minutes;
 				// the route data: 100, as the route models were always made
-				SetEnvironmentVariableW(L"MAX_HELD", routes ? L"100" : L"120");
+				std::wstring held = routes ? L"100" : L"120";
+#ifdef BBCF_DEV_TOOLS
+				// Dev: BBCF_IM\ReplayAI\routeheld.txt, fewer route data replays (a short route step to test with)
+				FILE* hf = nullptr;
+				int n = 0;
+				if (routes && _wfopen_s(&hf, GamePathW(L"BBCF_IM\\ReplayAI\\routeheld.txt").c_str(), L"rb") == 0 && hf)
+				{
+					if (fscanf_s(hf, "%d", &n) == 1 && n > 0)
+						held = std::to_wstring(n);
+					fclose(hf);
+				}
+#endif
+				SetEnvironmentVariableW(L"MAX_HELD", held.c_str());
 				const int code = Run(cmd, [&](const std::string& line) {
 					LOG(1, routes ? "[BotTrainer] routes: %s\n" : edges ? "[BotTrainer] step edges: %s\n" : "[BotTrainer] scorecard: %s\n", line.c_str());
-					tail = line;
+					tail.push_back(line);
+					if (tail.size() > 60)
+						tail.erase(tail.begin());
 				});
 				if (code == -2)
 					error = "cancelled";
 				else if (code != 0)
-					error = "the scorecard step stopped: " + tail;
+					error = "the scorecard step stopped: " + PythonErrorLine(tail);
+				else if (job == Job_RoutePlan)
+					AdoptRoutePlans(bot);
 			}
 			Finish(error);
 		}).detach();
@@ -764,6 +1609,9 @@ void Train(uint64_t steamId, int character, bool test)
 		g_status.steamId = steamId;
 		g_status.character = character;
 		g_status.lastTrainingDone = false;
+		g_status.gpuFallback.clear();
+		g_status.processorWhy.clear();
+		g_status.resumedEpochs = 0;
 	}
 	g_cancel = false;
 	std::thread([steamId, character, test]() {
@@ -793,7 +1641,28 @@ void Install(bool gpu, uint64_t thenSteamId, int thenCharacter)
 	g_cancel = false;
 	std::thread([gpu, thenSteamId, thenCharacter]() {
 		std::string error;
-		const bool ok = InstallNow(gpu, error);
+		bool useGpu = gpu;
+		if (useGpu)
+		{
+			// The graphics card build only for a card it can drive: the check runs on its own thread
+			// and takes a fraction of a second; a card too old or too new for every build gets the
+			// processor build (the window already said so), whoever asked for the other one.
+			CardInfo card = GetCardInfo();
+			for (int i = 0; i < 150 && card.verdict == Card_Checking; ++i)
+			{
+				Sleep(100);
+				card = GetCardInfo();
+			}
+			if (card.verdict == Card_TooOld || card.verdict == Card_TooNew)
+			{
+				LOG(1, "[BotTrainer] %s cannot run the graphics card build (compute capability %d.%d): installing the processor build\n",
+					card.name.c_str(), card.ccMajor, card.ccMinor);
+				useGpu = false;
+				std::lock_guard<std::mutex> lock(g_mutex);
+				g_status.gpuBuild = false;
+			}
+		}
+		const bool ok = InstallNow(useGpu, error);
 		if (!ok)
 			DeleteTree(Root());   // nothing half-installed stays behind
 		Finish(ok ? "" : error);

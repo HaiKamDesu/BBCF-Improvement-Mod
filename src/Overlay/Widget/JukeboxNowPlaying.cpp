@@ -6,6 +6,7 @@
 #include "Audio/MusicShare.h"
 #include "Audio/RebellionIII.h"
 #include "Core/HotkeyManager.h"
+#include "Overlay/Window/PartyLeavePrompt.h"
 #include "Core/Localization.h"
 #include "Core/utils.h"
 #include "Overlay/Widget/LabUi.h"
@@ -332,7 +333,8 @@ void NowPlaying(const char* id, bool openJukebox, float height, bool pin)
 		// Online, the other side picking: whether this is what they hear.
 		const MusicShare::Status share = MusicShare::GetStatus();
 		if (share.online && !share.deciding && share.deciderId && share.deciderPlaying && MusicShare::ListenAlongOn())
-			sub += " - " + (share.synced ? FormatText(L("with %s").c_str(), share.deciderName.c_str()) : L("not synced"));
+			sub += " - " + (share.synced ? FormatText(L("with %s").c_str(), share.deciderName.c_str())
+				: share.leftByChoice ? FormatText(L("you left %s's listening party").c_str(), share.deciderName.c_str()) : L("not synced"));
 		else if (now.player && JukeboxPlayer::IsLoading())
 			sub += " - " + L("loading...");
 	}
@@ -362,10 +364,10 @@ void NowPlaying(const char* id, bool openJukebox, float height, bool pin)
 		{
 			switch (b.action)
 			{
-			case 1: if (now.player) PlayerNext(); else mm.PlayNextTrack(); break;
+			case 1: PartyLeavePrompt::Next(); break;   // in someone's party: asks first (leaving it)
 			case 2: SetOrder(playlist, Playlists()[playlist].order == Order::Shuffle ? Order::InOrder : Order::Shuffle); break;
 			case 3: mm.SetRepeatSingle(!repeat); mm.SavePreferences(); break;
-			case 4: PlayerStop(); break;
+			case 4: PartyLeavePrompt::Stop(); break;
 			case 5: JukeboxPlayer::SetPaused(!paused); break;
 			case 6: Ui().pinned = !Ui().pinned; SaveSoon(); break;
 			}

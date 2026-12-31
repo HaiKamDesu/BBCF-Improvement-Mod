@@ -413,7 +413,7 @@ void RoomWindow::DrawPreviewSwitch()
 		return;
 	// "room.preview <0-3>" (TestLink copies): the same switch, for tests that drive the window.
 	static bool s_command = false;
-	if (!s_command && TestLink::Active())
+	if (!s_command && TestLink::TestCopy())
 	{
 		s_command = true;
 		TestLink::RegisterCommand("room.preview", [](const std::string& a) { g_preview = (std::max)(0, (std::min)(Preview_Count - 1, atoi(a.c_str()))); });

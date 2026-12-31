@@ -63,10 +63,19 @@ public:
 
 		Source source = Source_None;
 
-		// Frames to wait, once the trigger has fired (and waited out its own delay) and
-		// picked this action, before the action plays. Any source. Lets one trigger hold
-		// the same reversal at several timings, or a recording that starts a beat late.
+		// "Override action delay". Off: the action plays with its trigger's delay, so one
+		// setting times every action on the trigger. On: delayFrames below is used instead,
+		// so one action can come out earlier or later than the rest (a wakeup at -2 with a
+		// 2A at 0 and a super at -6). Any source.
+		bool delayOverride = false;
+		// The action's own delay, measured like the trigger's (see Game/Playbacks/ActionDelay.h):
+		// negative only on a trigger that can fire early. Only used with delayOverride; kept
+		// when the override is turned off so turning it back on restores it.
 		int delayFrames = 0;
+		// Load-time only: the "actiondelay" of a file from before overrides, which was frames
+		// ADDED to the trigger's delay. ReadFrom turns it into an override with the same timing
+		// once the whole file (and so the trigger's delay) has been read.
+		int legacyAddedDelay = 0;
 
 		// Source_Notation. Kept as text so the modal can show what was typed; the parse is
 		// redone on assignment and the result cached in frames.
@@ -142,6 +151,19 @@ public:
 	static const char* TriggerWhen(TriggerType trigger);
 	static const char* SourceLabel(Source source);
 
+	// Whether a trigger's delay (and so an action's own) can be negative: only the conditions
+	// the game counts toward - wakeup, the block gap, on hit and throw tech - can be caught
+	// before they happen.
+	static bool CanFireEarly(TriggerType trigger);
+	// An animation is forced rather than buffered, so it never plays before the delay-0 moment.
+	static bool HeldForActionable(const Action& action);
+	// The delay this action plays with: its own when it overrides, the trigger's otherwise.
+	// What the panel shows; ActionDelay::ForTiming gives what the timing can honour.
+	int EffectiveDelay(TriggerType trigger, const Action& action) const;
+	// The earliest timing delay among the actions a firing could pick, which is how early the
+	// trigger's condition has to be caught. The trigger's own delay when nothing is pickable.
+	int EarliestTimingDelay(TriggerType trigger) const;
+
 	// Which sources a given trigger will accept. Two rules, both about the trigger's own
 	// nature rather than about the UI:
 	//
@@ -190,16 +212,16 @@ public:
 		size_t insertionIndex, size_t* outInsertedAt = nullptr);
 	// Names any action; an empty name goes back to showing the description.
 	void SetRecordingName(TriggerType trigger, size_t index, const std::string& name);
-	void SetActionsDelay(TriggerType trigger, const std::vector<size_t>& indices, int delayFrames);
+	// Turns the override on or off for several actions at once, with one own delay for all.
+	void SetActionsDelay(TriggerType trigger, const std::vector<size_t>& indices, bool overrideOn, int delayFrames);
 	// Unpacks a Playback Library file (*.upl) into captured-recording actions on the
 	// trigger, on or off as each entry was. Returns how many were added, -1 if the file
 	// could not be read. Also what an old single-library action is migrated through.
 	int AddLibraryFile(TriggerType trigger, const std::string& path, int* outSelectionMode = nullptr);
 
 	// One line for a row: the notation typed, the animation picked, the file named, and
-	// so on.
-	static std::string ActionSummary(const Action& action);
-	// The same without the delay suffix.
+	// so on. The delay is not part of it: it depends on the trigger, and the row shows it
+	// on its own.
 	static std::string ActionSourceSummary(const Action& action);
 	// What the user named the action, or empty when it has no name of its own. The "Slot N"
 	// a recording got by default when nobody named it does not count.

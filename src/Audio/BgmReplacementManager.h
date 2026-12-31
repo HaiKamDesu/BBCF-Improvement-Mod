@@ -385,6 +385,9 @@ private:
 	// The game asks XACT for a cue named exactly the original base filename, so this has to
 	// match or the replacement loads and plays nothing.
 	static std::string ReadPacCueName(const std::string& path);
+	// Startup work left for after boot (StartupFollowUp in the .cpp).
+	void QueueStartupCueCheck(int tableIndex, const std::string& pacPath, const std::string& expected);
+	void QueueStartupVolumeCheck(int tableIndex, const std::string& sourcePath, float db);
 	// Every table index carrying the same original filename (205_abyss.pac has two).
 	std::vector<int> IndicesSharingFile(int tableIndex) const;
 

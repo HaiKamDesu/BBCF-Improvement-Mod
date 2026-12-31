@@ -8,6 +8,10 @@
 #include "Overlay/NotificationBar/NotificationBar.h"
 #include "Network/ProfileSync.h"
 #include "Network/ResultUpload.h"
+#include "Core/BackgroundIo.h"
+#include <algorithm>
+#include <string>
+#include <vector>
 #include <atomic>
 
 #include <Windows.h>
@@ -411,17 +415,42 @@ namespace
 		AppendToIncidentFile(message);
 	}
 
+	// Snapshots kept in BBCF_IM across sessions: each is a whole DEBUG.txt (up to the logger's
+	// 32 MB), and they used to pile up forever, 5 per session.
+	constexpr size_t kDebugSnapshotsKept = 10;
+
+	void PruneDebugSnapshots()
+	{
+		const std::wstring dir = GamePathW(L"BBCF_IM");
+		std::vector<std::wstring> names;
+		WIN32_FIND_DATAW fd = {};
+		const HANDLE h = FindFirstFileW((dir + L"\\DEBUG_DCodeIncident_*.txt").c_str(), &fd);
+		if (h == INVALID_HANDLE_VALUE)
+			return;
+		do
+			names.push_back(fd.cFileName);
+		while (FindNextFileW(h, &fd));
+		FindClose(h);
+		std::sort(names.begin(), names.end());   // timestamped names sort oldest first
+		for (size_t i = 0; i + kDebugSnapshotsKept < names.size(); ++i)
+			DeleteFileW((dir + L"\\" + names[i]).c_str());
+	}
+
 	// Preserves the full context around a failure before the next game launch
-	// overwrites DEBUG.txt. The logger flushes after every line, so the on-disk
-	// file is current at the moment of the copy.
+	// overwrites DEBUG.txt. Copied on the background I/O worker, not here on the game
+	// thread: DEBUG.txt can be tens of MB on a hard drive. A short wait first lets the
+	// logger's writer thread put the lines just logged on disk.
 	void SnapshotDebugLog(int slot)
 	{
+		if (!IsLoggingEnabled())
+			return;   // no DEBUG.txt this session
 		if (g_debugSnapshotsThisSession >= kMaxDebugSnapshotsPerSession)
 		{
 			IncidentPrintf("[DCodeTick] DEBUG.txt snapshot skipped (cap of %d per session reached)\n",
 				kMaxDebugSnapshotsPerSession);
 			return;
 		}
+		++g_debugSnapshotsThisSession;
 		SYSTEMTIME st;
 		GetLocalTime(&st);
 		// The install folder is the user's: a path past MAX_PATH skips the copy (CopyFileW could
@@ -430,16 +459,16 @@ namespace
 		if (_snwprintf_s(path, _TRUNCATE, L"%s\\BBCF_IM\\DEBUG_DCodeIncident_%04u%02u%02u_%02u%02u%02u_slot%d.txt",
 				GetGameDirectoryW().c_str(), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, slot) < 0)
 			return;
-		if (CopyFileW(GamePathW(L"BBCF_IM\\DEBUG.txt").c_str(), path, FALSE))
-		{
-			++g_debugSnapshotsThisSession;
-			IncidentPrintf("[DCodeTick] DEBUG.txt snapshotted to BBCF_IM\\DEBUG_DCodeIncident_%04u%02u%02u_%02u%02u%02u_slot%d.txt\n",
-				st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, slot);
-		}
-		else
-		{
-			IncidentPrintf("[DCodeTick] DEBUG.txt snapshot failed, error %u\n", GetLastError());
-		}
+		const std::wstring dest = path;
+		const std::string name = utf16_to_utf8(dest.substr(dest.rfind(L'\\') + 1));
+		BackgroundIo::Post([dest, name]() {
+			Sleep(500);
+			if (CopyFileW(GamePathW(L"BBCF_IM\\DEBUG.txt").c_str(), dest.c_str(), FALSE))
+				IncidentPrintf("[DCodeTick] DEBUG.txt snapshotted to BBCF_IM\\%s\n", name.c_str());
+			else
+				IncidentPrintf("[DCodeTick] DEBUG.txt snapshot failed, error %u\n", GetLastError());
+			PruneDebugSnapshots();
+		});
 	}
 
 	// Replica of the game's own payload check FUN_0040DF10: 16-bit ones'-complement

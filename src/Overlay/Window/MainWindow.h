@@ -21,6 +21,12 @@ public:
 
 	~MainWindow() override = default;
 
+	// Dropped / opened palette files go through the palettes manager's import (FileImport).
+	PalettesConfigWindow& PalettesConfig() { return m_palettesConfigWindow; }
+
+	// The Settings window, opened the next time the menu draws (test commands).
+	void RequestSettings() { m_openSettingsRequested = true; m_pendingSettingsFilter.clear(); }
+
 protected:
 	void BeforeDraw() override;
 	void Draw() override;

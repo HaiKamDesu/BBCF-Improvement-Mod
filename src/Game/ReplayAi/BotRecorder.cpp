@@ -867,6 +867,116 @@ namespace
 		return lines;
 	}
 
+	// A replay is added to frames.bin, then listed in replays.txt (what a build that stopped skips
+	// when it goes on: AlreadyTried). The game closed or crashed between the two left a recording
+	// no list had, recorded again next time: the replay twice in the bot. Cut short in the write,
+	// a part of one, and the next replay written after it unreadable with every one after it
+	// (each header says where the next one starts). frames.bin.end holds the size frames.bin had
+	// when its last replay was listed; what is past it before the next one is written, a replay
+	// not listed or not all there, goes.
+	std::wstring EndMarkPath(const std::wstring& folder) { return folder + L"\\frames.bin.end"; }
+
+	void WriteEndMark(const std::wstring& folder, unsigned long long size)
+	{
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, EndMarkPath(folder).c_str(), L"wb") == 0 && f)
+		{
+			fprintf(f, "%llu\n", size);
+			fclose(f);
+		}
+	}
+
+	// Where frames.bin's whole, listed replays end, from `from` (its size when the last replay was
+	// listed) on; `size` when what is past it is not a replay at all (another writer, an older mark).
+	unsigned long long ListedEnd(HANDLE file, unsigned long long from, unsigned long long size, const std::wstring& folder)
+	{
+		const std::set<std::string> listed = ReadLines(folder + L"\\replays.txt");
+		auto isListed = [&listed](const BotData::SegmentHeader& h) {
+			if (h.filename[31] == BotData::kAugmentMark)
+				return true;   // not a recording (replayai_subset.py): never listed
+			const std::string name(h.filename, strnlen(h.filename, 31));
+			if (listed.count(name))
+				return true;
+			if (name.size() == 31)   // a longer name, cut to fit
+				for (const std::string& line : listed)
+					if (line.compare(0, name.size(), name) == 0)
+						return true;
+			return false;
+		};
+		unsigned long long at = from, keepTo = from;
+		while (at < size)
+		{
+			BotData::SegmentHeader h = {};
+			LARGE_INTEGER to;
+			to.QuadPart = (LONGLONG)at;
+			DWORD got = 0;
+			if (!SetFilePointerEx(file, to, nullptr, FILE_BEGIN) || !ReadFile(file, &h, sizeof(h), &got, nullptr))
+				return size;
+			if (got < sizeof(h))
+				break;   // a header cut short
+			if (h.magic != BotData::kSegmentMagic)
+				return size;
+			const unsigned long long next = at + sizeof(h) + h.compressedSize;
+			if (next > size)
+				break;   // a replay cut short
+			at = next;
+			if (isListed(h))
+				keepTo = at;
+		}
+		return keepTo;
+	}
+
+	// The replay into frames.bin in one write: ended part way (the process stopped), a write of
+	// the CRT's buffer and then the rest could leave half of it.
+	bool AppendSegment(const std::wstring& folder, const BotData::SegmentHeader& h, const unsigned char* data, size_t size,
+		unsigned long long& newSize)
+	{
+		const std::wstring path = folder + L"\\frames.bin";
+		HANDLE file = INVALID_HANDLE_VALUE;
+		for (int attempt = 0; attempt < 40 && file == INVALID_HANDLE_VALUE; ++attempt)
+		{
+			file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE)
+				Sleep(25);
+		}
+		if (file == INVALID_HANDLE_VALUE)
+		{
+			LOG(1, "[BotRecorder] cannot open frames.bin (error %lu)\n", GetLastError());
+			return false;
+		}
+		LARGE_INTEGER length = {};
+		GetFileSizeEx(file, &length);
+		unsigned long long end = 0;
+		FILE* f = nullptr;
+		if ((unsigned long long)length.QuadPart > 0 && _wfopen_s(&f, EndMarkPath(folder).c_str(), L"rb") == 0 && f)
+		{
+			if (fscanf_s(f, "%llu", &end) == 1 && end < (unsigned long long)length.QuadPart)
+			{
+				const unsigned long long keep = ListedEnd(file, end, length.QuadPart, folder);
+				LARGE_INTEGER to;
+				to.QuadPart = (LONGLONG)keep;
+				if (keep < (unsigned long long)length.QuadPart && SetFilePointerEx(file, to, nullptr, FILE_BEGIN) && SetEndOfFile(file))
+				{
+					LOG(1, "[BotRecorder] frames.bin: %llu bytes after its last listed replay dropped (a replay the game stopped in "
+						"the middle of writing, or never listed): recorded again instead\n", (unsigned long long)length.QuadPart - keep);
+					length.QuadPart = (LONGLONG)keep;
+				}
+			}
+			fclose(f);
+		}
+		std::vector<unsigned char> whole(sizeof(h) + size);
+		memcpy(whole.data(), &h, sizeof(h));
+		memcpy(whole.data() + sizeof(h), data, size);
+		LARGE_INTEGER zero = {};
+		DWORD wrote = 0;
+		const bool ok = SetFilePointerEx(file, zero, nullptr, FILE_END) && WriteFile(file, whole.data(), (DWORD)whole.size(), &wrote, nullptr) &&
+			wrote == whole.size();
+		newSize = (unsigned long long)length.QuadPart + (ok ? whole.size() : 0);
+		CloseHandle(file);
+		return ok;
+	}
+
 	// bot.ini counts, recomputed from frames.bin so the file is always the truth.
 	void WriteBotIni(const std::wstring& folder)
 	{
@@ -1067,14 +1177,9 @@ int Finish()
 	h.winner = (int8_t)g_target.winner;
 	strncpy_s(h.filename, g_target.filename.c_str(), _TRUNCATE);
 
-	FILE* f = openRetry(folder + L"\\frames.bin", L"ab");
-	if (!f)
-	{
-		LOG(1, "[BotRecorder] cannot open frames.bin (error %lu)\n", GetLastError());
-		return 0;
-	}
-	const bool ok = fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(packed.data(), 1, packedSize, f) == packedSize;
-	fclose(f);
+	unsigned long long framesSize = 0;
+	const bool ok = AppendSegment(folder, h, packed.data(), packedSize, framesSize);
+	FILE* f = nullptr;
 	if (ok)
 	{
 		// mech.bin: the lowest and highest value every mechanics column has had in this bot's
@@ -1104,6 +1209,7 @@ int Finish()
 	{
 		fprintf(f, "%s\n", g_target.filename.c_str());
 		fclose(f);
+		WriteEndMark(folder, framesSize);
 	}
 	else
 		LOG(1, "[BotRecorder] %s: recorded, but replays.txt could not be opened (error %lu)\n", g_target.filename.c_str(), GetLastError());

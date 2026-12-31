@@ -202,6 +202,11 @@ void replace_all(
         
         replace_all(fin, ":", "_");
         replace_all(fin, " ", "_");
+        // Player names may hold any character; these cannot be in a Windows file name, and a
+        // name with one ("GAP | Dylan") made the archive copy fail.
+        for (char& c : fin)
+            if (strchr("<>\"/\\|?*", c) || (unsigned char)c < 32)
+                c = '_';
 
         return fin;
     }

@@ -6,6 +6,7 @@
 
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <algorithm>
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
 #include <cstdio>
@@ -84,6 +85,9 @@ namespace
 		// The battle each copy has up, as its key + 1 (0 = none): a copy takes replays of that
 		// battle first and leaves the battles of other copies to them (Claim).
 		volatile LONG battleKey[kMaxWorkers + 1];
+		// Replays written or being written into the bot, by every copy together (ReserveRecord):
+		// never more than replayTarget.
+		volatile LONG recordsTaken;
 		// Counters of workers that were restarted (their slot starts again from zero).
 		LONG carriedRecorded, carriedSkipped, carriedDesynced, carriedPartial;
 		LONGLONG carriedFrames;
@@ -868,6 +872,29 @@ void Heartbeat(const Counters& mine)
 	slot.heartbeatMs = GetTickCount64();
 	InterlockedIncrement(&slot.seq);   // even: done
 	InterlockedIncrement(&slot.frames);
+}
+
+bool ReserveRecord()
+{
+	if (!g_shared)
+		return true;   // not a farm: the caller counts for itself
+	if (g_shared->stop)
+		return false;
+	if (InterlockedIncrement(&g_shared->recordsTaken) <= (LONG)g_shared->replayTarget)
+		return true;
+	InterlockedDecrement(&g_shared->recordsTaken);
+	return false;
+}
+
+void ReleaseRecord()
+{
+	if (g_shared)
+		InterlockedDecrement(&g_shared->recordsTaken);
+}
+
+int RecordsLeft()
+{
+	return g_shared ? (std::max)(0, (int)g_shared->replayTarget - (int)g_shared->recordsTaken) : 0;
 }
 
 StopReason Stopped()

@@ -232,6 +232,15 @@ std::vector<scrState*> parse_scr(char* bbcf_base_addr, int player_num) {
 		}
 	}
 
+	// The EA states are only a lookup for the main pass, which copies each one it spawns into
+	// its own frame_EA_effect_pairs. Nothing else holds them, and they were never freed: every
+	// parse (two per match, for frame history) left ~180-190 states and their frame vectors
+	// behind, which a Ghost Bots test playing thousands of replays in one session adds up.
+	ea_state_map.clear();
+	for (scrState* state : ea_states_parsed)
+		delete state;
+	ea_states_parsed.clear();
+
 	return states_parsed;
 }
 // The commands CmdList.h lists by total size (size_4 .. size_148), as one lookup: the argument

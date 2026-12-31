@@ -8,15 +8,23 @@ The mod runs this itself (BotTrainer) with its own copy of Python; it needs nump
 
 Lines the mod reads from the output:
     PROGRESS <0..1> <text>      how far along it is
+    GPUFAIL <text>              the graphics card failed its startup check: training on the processor
     DONE <text>                 model.bin is written
     ERROR <text>                it stopped; nothing was written
+    RESUME <done> <epochs>      it carries on from its save point: <done> of <epochs> passes were trained before
+
+Save points: after every pass over the replays the training state (network, optimiser, learning rate
+schedule, half-precision scaler, random generators, pass) goes to <model file>.ckpt, so a training
+that was closed or crashed carries on from its last finished pass instead of from nothing. It is only
+used when everything the training depends on is unchanged (fingerprint()); the file is deleted once
+the model is written.
 
 --holdout N leaves out every N-th replay and reports how often the network is right on them
 (for checking the trainer itself; a bot for playing is trained on everything).
 
 Features and their scaling mirror BotNet.cpp: change both together.
 """
-import os, struct, sys, time, zlib
+import hashlib, os, struct, sys, time, zlib
 import numpy as np
 
 
@@ -25,8 +33,11 @@ def fail(text):
     sys.exit(1)
 
 
+PROGRESS_NOTE = ''   # said after every progress text (set when the graphics card did not work)
+
+
 def progress(fraction, text):
-    print('PROGRESS %.4f %s' % (max(0.0, min(1.0, fraction)), text), flush=True)
+    print('PROGRESS %.4f %s%s' % (max(0.0, min(1.0, fraction)), text, PROGRESS_NOTE), flush=True)
 
 
 args = sys.argv[1:]
@@ -87,7 +98,53 @@ try:
 except Exception as e:   # the training tools are not installed (or broken)
     fail('the training library could not be loaded: %s' % e)
 
-DEV = 'cuda' if torch.cuda.is_available() else 'cpu'
+
+def gpu_problem():
+    """Why the graphics card cannot train (empty: it can). torch.cuda.is_available() only says a card
+    and a driver are there; a torch build without kernels for the card (CUDA 12.4 on an RTX 50, brookie
+    2026-12-25) still says True and fails at the first real op, ten seconds into the training. So run
+    the kinds of op the network does - a matrix product, a two-layer GRU forward and backward, and the
+    half-precision autocast the training uses - before choosing the card."""
+    if not torch.cuda.is_available():
+        # the graphics card build without a usable card or driver; the processor build says nothing
+        return 'no usable NVIDIA graphics card or driver was found' if torch.version.cuda else ''
+    try:
+        if os.environ.get('BBCF_TRAINER_TEST_GPU_FAIL'):   # for testing this fallback only
+            raise RuntimeError('CUDA error: forced by BBCF_TRAINER_TEST_GPU_FAIL')
+        a = torch.randn(64, 64, device='cuda')
+        (a @ a).sum().item()
+        g = nn.GRU(32, 32, num_layers=2, batch_first=True).cuda()
+        x = torch.randn(4, 16, 32, device='cuda', requires_grad=True)
+        y, _ = g(x)
+        y.sum().backward()
+        with torch.autocast('cuda', dtype=torch.float16):
+            y, _ = g(x)
+            (y.float() @ a[:32, :32]).sum().item()
+        torch.cuda.synchronize()
+        del a, g, x, y
+        torch.cuda.empty_cache()
+        return ''
+    except Exception as e:
+        text = ' '.join(str(e).split('\n')[0].split()) or type(e).__name__
+        try:
+            name = torch.cuda.get_device_name(0)
+        except Exception:
+            name = 'the graphics card'
+        return '%s: %s (torch %s)' % (name, text, torch.__version__)
+
+
+# BBCF_TRAIN_ON_CPU: the mod decided before starting that this training runs on the processor (the player
+# asked for it after a graphics card error, or the card is one the installed build cannot drive): the card
+# is not touched at all, so a broken one cannot stop it.
+ON_CPU = bool(os.environ.get('BBCF_TRAIN_ON_CPU'))
+GPU_PROBLEM = '' if ON_CPU else gpu_problem()
+DEV = 'cpu' if ON_CPU or GPU_PROBLEM or not torch.cuda.is_available() else 'cuda'
+if ON_CPU:
+    PROGRESS_NOTE = ' (on the processor)'
+if GPU_PROBLEM:
+    # the mod shows this line (BotTrainer: GPUFAIL) and the training carries on, slower
+    print('GPUFAIL ' + GPU_PROBLEM, flush=True)
+    PROGRESS_NOTE = ' (on the processor: the graphics card did not work)'
 if DEV == 'cuda':
     torch.backends.cudnn.benchmark = True   # the window and batch sizes never change: let cuDNN pick its fastest kernels
 if DEV == 'cpu':
@@ -615,8 +672,102 @@ def fits_on_card(segs):
 gpu = GpuFrames(train_segs, windows) if GPU_DATA and DEV == 'cuda' and fits_on_card(train_segs) else None
 order = np.arange(len(windows))
 scaler = torch.amp.GradScaler('cuda', enabled=AMP)
-step = 0; t_train = time.time()
-for ep in range(EPOCHS):
+
+
+# ---- save points (2026-12-28) --------------------------------------------------------------------
+# The result of a resumed training is as good as one that ran through, not bit for bit the same: a
+# training on the graphics card never is (half precision, atomic gradient sums, the batch path picked
+# by the card's free memory), and the one that ran through would not be either.
+CKPT = (OUT or os.path.join(BOT, 'model.bin')) + '.ckpt'
+CKPT_VER = 1
+
+
+def fingerprint():
+    """Everything the training depends on: this script, its options, the recordings and base model it read,
+    and what it made of them (replays, frames, moves, scaling, windows, passes, device)."""
+    h = hashlib.sha1()
+    def add(x):
+        h.update(repr(x).encode('utf-8')); h.update(b'\0')
+    try:
+        h.update(open(os.path.abspath(__file__), 'rb').read())
+    except OSError:
+        add('no script')
+    add(CKPT_VER); add([a for a in args[1:]])
+    for path in [os.path.join(BOT, 'frames.bin'), os.path.join(BOT, 'actions.txt')] + ([BASE] if BASE else []):
+        try:
+            st = os.stat(path); add((os.path.basename(path), st.st_size, st.st_mtime_ns))
+        except OSError:
+            add((os.path.basename(path), None))
+    add((MODEL_VER, NA, NUM, HIDDEN, BATCH, WINDOW, STRIDE, EPOCHS, per_epoch, steps, len(windows), PEAK, DEV, AMP, FUSED, CE16))
+    add([len(sg['sa']) for sg in train_segs]); add([len(sg['sa']) for sg in test_segs])
+    for a in (np.array(hashes, np.uint32), mech_low, mech_scale, vic_low, vic_scale):
+        h.update(np.ascontiguousarray(a).tobytes())
+    return h.hexdigest()
+
+
+def drop_checkpoint():
+    for p in (CKPT, CKPT + '.tmp'):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def save_checkpoint(done, losses, train_s):
+    t = time.time()
+    state = dict(ver=CKPT_VER, fp=FP, done=done, epochs=EPOCHS, step=step, losses=losses, train_s=train_s,
+                 net=net.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), scaler=scaler.state_dict(),
+                 order=order, np_rng=np.random.get_state(), torch_rng=torch.get_rng_state(),
+                 cuda_rng=torch.cuda.get_rng_state_all() if DEV == 'cuda' else None)
+    try:
+        torch.save(state, CKPT + '.tmp')
+        os.replace(CKPT + '.tmp', CKPT)   # a save cut short leaves the previous save point whole
+        print('save point: pass %d of %d (%.1f MB, %.2f s)' % (done, EPOCHS, os.path.getsize(CKPT) / 2**20, time.time() - t), flush=True)
+    except Exception as e:   # a save point that cannot be written never stops the training
+        print('save point not written: %s' % e, flush=True)
+
+
+FP = fingerprint()
+start_ep = 0; step = 0; losses = []; train_before = 0.0
+if os.path.exists(CKPT):
+    why = ''
+    try:
+        st = torch.load(CKPT, map_location=DEV, weights_only=False)
+        if st.get('ver') != CKPT_VER or st.get('fp') != FP:
+            why = 'its replays, settings or trainer changed'
+        elif not (0 < st['done'] < EPOCHS):
+            why = 'it is not part way'
+        else:
+            net.load_state_dict(st['net']); opt.load_state_dict(st['opt']); sched.load_state_dict(st['sched'])
+            scaler.load_state_dict(st['scaler'])
+            order = st['order']; np.random.set_state(st['np_rng']); torch.set_rng_state(st['torch_rng'].cpu())
+            if DEV == 'cuda' and st.get('cuda_rng') is not None:
+                torch.cuda.set_rng_state_all([r.cpu() for r in st['cuda_rng']])
+            start_ep, step, losses, train_before = st['done'], st['step'], list(st['losses']), float(st['train_s'])
+    except Exception as e:
+        why = 'it could not be read (%s)' % e
+    if why:
+        print('save point not used, %s: training from the start' % why, flush=True)
+        drop_checkpoint()
+    else:
+        print('RESUME %d %d' % (start_ep, EPOCHS), flush=True)
+        print('resuming from the save point: %d of %d passes done, losses %s' % (
+            start_ep, EPOCHS, ' '.join('%.3f' % x for x in losses)), flush=True)
+elif os.path.exists(CKPT + '.tmp'):
+    drop_checkpoint()   # a save cut short with nothing before it
+# BBCF_TRAINER_TEST_CUDA_ERROR=kernel|oom|other: a CUDA failure a few steps into training, worded as PyTorch
+# words it (exception line, then its generic footer), for testing what the mod tells the player.
+TEST_CUDA_ERROR = os.environ.get('BBCF_TRAINER_TEST_CUDA_ERROR', '')
+def raise_test_cuda_error():
+    footer = ('\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.'
+              '\nFor debugging consider passing CUDA_LAUNCH_BLOCKING=1\nCompile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\n')
+    if TEST_CUDA_ERROR == 'oom':
+        raise torch.OutOfMemoryError('CUDA out of memory. Tried to allocate 512.00 MiB. GPU 0 has a total capacity of 8.00 GiB of which 120.00 MiB is free.')
+    if TEST_CUDA_ERROR == 'kernel':
+        raise RuntimeError('CUDA error: no kernel image is available for execution on the device' + footer)
+    raise RuntimeError('CUDA error: an illegal memory access was encountered' + footer)
+step0 = step; t_train = time.time()
+for ep in range(start_ep, EPOCHS):
     np.random.shuffle(order); net.train(); tot = 0.0
     for k in range(0, len(windows) - BATCH + 1, BATCH):
         bt = gpu.batch(order[k:k + BATCH]) if gpu else batch_of([windows[i] for i in order[k:k + BATCH]])
@@ -650,13 +801,19 @@ for ep in range(EPOCHS):
         opt.zero_grad(); scaler.scale(loss).backward(); scaler.unscale_(opt); nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         scaler.step(opt); scaler.update(); sched.step()
         tot += loss.detach(); step += 1   # (no .item() a step: it waits for the GPU)
+        if TEST_CUDA_ERROR and DEV == 'cuda' and step - step0 == 5:
+            raise_test_cuda_error()
         if step % 10 == 0 or step == steps:
-            left = (time.time() - t_train) / step * (steps - step)
+            left = (time.time() - t_train) / max(step - step0, 1) * (steps - step)
             progress(0.05 + 0.94 * step / steps, 'training, pass %d of %d (about %d min left)' % (ep + 1, EPOCHS, int(left / 60) + 1))
-    print('epoch %d: loss %.3f' % (ep + 1, float(tot) / per_epoch), flush=True)
-print('timing: reading and preparing %.0f s, training %.0f s (%s, batch %d, stride %d, %d steps%s%s)' % (
+    losses.append(float(tot) / per_epoch)
+    print('epoch %d: loss %.3f' % (ep + 1, losses[-1]), flush=True)
+    if ep + 1 < EPOCHS:
+        save_checkpoint(ep + 1, losses, train_before + time.time() - t_train)
+print('timing: reading and preparing %.0f s, training %.0f s (%s, batch %d, stride %d, %d steps%s%s%s)' % (
     t_train - t0, time.time() - t_train, 'half precision' if AMP else 'full precision', BATCH, STRIDE or WINDOW // 2, steps,
-    ', heads on counted frames' if FUSED else '', ', frames on the card' if gpu else ''), flush=True)
+    ', heads on counted frames' if FUSED else '', ', frames on the card' if gpu else '',
+    ', resumed at pass %d (%.0f s trained before)' % (start_ep + 1, train_before) if start_ep else ''), flush=True)
 
 # ---- model.bin (BotNet::Load, version 4) ---------------------------------------------------------
 sd = {k: v.detach().cpu().numpy().astype('<f4') for k, v in net.state_dict().items()}
@@ -673,6 +830,7 @@ with open(path + '.tmp', 'wb') as f:
               'h_plan.weight', 'h_plan.bias', 'ep.weight', 'h_dir.weight', 'h_dir.bias', 'h_btn.weight', 'h_btn.bias'):
         f.write(sd[k].tobytes())
 os.replace(path + '.tmp', path)
+drop_checkpoint()   # the model is written: the step is done
 
 if test_segs:
     net.eval(); right_act = right_in = count = 0

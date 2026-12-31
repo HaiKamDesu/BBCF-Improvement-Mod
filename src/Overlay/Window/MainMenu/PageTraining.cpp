@@ -731,6 +731,34 @@ namespace
 
 namespace MainMenu
 {
+bool ImportTrainingFileWithBackup(ScrWindow* scr, const std::string& path, const std::string& backupPath, std::string& message)
+{
+	if (!scr)
+	{
+		message = L("The training page is not ready yet.");
+		return false;
+	}
+	DummyActionManager& actions = DummyActionManager::Instance();
+	const DummyActionManager::Extras current = CollectTrainingExtras(scr);
+	if (!actions.ExportTo(backupPath, &current, nullptr))
+	{
+		LOG(1, "[TrainingFile] import refused: no backup could be written to '%s'\n", backupPath.c_str());
+		message = FormatText(L("Could not write %s").c_str(), backupPath.c_str());
+		return false;
+	}
+	DummyActionManager::Extras extras;
+	const bool ok = actions.ImportFrom(path, &extras);
+	if (ok)
+		ApplyTrainingExtras(scr, extras);
+	LOG(1, "[TrainingFile] import %s <- '%s' (backup '%s')\n", ok ? "ok" : "FAILED", path.c_str(), backupPath.c_str());
+	message = ok ? FormatText(L("Loaded %s: %d trigger(s)").c_str(), path.c_str(), actions.AssignedCount())
+		: FormatText(L("Could not read %s").c_str(), path.c_str());
+	return ok;
+}
+}
+
+namespace MainMenu
+{
 	void DrawTrainingPage(const PageContext& ctx)
 	{
 		ScrWindow* scr = ctx.container->GetWindow<ScrWindow>(WindowType_Scr);

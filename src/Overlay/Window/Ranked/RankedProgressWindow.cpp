@@ -633,7 +633,7 @@ namespace
 		{
 		case 36u: return "Leader";
 		case 37u: return "Hero";
-		case 38u: return "Kisshin";
+		case 38u: return "Kishin";
 		case 39u: return "Hades";
 		case 40u: return "Ruler";
 		case 41u: return "SkillRank_997";
@@ -954,7 +954,7 @@ namespace
 		}
 		if (internalRank == 37u)
 		{
-			return L("Kisshin rules").c_str();
+			return L("Kishin rules").c_str();
 		}
 		if (internalRank == 38u)
 		{
@@ -2020,7 +2020,7 @@ namespace
 			const float compareWidth = ImGui::CalcTextSize(compareLabel).x + buttonPad;
 			const float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
 
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.6f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 1.6f);
 			const ImVec2 nameSize = ImGui::CalcTextSize(rankName.c_str());
 			DrawBoldText(drawList, start, ImGui::GetColorU32(rankColor), rankName.c_str());
 			ImGui::Dummy(nameSize);
@@ -3191,7 +3191,7 @@ namespace
 			ImGui::BeginGroup();
 			if (distStatus == RankedDistributionSearch::Status::Complete)
 			{
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.35f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 1.35f);
 				ImGui::TextUnformatted(FormatRankedCount(g_rankedDistributionSearch.GetTotalPopulation()).c_str());
 				ImGui::PopFont();
 				ImGui::SameLine(0.0f, 6.0f * em);
@@ -3254,7 +3254,7 @@ namespace
 		// Column layout, shared by the header and the rows.
 		const float stripe = 4.0f * em;
 		const float rankX = stripe + 8.0f * em;
-		const float tagWidth = ImGui::CalcTextSize("Kisshin").x + 16.0f * em;
+		const float tagWidth = ImGui::CalcTextSize("Kishin").x + 16.0f * em;
 		const float lpX = rankX + tagWidth + 14.0f * em;
 		const float lpWidth = (std::max)(ImGui::CalcTextSize("000000 LP").x,
 			(std::max)(ImGui::CalcTextSize(L("Starts at").c_str()).x, ImGui::CalcTextSize(L("Next rank at").c_str()).x)) + 14.0f * em;
@@ -6217,7 +6217,7 @@ namespace
 void DrawRankedProgressOverlayStandalone()
 {
 	static bool s_devCommands = false;
-	if (!s_devCommands && TestLink::Active())
+	if (!s_devCommands && TestLink::TestCopy())
 	{
 		s_devCommands = true;
 		TestLink::RegisterCommand("dev.rankprog", [](const std::string& a) {

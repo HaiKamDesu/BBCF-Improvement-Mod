@@ -289,12 +289,34 @@ public:
     // that track is what plays (its length from the file it points at, its clock from the cue
     // once it starts), whatever the game's own song id reads.
     void AdoptGameSong(int trackId);
+    // A game song id (a slot of the BGM table 0x9DC650: engine+0x1690, the character select
+    // music cells, MusicCatalog ids; 0x100/0x200 flags allowed) as a Jukebox track id (the
+    // file's number); -1 when it is none. They agree only for 0-35.
+    static int TrackIdOfGameSong(int gameValue);
+    // Online: the match's song the game decided (netData+0x6A20, sent by the deciding side's
+    // character select, or a ranked match's settings; both peers load that id at match setup,
+    // never the cursor), as a game song id without its RANDOM/AUTO flags; -1 while it is not
+    // decided for this match (its flag at +0x6A66; a flag left set by the last match counts only
+    // once the game has cleared it) or cannot be read.
+    static int OnlineMatchGameSong(int* rawOut = nullptr);
+    // Watches that flag (call often, in and out of matches): set during a match, it is that
+    // match's until the game clears it or stores another id. OnlineMatchSettingStale: not yet.
+    static void TrackOnlineMatchSetting();
+    static bool OnlineMatchSettingStale();
+    // TestLink (no real online match): writes the setting and its flag as Msg16_Handler would.
+    static bool TestWriteOnlineMatchSetting(int raw, bool decided);
+    // The game song slot the match loader was last asked for (the hook at 0x5566E4), and when
+    // (GetTickCount); -1 before any.
+    static int LastMatchLoaderSlot(unsigned* tick = nullptr);
     // Streaming (music sharing): the song playing in a match is read by XACT straight from the
     // game's slot buffer, so bytes arriving after it started are written into that buffer.
     // `serial` changes with every load; Write is a no-op unless `trackId` is the one playing
     // and its buffer is still the slot's. Both on the game thread.
     static unsigned PlayingSerial(int trackId);
     static bool WritePlaying(int trackId, unsigned serial, size_t offset, const void* data, size_t size);
+    // Whether the playing buffer holds these bytes there (a block the file had when it was loaded:
+    // the buffer is that file, read in whole, before anything is written into it).
+    static bool PlayingHolds(int trackId, unsigned serial, size_t offset, const void* data, size_t size);
     // The BgmReplacementManager table index a published replacement row came from, or -1 for
     // any other id. The mapping lives with the id scheme so no caller has to redo the
     // arithmetic and get it wrong.

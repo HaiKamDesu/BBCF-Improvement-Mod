@@ -47,6 +47,7 @@ A test must not be broken by someone taking the focus, and must not bother them:
 - Everything after that goes through `testlink_cmd.txt` or the automation memory (teleports:
   `BBCF_INSTANCE=A BBCF_NOFOCUS=1 bbcfctl seq teleport:versus:...`), never through input.
 - Checked 2026-12-15 with another game in the foreground the whole time: it kept the focus.
+- Since 2026-12-28 a hidden copy (dev build with testlink.ini) also mutes its own sound in the Windows mixer, so nobody at the PC hears it; level meters such as audiosync still read it (they measure before the mute). A file `BBCF_IM\testlink_sound` keeps that copy audible.
 
 Commands (dev builds): `jukebox.play <key>`, `jukebox.playat <seconds> <key>` (as if joining
 there), `jukebox.queue <key>|<key>` (a looping queue, started together), `jukebox.testlist
@@ -83,6 +84,30 @@ every throw). How the throw-tech trigger was tested: docs/Research/TriggerTiming
 Listening party (12-15): `jukebox.add <path>` (a song only that copy has; its key is logged),
 `share.suggest <cd key>`, `share.accept [next]` / `share.decline` (the newest request),
 `share.role <test id> dj|none`, `jukebox.pause 0|1`; overlay: `ui.dclick x y`, `ui.party`.
+Leaving the party (12-29): `jukebox.next` (exactly what the Next hotkey runs: the question, or in
+a match the press-again notice), `jukebox.nextbutton` / `jukebox.stopbutton` (the Now playing
+buttons), `share.leaveconfirm 1|0|ask` (answers the open question: leave and do it / cancel / ask
+the owner). Checked 2026-12-29 on A+B (Steam-free, hidden), 38 checks: cancel keeps the party;
+confirm leaves, plays B's own "Every match" playlist and no "listening along with A" / "joining
+again" in 15 s (plan and single CD); in a match one press arms, a second within 3 s leaves and
+plays B's rotation (`PlayTrack(5) reason=next-track`); the next match B stays out (no opener, no
+pull-back); `share.listen 1` rejoins at once; B's pause holds 13 s with no pull-back, unpause
+joins A where it is (13.5 s on); A's own next never asks; requests (`share.suggest` + `share.accept`) work.
+`jukebox.playbutton <cd key>` runs a CD's Play button (the "picks the music" question when it
+should come up). Note: `jukebox.add <path>` copies the file into the copy's own
+`data\Sound\BGM\custom` (key `song:<file name>`, registered ~8 s later in Debug), and logs no key.
+
+Requests timed (12-29, A+B Steam-free, B asks, A accepts at once; request -> B's first sound): a
+game song 0.8 s; B's song A lacks, never shared before: 15.7 s before early-name requests (B asked
+only 14.4 s after the click, once the song was made), 5.6-8.1 s after (asked once decoded, A
+streams it as B makes it); the same song again 0.9 s. Colour 25+: with `room.join` on both copies
+the teleported match is a room match (palette sync over TestLink): `pal.sendcs 0 24` on A (48 slots,
+palettes.ini `[Kokonoe] 25=...`), then `teleport:versus:Kokonoe:0:Hakumen:0`: A plays colour 25's
+palette as colour 1, B (24 slots) shows it ("Showing palette '...'"; the sender name is empty on
+Steam-free copies). `rs.conntest` opens the replay database window and runs Test connection
+(results in DEBUG.txt as `[ConnectionTest] ...`; it needs a normal-Steam copy: a Steam-free one
+refuses every connection off the PC). A hung database: a server that accepts and never answers (a
+PowerShell TcpListener) named in `BBCF_IM\replaydb_v2.txt`.
 
 Links (12-22): `link.set <latency ms> <rate KB/s> [jitter ms] [loss %]` changes that copy's
 sending link live (no reboot). `tools/testlink/music_fastsync_test.sh start|join|match <rate>
@@ -218,6 +243,86 @@ messages for a while; the session reads as connecting meanwhile, or as up with `
 that is not running (C) stands in for a vanilla player who never answers. Scripted scenarios used
 for the "friend sees me as No mod" fix: one-way and both-way blackouts around the join, then
 status / sendmatch / matchstart.
+
+## Steam-free copies (SteamFree=1)
+
+A copy can run with no connection to Steam at all, so it never logs in as the PC's Steam account:
+Steam does not see it running, and the person at the PC can play online on the real install (or
+start it) while copies run. Developer builds only (`BBCF_DEV_TOOLS`); a Release build has no such
+code path, so the public mod is never a way to run the game without Steam.
+
+Turn a copy Steam-free: add one line to its `BBCF_IM\testlink.ini`, under `[TestLink]`:
+
+```ini
+SteamFree=1        ; this copy never talks to Steam
+SteamLanguage=english   ; optional: what Steam would say the game language is (default english)
+```
+
+Then start the copy as usual (`BBCF_INSTANCE=A bbcfctl ...`, `boot_quiet.sh`, or its `BBCF.exe`
+directly). Steam may be running or closed; never start it through Steam. Remove the line (or set
+0) to go back. The copy's DEBUG.txt says it near the top:
+`[SteamFree] STEAM-FREE copy: account 76561197960265729 "A"; steam_api.dll loaded: N entry points faked, 4 routed ...`.
+
+What it does (`src/SteamApiWrapper/SteamFree.*`, installed from DllMain, before the game's WinMain):
+
+- steam_api.dll's entry points the game and the mod use (`SteamAPI_Init`, `RunCallbacks`,
+  `Register/UnregisterCallback`, `Register/UnregisterCallResult`, `GetHSteamUser/Pipe`,
+  `SteamInternal_CreateInterface`, `SteamInternal_ContextInit`, `SteamClient`, `Shutdown`,
+  the minidump calls and the rest of the non-interface exports) are detoured to offline fakes; the
+  real `SteamAPI_Init` never runs. The four the mod hooks anyway (Init, RunCallbacks and the call
+  results) still go through the mod's hooks, with the fake as their "original", so the mod's own
+  interface capture and per-frame ticks work as usual.
+- The game's Steam context (`CSteamAPIContext::Init`, 0x407A70, wants 20 interfaces) is filled
+  with fakes generated from the SDK headers (`SteamFreeFakes.autogen.h`, made by
+  `tools/testlink/gen_steamfree_fakes.py`): every method answers offline (0 / false / "" / no
+  call), and a method nobody expected logs once: `[SteamFree] unexpected call ISteamX::Method`.
+  The expected ones answer: Steam ID = TestLink's `0x0110000100000000 + Id`, persona name =
+  `Name`, not logged on, no friends / avatars / lobbies / rich presence, overlay disabled, no auth
+  tickets, no Steam Cloud (`IsCloudEnabledFor*` false), stats/leaderboards fail, app 586140,
+  subscribed, every DLC installed (BBCF's DLC is unlock-only: its files are in the base depot),
+  language `SteamLanguage`. API calls return `k_uAPICallInvalid`, so no callback or call result
+  ever fires. P2P sends fail; TestLink still carries the test peers (SteamNetworkingWrapper).
+- `steamclient.dll`, `gameoverlayrenderer.dll` (and Steam's tier0_s / vstdlib_s / crashhandler)
+  are refused by a `LoadLibraryExW` hook, so nothing in the process can reach the Steam client.
+- Every connection off this PC is refused: name lookups (`getaddrinfo`, `GetAddrInfoW/ExW`,
+  `gethostbyname`), `connect` / `WSAConnect` / `sendto` / `WSASendTo` to non-loopback
+  addresses, `WinHttpConnect`, `InternetConnect*`, `InternetOpenUrl*`. Logged once per host:
+  `[SteamFree] refused a connection off this PC: ...`. 127.0.0.1 still works (TestLink, a local
+  replay server). So the game never reaches Arc System Works' server (a second login there as the
+  same account is the other way a copy could disturb a real online session), and the mod's web
+  features (updates, palette downloads, replay database, bug reports) are off in that copy.
+- If any of that cannot be put in place, the copy closes at once (logged) instead of running on
+  Steam.
+
+Saves: the copy keeps using its own `Save` folder; Steam's userdata / cloud are never touched
+(Steam does not know the copy runs, the game is told cloud is off, and `GetUserDataFolder` fails).
+
+Checked 2026-12-28/29 on copies A and B, with Steam running and logged in, and other agents'
+normal copies running next to them:
+
+- A Steam-free copy loads only `steam_api.dll` of Steam's DLLs (a normal copy: steamclient,
+  tier0_s, vstdlib_s, steam.dll); it has no TCP connection and one UDP socket, 127.0.0.1 (its
+  TestLink port). Read the module list from a 32-bit PowerShell
+  (`C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe`): the 64-bit one lists only WOW64's.
+- Steam's own `logs\console_log.txt` writes `Game process added/updated : AppID 586140 ...
+  ProcID <pid>` for every copy that runs on Steam (the path in it is often another copy's; the PID
+  is right). The Steam-free copies' PIDs never appear there; the same DLL without `SteamFree=1`
+  appears within a second. `HKCU\Software\Valve\Steam\RunningAppID` only proves anything when
+  no normal copy runs.
+- Boot to the main menu, training (F1 overlay drawn), versus between A and B, and music sharing
+  between them (B listening along to A's songs) all work. The log's only Steam lines are the fakes
+  being handed out, `DLC 708880 asked`, the stats answer and `refused ... api.github.com`.
+- BBCF waits at boot for Steam's `UserStatsReceived_t` (it asks every frame); without an answer it
+  never gets past its boot. The fake answers it as a fresh account.
+- Not checked: a boot with the Steam client closed (Kam's Steam stayed open).
+- bbcfctl cannot see a hidden copy's window: give `BBCF_HEADLESS=1` with `BBCF_INSTANCE` for
+  `seq teleport:...` (it finds the copy by process then).
+
+What does not work Steam-free: anything that needs Steam or the internet: Network mode / ranked /
+lobbies (the game sees "not logged on"), Steam names and avatars of others, achievements and
+leaderboards, Steam's overlay, screenshots and recordings, the mod's update check, palette and
+replay-database downloads and bug-report upload. TestLink features (music sharing, the test room,
+P2P through TestLink) and everything offline work.
 
 ## Limits
 

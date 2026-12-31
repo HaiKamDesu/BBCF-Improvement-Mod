@@ -113,6 +113,19 @@ act on.
 
 ---
 
+## Ghost Bots: which graphics cards train
+
+Training a Ghost Bot downloads its own copy of Python and PyTorch into `BBCF_IM\ReplayAI\Trainer` (playing, exporting and importing bots never needs them). Before the download, the training window says what your graphics card will do:
+
+| Graphics card | Trains on | Download |
+|---|---|---|
+| NVIDIA GeForce GTX 750, GTX 900 / 10 / 16 series, RTX 20 / 30 / 40 series (compute capability 5.0 to 9.x) | the graphics card, a few minutes per bot | about 2.5 GB (PyTorch 2.6, CUDA 12.4) |
+| NVIDIA RTX 50 series (Blackwell) | the graphics card, a few minutes per bot | about 3.3 GB (PyTorch 2.7.1, CUDA 12.8) |
+| Older NVIDIA cards (GTX 600 / 700 series except the 750, Kepler and older) | the processor | about 250 MB |
+| AMD or Intel graphics, or no graphics card | the processor | about 250 MB |
+
+The processor version works on every PC; it is just slower: two hours or more per bot instead of minutes. The graphics card versions need an NVIDIA driver for CUDA 12 (528.33 or newer). If a training stops with a graphics card error anyway (out of video memory, an old driver), the window says what happened and offers **Train on the processor instead**.
+
 ## Default hotkeys
 
 Every one of these is rebindable in F1 → **Settings** (bottom of the menu) → Hotkeys, to a key **or a controller button**.

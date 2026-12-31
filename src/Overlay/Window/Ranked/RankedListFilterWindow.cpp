@@ -48,7 +48,7 @@ namespace
 	void RegisterDevCommands()
 	{
 		static bool s_done = false;
-		if (s_done || !TestLink::Active())
+		if (s_done || !TestLink::TestCopy())
 			return;
 		s_done = true;
 		TestLink::RegisterCommand("dev.listfilter", [](const std::string& a) { g_devPreview = atoi(a.c_str()); });

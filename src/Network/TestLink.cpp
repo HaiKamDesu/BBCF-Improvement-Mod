@@ -90,6 +90,17 @@ namespace
 	double g_sessionDownUntil = 0.0;   // a "silent" blackout leaves the session reading as up
 	int g_blackoutDroppedOut = 0, g_blackoutDroppedIn = 0;
 
+	// The game's own match packets have no TestLink stand-in (the netcode is not routed through
+	// it), so "probe.start [ms]" sends a small packet on kProbeChannel to every peer that often
+	// (default 16 ms, a GGPO input packet a frame), through the same rate-limited queue as
+	// everything else: what music traffic would make a match packet wait. The receiver logs how
+	// long they took (both copies share the PC's clock) every 5 s (2026-12-26).
+	constexpr uint8_t kProbeChannel = 99;
+	struct ProbeMsg { double sentMs; uint32_t seq; uint32_t size; };
+	double g_probeEveryMs = 0.0, g_probeNextMs = 0.0, g_probeLogMs = 0.0;
+	uint32_t g_probeSeq = 0;
+	std::map<uint64_t, std::vector<double>> g_probeDelays;   // by sender, since the last log
+
 	double NowMs()
 	{
 		static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
@@ -219,12 +230,27 @@ namespace
 			memcpy(&h, buf.data(), sizeof(h));
 			if (h.magic != kMagic || !g_cfg.peerPorts.count(h.from)) continue;
 			if (h.channel == 0 && now < g_blackoutInUntil) { ++g_blackoutDroppedIn; continue; }
+			if (h.channel == kProbeChannel)
+			{
+				if ((size_t)n >= sizeof(Head) + sizeof(ProbeMsg))
+				{
+					ProbeMsg m;
+					memcpy(&m, buf.data() + sizeof(Head), sizeof(m));
+					g_probeDelays[h.from].push_back(now - m.sentMs);
+				}
+				continue;
+			}
 			g_in[h.channel].push_back({ h.from, std::vector<uint8_t>(buf.begin() + sizeof(Head), buf.begin() + n) });
 		}
 	}
 }
 
 bool Active() { Ensure(); return g_active; }
+bool TestCopy()
+{
+	static const bool s_copy = GetFileAttributesW(utf8_to_utf16(GamePath("BBCF_IM/testlink.ini")).c_str()) != INVALID_FILE_ATTRIBUTES;
+	return s_copy;
+}
 const Player& Self() { Ensure(); return g_cfg.self; }
 const std::vector<Player>& Peers() { Ensure(); return g_cfg.peers; }
 bool IsPeer(uint64_t id) { return Active() && g_cfg.peerPorts.count(id) != 0; }
@@ -237,7 +263,7 @@ bool AnyHost()
 	for (const Player& p : g_cfg.peers) if (p.host) return true;
 	return false;
 }
-std::string InstanceName() { Ensure(); return g_active ? g_cfg.self.name : std::string(); }
+std::string InstanceName() { Ensure(); return g_active ? g_cfg.self.name : TestCopy() ? g_cfg.name : std::string(); }
 
 bool Send(uint64_t to, const void* data, uint32_t size, int channel)
 {
@@ -340,7 +366,11 @@ int QueuedBytes(uint64_t to)
 
 void Pump()
 {
-	if (!Active()) return;
+	if (!Active())
+	{
+		if (TestCopy()) RunCommands();   // link off (real online): commands only
+		return;
+	}
 	// The game window says which copy it is, so several open side by side can be told apart.
 	static bool s_titled = false;
 	if (!s_titled && g_gameProc.hWndGameWindow)
@@ -391,9 +421,50 @@ void Pump()
 				g_blackoutDroppedOut, g_blackoutDroppedIn);
 		};
 	}
+	static bool s_probeCmd = false;
+	if (!s_probeCmd)
+	{
+		s_probeCmd = true;
+		g_commands["probe.start"] = [](const std::string& args) {
+			const double ms = args.empty() ? 16.0 : std::atof(args.c_str());
+			g_probeEveryMs = ms > 0.0 ? ms : 16.0;
+			g_probeNextMs = g_probeLogMs = NowMs();
+			{ std::lock_guard<std::mutex> g(g_lock); g_probeDelays.clear(); }
+			LOG(1, "[TestLink] game-packet stand-in: one every %.0f ms to each peer\n", g_probeEveryMs);
+		};
+		g_commands["probe.stop"] = [](const std::string&) { g_probeEveryMs = 0.0; LOG(1, "[TestLink] game-packet stand-in stopped\n"); };
+	}
 	{
 		std::lock_guard<std::mutex> g(g_lock);
 		PumpLocked();
+	}
+	if (g_probeEveryMs > 0.0)
+	{
+		const double now = NowMs();
+		if (now >= g_probeNextMs)
+		{
+			g_probeNextMs = (std::max)(g_probeNextMs + g_probeEveryMs, now - g_probeEveryMs);
+			ProbeMsg m{ now, ++g_probeSeq, 40 };
+			uint8_t bytes[40] = {};
+			memcpy(bytes, &m, sizeof(m));
+			for (const Player& p : g_cfg.peers) Send(p.id, bytes, sizeof(bytes), kProbeChannel);
+		}
+		if (now - g_probeLogMs >= 5000.0)
+		{
+			g_probeLogMs = now;
+			std::map<uint64_t, std::vector<double>> got;
+			{ std::lock_guard<std::mutex> g(g_lock); got.swap(g_probeDelays); }
+			for (auto& kv : got)
+			{
+				std::vector<double>& d = kv.second;
+				if (d.empty()) continue;
+				std::sort(d.begin(), d.end());
+				std::string name = "?";
+				for (const Player& p : g_cfg.peers) if (p.id == kv.first) name = p.name;
+				LOG(1, "[TestLink] game-packet stand-in from %s: %d in 5 s, delay median %.0f ms, p95 %.0f ms, max %.0f ms\n",
+					name.c_str(), (int)d.size(), d[d.size() / 2], d[(size_t)(d.size() * 0.95)], d.back());
+			}
+		}
 	}
 	RunCommands();
 }
@@ -410,6 +481,7 @@ namespace TestLink
 {
 	namespace { Player g_none; std::vector<Player> g_noPeers; }
 	bool Active() { return false; }
+	bool TestCopy() { return false; }
 	const Player& Self() { return g_none; }
 	const std::vector<Player>& Peers() { return g_noPeers; }
 	bool IsPeer(uint64_t) { return false; }

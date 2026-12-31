@@ -21,6 +21,8 @@
 
 #include "utils.h" // GamePathW: log paths are absolute, never CWD-relative
 
+static void RotateSessionLogFile(const wchar_t* logPath, const wchar_t* stem, const wchar_t* extension);
+
 namespace
 {
         FILE* g_oFile = nullptr;
@@ -31,21 +33,32 @@ namespace
         int g_reTraceMaxFileMb = 16;
         int g_reTraceMaxBackups = 3;
 
-        struct CrashLogEntry
-        {
-                uint64_t timestampMs = 0;
-                DWORD threadId = 0;
-                int level = 0;
-                std::string message;
-        };
-
-        constexpr size_t kCrashRingSize = 2048;
-        std::array<CrashLogEntry, kCrashRingSize> g_crashLogRing{};
-        size_t g_crashLogCount = 0;
-        size_t g_crashLogWriteIndex = 0;
+        // The in-memory capture (GetLogCapture). Fixed buffers in the DLL's own image, not the
+        // heap: no allocation per line (the old ring kept 2048 std::strings), nothing that can
+        // fragment a 2 GB address space, and readable from the crash handler. The ring holds the
+        // newest 4 MB of the session's log stream (about 15 minutes of a busy ranked session);
+        // the boot buffer keeps the first 1 MB, which is where the hooks, the GPU, the D3D
+        // parameters and settings are, and freezes once full.
+        constexpr size_t kCaptureRingBytes = 4u << 20;
+        constexpr size_t kCaptureBootBytes = 1u << 20;
+        char g_captureRing[kCaptureRingBytes];
+        char g_captureBoot[kCaptureBootBytes];
+        uint64_t g_captureTotal = 0;      // bytes ever appended to the ring (stream offset of the next byte)
+        size_t g_captureBootLen = 0;
+        bool g_captureBootFrozen = false;
+        // While DEBUG.txt is being written the ring is not filled: the file already has every line,
+        // and a crash bundle or a report reads the file instead (GetRecentLogs, BugReport). That only
+        // starts once settings have decided about the file (LogCaptureSettled): the lines before it
+        // go to the ring as well, so a logs-off install still has its early startup in memory. The
+        // boot buffer is filled either way (it is what a continued DEBUG.txt starts with).
+        bool g_captureSettled = false;
+        bool g_ringPaused = false;        // lines are currently going to DEBUG.txt only
+        bool g_ringGap = false;           // the ring skipped lines at some point this session
+        uint64_t g_ringValidFrom = 0;     // ring stream offset where the lines it may return start
+        uint64_t g_loggedTotal = 0;       // bytes logged this session, wherever they went
         // Its own lock: g_logMutex is held by the log writer while the disk writes, and the
-        // ring is appended on every thread that logs (the game thread included).
-        std::mutex g_crashRingMutex;
+        // capture is appended on every thread that logs (the game thread included).
+        std::mutex g_captureMutex;
         std::mutex g_logMutex;
 
         std::string FormatLogMessage(const char* message, va_list args)
@@ -105,9 +118,11 @@ namespace
 
         std::string FormatLogPrefix(int level, uint64_t timestampMs, DWORD threadId)
         {
-                std::ostringstream oss;
-                oss << "[" << FormatTimestamp(timestampMs) << "][T" << threadId << "][L" << level << "] ";
-                return oss.str();
+                // snprintf, not an ostringstream: every LOG line pays for this now, logs on or off.
+                char buffer[128];
+                const int n = std::snprintf(buffer, sizeof(buffer), "[%s][T%lu][L%d] ",
+                        FormatTimestamp(timestampMs).c_str(), (unsigned long)threadId, level);
+                return n > 0 ? std::string(buffer, (size_t)(std::min)(n, (int)sizeof(buffer) - 1)) : std::string();
         }
 
         std::string BuildLogLine(int level, const char* message, va_list args, uint64_t timestampMs, DWORD threadId)
@@ -122,20 +137,63 @@ namespace
                 return prefix + body;
         }
 
-        void AppendCrashLogEntry(int level, const std::string& message, uint64_t timestampMs, DWORD threadId)
+        void AppendToCapture(const std::string& line)
         {
-                CrashLogEntry entry;
-                entry.timestampMs = timestampMs;
-                entry.threadId = threadId;
-                entry.level = level;
-                entry.message = message;
-
-                const std::lock_guard<std::mutex> lock(g_crashRingMutex);
-                g_crashLogRing[g_crashLogWriteIndex] = std::move(entry);
-                g_crashLogWriteIndex = (g_crashLogWriteIndex + 1) % kCrashRingSize;
-                if (g_crashLogCount < kCrashRingSize)
+                const size_t n = line.size();
+                if (n == 0)
+                        return;
+                const std::lock_guard<std::mutex> lock(g_captureMutex);
+                g_loggedTotal += n;
+                const bool fileHasIt = g_captureSettled && g_isLoggingEnabled;
+                if (!fileHasIt && g_ringPaused)
                 {
-                        ++g_crashLogCount;
+                        // File logging was turned off mid-session: the ring starts again from here. The
+                        // boot section stops too, so the two never hold the same lines.
+                        g_ringPaused = false;
+                        g_ringGap = true;
+                        g_captureBootFrozen = true;
+                        g_ringValidFrom = g_captureTotal;
+                }
+                if (!g_captureBootFrozen)
+                {
+                        if (g_captureBootLen + n <= kCaptureBootBytes)
+                        {
+                                memcpy(g_captureBoot + g_captureBootLen, line.data(), n);
+                                g_captureBootLen += n;
+                        }
+                        else
+                                g_captureBootFrozen = true;   // ends on a whole line
+                }
+                if (fileHasIt)
+                {
+                        g_ringPaused = true;
+                        return;
+                }
+                const char* src = line.data();
+                size_t len = n;
+                if (len > kCaptureRingBytes)
+                {
+                        src += len - kCaptureRingBytes;
+                        len = kCaptureRingBytes;
+                }
+                size_t at = (size_t)((g_captureTotal + (n - len)) % kCaptureRingBytes);
+                const size_t first = (std::min)(len, kCaptureRingBytes - at);
+                memcpy(g_captureRing + at, src, first);
+                if (first < len)
+                        memcpy(g_captureRing, src + first, len - first);
+                g_captureTotal += n;
+        }
+
+        // Ring bytes for stream offsets [from, to); caller holds (or gave up on) the lock and
+        // made sure the range is still in the ring.
+        void AppendRingRange(std::string& out, uint64_t from, uint64_t to)
+        {
+                while (from < to)
+                {
+                        const size_t at = (size_t)(from % kCaptureRingBytes);
+                        const size_t take = (size_t)(std::min<uint64_t>)(to - from, kCaptureRingBytes - at);
+                        out.append(g_captureRing + at, take);
+                        from += take;
                 }
         }
 
@@ -182,6 +240,80 @@ namespace
         void EnsureLogDirectory()
         {
                 SHCreateDirectoryExW(nullptr, LogDirPathW(), nullptr);
+        }
+
+        // A new, empty DEBUG.txt as a CRT FILE* (the writers use fputs), or nullptr.
+        FILE* OpenDebugLogFile()
+        {
+                HANDLE hFile = CreateFileW(
+                        DebugLogPathW(),
+                        GENERIC_WRITE,
+                        FILE_SHARE_READ,                 // allow reading while writing
+                        nullptr,
+                        CREATE_ALWAYS,                   // overwrite each run like "w"
+                        FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+                if (hFile == INVALID_HANDLE_VALUE)
+                        return nullptr;
+                int fd = _open_osfhandle(reinterpret_cast<intptr_t>(hFile), _O_WRONLY | _O_TEXT);
+                if (fd == -1)
+                {
+                        CloseHandle(hFile);
+                        return nullptr;
+                }
+                FILE* f = _fdopen(fd, "w");
+                if (!f)
+                        _close(fd); // this will also close the underlying handle
+                return f;
+        }
+
+        // DEBUG.txt for the crash bundle and the like: the first headBytes and the newest tailBytes
+        // (whole lines), with a marker where the middle was left out.
+        bool ReadDebugLogHeadTail(size_t headBytes, size_t tailBytes, std::string& out)
+        {
+                HANDLE h = CreateFileW(DebugLogPathW(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE)
+                        return false;
+                LARGE_INTEGER sz{};
+                if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0)
+                {
+                        CloseHandle(h);
+                        return false;
+                }
+                const uint64_t size = (uint64_t)sz.QuadPart;
+                auto readAt = [h](uint64_t at, size_t len, std::string& dst) {
+                        dst.assign(len, '\0');
+                        LARGE_INTEGER pos{};
+                        pos.QuadPart = (LONGLONG)at;
+                        DWORD got = 0;
+                        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) || !ReadFile(h, &dst[0], (DWORD)len, &got, nullptr))
+                                got = 0;
+                        dst.resize(got);
+                };
+                if (size <= headBytes + tailBytes)
+                {
+                        readAt(0, (size_t)size, out);
+                        CloseHandle(h);
+                        return !out.empty();
+                }
+                std::string head, tail;
+                readAt(0, headBytes, head);
+                readAt(size - tailBytes, tailBytes, tail);
+                CloseHandle(h);
+                const size_t headEnd = head.rfind('\n');
+                head.resize(headEnd == std::string::npos ? 0 : headEnd + 1);
+                const size_t tailStart = tail.find('\n');
+                if (tailStart != std::string::npos)
+                        tail.erase(0, tailStart + 1);
+                char marker[160];
+                std::snprintf(marker, sizeof(marker), "\n[... %llu bytes in the middle of DEBUG.txt left out here; the file has them ...]\n\n",
+                        (unsigned long long)(size - head.size() - tail.size()));
+                out.reserve(head.size() + tail.size() + sizeof(marker));
+                out = head;
+                out += marker;
+                out += tail;
+                return true;
         }
 
         std::wstring GetReTraceBasePath()
@@ -272,14 +404,74 @@ namespace
         bool g_writerStarted = false;
         constexpr size_t kQueueCap = 32u << 20;   // a writer stuck that long: drop rather than grow
 
+        // DEBUG.txt is one file per session, and a session can be very long: a busy online evening
+        // writes about 10 MB an hour, and the 10 kept sessions (DebugLogSessionHistory) multiply
+        // whatever one of them reaches. Past this size the file is moved into DebugHistory like a
+        // finished session and a new DEBUG.txt goes on, starting with the session's boot section,
+        // so no file grows past it and every DEBUG.txt still says what the session started with.
+        constexpr uint64_t kDebugFileCapBytes = 32ull << 20;
+        uint64_t g_fileBytes = 0;       // bytes in the current DEBUG.txt (under g_logMutex)
+        int g_filePart = 1;
+
+        // Caller holds g_logMutex; writer thread only (never the crash path).
+        void ContinueInNewFile()
+        {
+                fprintf(g_oFile, "[... DEBUG.txt reached %llu MB: this session goes on in a new DEBUG.txt, and this part was moved to BBCF_IM\\DebugHistory ...]\n",
+                        (unsigned long long)(kDebugFileCapBytes >> 20));
+                fflush(g_oFile);
+                FILE* old = g_oFile;
+                g_oFile = nullptr;   // ForceLogRaw (crash path, does not wait for the lock) falls back to OutputDebugString
+                fclose(old);
+                if (GetEnvironmentVariableW(L"BBCF_IM_WORKER", nullptr, 0) > 0)
+                        DeleteFileW(DebugLogPathW());   // worker copies keep no history
+                else
+                        RotateSessionLogFile(DebugLogPathW(), L"DEBUG", L".txt");
+                FILE* f = OpenDebugLogFile();
+                if (!f)
+                {
+                        g_isLoggingEnabled = false;
+                        return;
+                }
+                ++g_filePart;
+                std::string boot;
+                {
+                        const std::lock_guard<std::mutex> lock(g_captureMutex);
+                        boot.assign(g_captureBoot, g_captureBootLen);
+                }
+                char header[512];
+                const int n = std::snprintf(header, sizeof(header),
+                        "BBCF_FIX CONTINUED - part %d of this session (the earlier part is the newest DEBUG_*.txt in BBCF_IM\\DebugHistory)\n"
+                        "---- the session's first %zu bytes, as they were logged ----\n", g_filePart, boot.size());
+                fputs(header, f);
+                fputs(boot.c_str(), f);
+                fputs("---- the session goes on from here ----\n", f);
+                fflush(f);
+                // Text mode: every '\n' of the header, the boot section and the closing line
+                // (40 bytes, one '\n') reaches the disk as "\r\n". Counting the bare lengths left
+                // each later part over the cap by the boot section's line count (a log.flood test
+                // 12-30: part 2 ended 6097 bytes past 32 MB, 5727 of them these CRs; part 1, 251).
+                const size_t headerLen = n > 0 ? (std::min)((size_t)n, sizeof(header) - 1) : 0;
+                g_fileBytes = headerLen + (uint64_t)std::count(header, header + headerLen, '\n')
+                        + boot.size() + (uint64_t)std::count(boot.begin(), boot.end(), '\n') + 40 + 1;
+                g_oFile = f;
+        }
+
         // Caller holds g_logMutex.
-        void WriteBatch(std::vector<std::pair<int, std::string>>& batch)
+        void WriteBatch(std::vector<std::pair<int, std::string>>& batch, bool mayContinue = false)
         {
                 if (!g_oFile || batch.empty())
                         return;
                 for (const auto& e : batch)
                 {
+                        if (mayContinue && g_fileBytes >= kDebugFileCapBytes)
+                        {
+                                ContinueInNewFile();
+                                if (!g_oFile)
+                                        return;
+                        }
                         fputs(e.second.c_str(), g_oFile);
+                        // Text mode: each '\n' reaches the disk as "\r\n".
+                        g_fileBytes += e.second.size() + (uint64_t)std::count(e.second.begin(), e.second.end(), '\n');
                         WriteToReTraceIfEligible(e.first, e.second);
                 }
                 fflush(g_oFile);
@@ -307,7 +499,7 @@ namespace
                         if (batch.empty())
                                 continue;
                         const std::lock_guard<std::mutex> lock(g_logMutex);
-                        WriteBatch(batch);
+                        WriteBatch(batch, true);
                 }
         }
 
@@ -400,7 +592,7 @@ char* getFullDate()
 
 void logger_with_level(int level, const char* message, ...)
 {
-        if (!message || !g_oFile) { return; }
+        if (!message) { return; }
 
         va_list args;
         va_start(args, message);
@@ -415,9 +607,12 @@ void logger_with_level(int level, const char* message, ...)
                 return;
         }
 
-        Enqueue(level, line);
+        // DEBUG.txt when file logging is on (g_oFile is briefly null while the writer moves to a
+        // new file: the line waits in the queue), the in-memory capture when it is off.
+        if (g_isLoggingEnabled)
+                Enqueue(level, line);
 
-        AppendCrashLogEntry(level, line, timestamp, threadId);
+        AppendToCapture(line);
 }
 
 void relog_with_level(int level, const char* message, ...)
@@ -468,6 +663,10 @@ void ForceLogRaw(const char* line)
 	FlushLogQueue(true);   // what was logged before this line goes first
 	fputs(line, g_oFile);
 	fflush(g_oFile);
+	{
+		const size_t len = strlen(line);
+		g_fileBytes += len + (uint64_t)std::count(line, line + len, '\n');   // text mode: "\r\n" on disk
+	}
 	if (locked)
 	{
 		g_logMutex.unlock();
@@ -501,6 +700,7 @@ void ForceLog(const char* message, ...)
 	FlushLogQueue(true);   // in order: the queued lines first
 	fputs(line.c_str(), g_oFile);
 	fflush(g_oFile);
+	g_fileBytes += line.size() + (uint64_t)std::count(line.begin(), line.end(), '\n');   // text mode: "\r\n" on disk
         WriteToReTraceIfEligible(0, line);
 }
 	else
@@ -508,7 +708,7 @@ void ForceLog(const char* message, ...)
 	OutputDebugStringA(line.c_str());
 }
 
-	AppendCrashLogEntry(0, line, timestamp, threadId);
+	AppendToCapture(line);
 }
 
 // Retires 'logPath' so the caller can start a fresh one, and prunes the history folder.
@@ -686,39 +886,18 @@ void openLogger()
 
     RotatePreviousSessionLog();
 
-    // Use WinAPI to create/overwrite the file safely.
-    HANDLE hFile = CreateFileW(
-        DebugLogPathW(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ,                 // allow reading while writing
-        nullptr,
-        CREATE_ALWAYS,                   // overwrite each run like "w"
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-
-    if (hFile == INVALID_HANDLE_VALUE)
-    {
-        g_isLoggingEnabled = false;
-        return;
-    }
-
-    // Convert HANDLE to CRT FILE* so existing fputs/fprintf code still works.
-    int fd = _open_osfhandle(reinterpret_cast<intptr_t>(hFile), _O_WRONLY | _O_TEXT);
-    if (fd == -1)
-    {
-        CloseHandle(hFile);
-        g_isLoggingEnabled = false;
-        return;
-    }
-
-    FILE* f = _fdopen(fd, "w");
+    FILE* f = OpenDebugLogFile();
     if (!f)
     {
-        _close(fd); // this will also close the underlying handle
         g_isLoggingEnabled = false;
         return;
     }
 
+    {
+        const std::lock_guard<std::mutex> lock(g_logMutex);
+        g_fileBytes = 0;
+        g_filePart = 1;
+    }
     g_oFile = f;
     g_isLoggingEnabled = true;
 
@@ -739,6 +918,27 @@ void openLogger()
 
     fprintf(g_oFile, "/////////////////////////////////////\n");
     fprintf(g_oFile, "/////////////////////////////////////\n\n");
+
+    // What was logged before the file existed: DllMain runs before this thread and logs into
+    // the in-memory capture only (its D3D9 factory and SteamAPI_Init hooks, the process start
+    // time). Once per process, at the first open - those lines are the start of the boot
+    // buffer, which nothing after this open has reached yet.
+    static bool s_earlyLinesWritten = false;
+    if (!s_earlyLinesWritten)
+    {
+        s_earlyLinesWritten = true;
+        std::string early;
+        {
+            const std::lock_guard<std::mutex> lock(g_captureMutex);
+            early.assign(g_captureBoot, g_captureBootLen);
+        }
+        if (!early.empty())
+        {
+            fputs(early.c_str(), g_oFile);
+            const std::lock_guard<std::mutex> lock(g_logMutex);
+            g_fileBytes += early.size() + (uint64_t)std::count(early.begin(), early.end(), '\n');   // text mode: "\r\n" on disk
+        }
+    }
     fflush(g_oFile);
 }
 
@@ -938,21 +1138,102 @@ void logD3DPParams(D3DPRESENT_PARAMETERS* pPresentationParameters, bool isOrigin
         LOG(1, "\t- PresentationInterval: 0x%p\n", pPresentationParameters->PresentationInterval);
 }
 
+std::string GetLogCapture(size_t maxTailBytes, size_t maxBootBytes, bool crashPath)
+{
+        std::string out;
+        // Allocated before the lock, so no thread that logs waits on the heap.
+        out.reserve((std::min)(maxTailBytes, kCaptureRingBytes) + (std::min)(maxBootBytes, kCaptureBootBytes) + 256);
+
+        std::unique_lock<std::mutex> lock(g_captureMutex, std::defer_lock);
+        if (!crashPath)
+                lock.lock();
+        else
+        {
+                // The crash can be inside AppendToCapture on this very thread; a torn line is
+                // better than a crash handler that never finishes.
+                for (int i = 0; i < 50 && !lock.try_lock(); ++i)
+                        Sleep(2);
+        }
+
+        const uint64_t total = g_captureTotal;
+        const size_t bootLen = g_captureBootLen;
+        const uint64_t inRing = (std::min<uint64_t>)(total - g_ringValidFrom, kCaptureRingBytes);
+        const uint64_t tailLen = (std::min<uint64_t>)(inRing, maxTailBytes);
+        uint64_t tailStart = total - tailLen;
+
+        // The boot section, cut back to a whole line when it has to be shorter.
+        size_t bootTake = (std::min)(bootLen, maxBootBytes);
+        if (bootTake < bootLen)
+        {
+                while (bootTake > 0 && g_captureBoot[bootTake - 1] != '\n')
+                        --bootTake;
+        }
+
+        if (g_ringPaused || g_ringGap)
+        {
+                // File logging was on for part of the session: those lines are in DEBUG.txt, not here.
+                out.append(g_captureBoot, bootTake);
+                char gap[200];
+                std::snprintf(gap, sizeof(gap), "\n[... the lines logged while GenerateDebugLogs was on went to DEBUG.txt only; %s ...]\n\n",
+                        g_ringPaused ? "it is still on" : "below is what was logged since it was turned off");
+                out.append(gap);
+                uint64_t from = tailStart;
+                if (from > g_ringValidFrom)
+                {
+                        while (from < total && g_captureRing[from % kCaptureRingBytes] != '\n')
+                                ++from;
+                        if (from < total)
+                                ++from;
+                }
+                AppendRingRange(out, from, total);
+                return out;
+        }
+
+        if (tailStart <= bootTake)
+        {
+                // Nothing was dropped: the whole stream, boot section then ring.
+                out.append(g_captureBoot, (size_t)tailStart);
+                AppendRingRange(out, tailStart, total);
+                return out;
+        }
+
+        out.append(g_captureBoot, bootTake);
+        // The tail starts on a whole line.
+        uint64_t lineStart = tailStart;
+        while (lineStart < total && g_captureRing[lineStart % kCaptureRingBytes] != '\n')
+                ++lineStart;
+        if (lineStart < total)
+                ++lineStart;
+        tailStart = lineStart;
+        char marker[160];
+        std::snprintf(marker, sizeof(marker), "\n[... %llu bytes of log between the start of the session and the newest %llu bytes are not kept ...]\n\n",
+                (unsigned long long)(tailStart - bootTake), (unsigned long long)(total - tailStart));
+        out.append(marker);
+        AppendRingRange(out, tailStart, total);
+        return out;
+}
+
+unsigned long long GetLogCaptureTotalBytes()
+{
+        const std::lock_guard<std::mutex> lock(g_captureMutex);
+        return g_loggedTotal;
+}
+
+void LogCaptureSettled()
+{
+        const std::lock_guard<std::mutex> lock(g_captureMutex);
+        g_captureSettled = true;
+}
+
 std::string GetRecentLogs()
 {
-        const std::lock_guard<std::mutex> lock(g_crashRingMutex);
-        if (g_crashLogCount == 0)
+        // File logging on: DEBUG.txt has every line (the ring is not filled then), so read it.
+        if (g_captureSettled && IsLoggingEnabled())
         {
-                return std::string();
+                FlushLogQueue(false);
+                std::string fromFile;
+                if (ReadDebugLogHeadTail(512u << 10, 2u << 20, fromFile))
+                        return "GenerateDebugLogs is on: the first 512 KB and the newest 2 MB of BBCF_IM\\DEBUG.txt, which has the whole session.\n\n" + fromFile;
         }
-
-        std::ostringstream oss;
-        const size_t startIndex = (g_crashLogCount == kCrashRingSize) ? g_crashLogWriteIndex : 0;
-        for (size_t i = 0; i < g_crashLogCount; ++i)
-        {
-                const size_t index = (startIndex + i) % kCrashRingSize;
-                oss << g_crashLogRing[index].message;
-        }
-
-        return oss.str();
+        return GetLogCapture(2u << 20, 512u << 10, true);
 }

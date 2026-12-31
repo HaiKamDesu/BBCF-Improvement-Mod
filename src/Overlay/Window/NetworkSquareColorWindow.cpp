@@ -506,7 +506,9 @@ namespace
 		static char s_lastSignature[256] = {};
 		const DWORD now = GetTickCount();
 		const bool changed = std::strcmp(signature, s_lastSignature) != 0;
-		if (!changed && now - s_lastLogTick < 2000)
+		// Changes at once, the unchanged state every 30 s (it was every 2 s: 1200 entries an hour of
+		// DEBUG.txt, which every player writes since 9.1).
+		if (!changed && now - s_lastLogTick < 30000)
 		{
 			return;
 		}
@@ -1075,7 +1077,7 @@ void DrawNetworkSquareColorProgressStandalone()
 	}
 
 	static bool s_devCommands = false;
-	if (!s_devCommands && TestLink::Active())
+	if (!s_devCommands && TestLink::TestCopy())
 	{
 		s_devCommands = true;
 		TestLink::RegisterCommand("dev.netsquare", [](const std::string& a) {

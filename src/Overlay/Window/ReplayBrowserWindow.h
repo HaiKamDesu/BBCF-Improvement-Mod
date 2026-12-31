@@ -81,6 +81,8 @@ private:
 	// the website does.
 	ReplayLibrary::Source m_source = ReplayLibrary::kDatabaseEnabled ? ReplayLibrary::Source_Database : ReplayLibrary::Source_Local;
 	bool m_newestAsked = false;  // the newest replays were asked for (once per opening of the browser)
+	int m_dbKnownState = -1;     // ReplayDb::V2State last seen as up (1) or down (0)
+	bool m_dbSearchAgain = false; // it changed: the database tab's search is made again from the server in use now
 	int m_charA = -1, m_charB = -1;
 	char m_player[64] = "";      // the left side's player
 	char m_playerB[64] = "";     // the opponent

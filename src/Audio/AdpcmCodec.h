@@ -21,6 +21,13 @@ namespace Adpcm
 	// Encodes interleaved s16 PCM (`frames` frames of `channels` channels, 1 or 2) into
 	// whole blocks of kBlockPerChannel * channels bytes; the last block is padded with silence.
 	bool Encode(const int16_t* pcm, size_t frames, int channels, std::vector<uint8_t>& out);
+	// The bytes Encode makes of `frames` frames.
+	size_t EncodedBytes(size_t frames, int channels);
+	// Blocks [firstBlock, firstBlock + count) of what Encode makes, into `out` (count blocks).
+	// Blocks are independent: encoding in pieces, in order, with the same `lastBest` (two ints,
+	// zero before the first block) gives Encode's bytes exactly (a song made ready while it is
+	// being sent, 2026-12-28).
+	bool EncodeBlocks(const int16_t* pcm, size_t frames, int channels, size_t firstBlock, size_t count, uint8_t* out, int lastBest[2]);
 
 	// Makes every block header valid: a predictor index outside the 7 coefficients becomes 0
 	// and a step (delta) under the minimum becomes the minimum. After this any byte string of

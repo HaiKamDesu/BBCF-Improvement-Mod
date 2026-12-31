@@ -404,6 +404,38 @@ namespace
 		return out;
 	}
 
+	// DEBUG.txt gets the full sample block only for long stalls. Debug logs are on for every
+	// player since 9.1 and the short ones (20-50 ms, most of them) were 25-47% of a session's
+	// DEBUG.txt. FrameStallIncidents.log still gets every stall in full.
+	constexpr double kDebugLogFullStallMs = 100.0;
+	constexpr double kDebugLogLineStallMs = 50.0;
+
+	// Stalls under kDebugLogLineStallMs since the last summary line (watchdog thread only).
+	struct ShortStallSummary
+	{
+		unsigned count = 0;
+		double totalMs = 0.0;
+		double maxMs = 0.0;
+		std::vector<ModuleCount> topModules; // each stall's top "blocked in" module
+	};
+	ShortStallSummary g_shortStalls;
+
+	void FlushShortStallSummary()
+	{
+		if (g_shortStalls.count == 0)
+		{
+			return;
+		}
+		std::sort(g_shortStalls.topModules.begin(), g_shortStalls.topModules.end(),
+			[](const ModuleCount& a, const ModuleCount& b) { return a.count > b.count; });
+		const ModuleCount* const top = g_shortStalls.topModules.empty() ? nullptr : &g_shortStalls.topModules[0];
+		LOG(1, "[FrameStallWatchdog] %u short stalls (<%.0fms) in the last minute: max %.1fms, avg %.1fms, mostly blocked in %s (%d)\n",
+			g_shortStalls.count, kDebugLogLineStallMs, g_shortStalls.maxMs,
+			g_shortStalls.totalMs / g_shortStalls.count,
+			top ? top->name.c_str() : "?", top ? top->count : 0);
+		g_shortStalls = ShortStallSummary();
+	}
+
 	void FlushStallSummary(const std::vector<StallSample>& samples, double durationMs, bool capped,
 		int gameState)
 	{
@@ -477,8 +509,32 @@ namespace
 			modInCallPath, samples.size(),
 			100.0 * modInCallPath / static_cast<double>(samples.size()), rvaList.c_str(), gameRvaList.c_str());
 
-		LOG(1, "%s", message);
 		AppendToIncidentFile(message);
+
+		if (capped || durationMs >= kDebugLogFullStallMs)
+		{
+			LOG(1, "%s", message);
+		}
+		else if (durationMs >= kDebugLogLineStallMs)
+		{
+			const int ipTop = ipCounts.empty() ? 0 : ipCounts[0].count;
+			const int callerTop = callerCounts.empty() ? 0 : callerCounts[0].count;
+			LOG(1, "[FrameStallWatchdog] stall ~%.1fms state=%d, %zu samples: blocked in %s %.0f%%, called by %s %.0f%%, BBCF-IM in call path %.0f%%\n",
+				durationMs, gameState, samples.size(),
+				ipCounts.empty() ? "?" : ipCounts[0].name.c_str(), 100.0 * ipTop / static_cast<double>(samples.size()),
+				callerCounts.empty() ? "?" : callerCounts[0].name.c_str(), 100.0 * callerTop / static_cast<double>(samples.size()),
+				100.0 * modInCallPath / static_cast<double>(samples.size()));
+		}
+		else
+		{
+			++g_shortStalls.count;
+			g_shortStalls.totalMs += durationMs;
+			if (durationMs > g_shortStalls.maxMs)
+			{
+				g_shortStalls.maxMs = durationMs;
+			}
+			Tally(g_shortStalls.topModules, ipCounts.empty() ? "?" : ipCounts[0].name.c_str());
+		}
 	}
 
 	DWORD WINAPI WatchdogThreadProc(LPVOID)
@@ -535,6 +591,7 @@ namespace
 					sprintf_s(alive, "[FrameStallWatchdog] alive, state=%d, %llu stalls captured so far\n",
 						CurrentGameState(), stallsSeen);
 					AppendToIncidentFile(alive);
+					FlushShortStallSummary();
 				}
 			}
 
@@ -625,6 +682,7 @@ namespace
 			}
 		}
 
+		FlushShortStallSummary();
 		return 0;
 	}
 }

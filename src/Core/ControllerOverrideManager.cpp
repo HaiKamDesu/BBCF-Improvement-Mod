@@ -2,6 +2,7 @@
 #include "Input/LocalInputManager.h"
 #include "InputDevices.h"
 #include "GameFocus.h"
+#include "FileImport.h"
 
 #include "dllmain.h"
 #include "logger.h"
@@ -2001,6 +2002,8 @@ extern "C" void HandleControllerWndProcMessage(UINT msg, WPARAM wParam, LPARAM l
         // Not a controller matter either: the game window's keyboard focus after the game
         // re-shows it (GameFocus.cpp). Before the gate, so it holds with the hooks off too.
         GameFocus::OnGameWindowMessage(msg, wParam, lParam);
+        // Files dropped on the game window: only queued here (FileImport.cpp).
+        FileImport::OnWindowMessage(msg, wParam, lParam);
 
         if (!IsControllerHooksRuntimeAllowed())
         {

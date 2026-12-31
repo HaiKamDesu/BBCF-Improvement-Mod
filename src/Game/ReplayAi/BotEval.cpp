@@ -32,17 +32,22 @@ namespace
 
 	Plan g_plan;
 	FILE* g_out = nullptr;
-	// <plan>.done: how many of the plan's replays are done, rewritten after each one, so the
-	// copy that split a test over several copies sees how far each share is (BotBuilder).
+	FILE* g_commit = nullptr;   // <log base>.commit: "<job> <log bytes>" after each finished replay (ResumeMatches)
+	// <plan>.done: how many of the plan's replays are done, rewritten after each one, so how far
+	// each copy of a test spread over several is can be seen while it runs. Deleted when the log is
+	// closed (the share is over, however it ended): nothing reads a finished one, and each hidden
+	// copy's own (<plan>.copy<pid>.done, a new pid every test) piled up by the thousand (Kam's
+	// install, 2026-12-28: 12,456 over 38 bots). A copy that crashed leaves its own; the next test
+	// of the plan deletes those (BotBuilder::StartEval).
 	std::wstring g_donePath;
 	int g_replaysDone = 0;
-	void WriteDone(bool closed = false)
+	void WriteDone()
 	{
 		FILE* f = nullptr;
 		if (!g_donePath.empty() && _wfopen_s(&f, g_donePath.c_str(), L"wb") == 0 && f)
 		{
-			// "<done> <of> pid <pid>", then " end" once the log is closed (the share is over, however it ended)
-			fprintf(f, "%d %d pid %lu%s\n", g_replaysDone, (int)g_plan.jobs.size(), GetCurrentProcessId(), closed ? " end" : "");
+			// "<done> <of> pid <pid>"
+			fprintf(f, "%d %d pid %lu\n", g_replaysDone, (int)g_plan.jobs.size(), GetCurrentProcessId());
 			fclose(f);
 		}
 	}
@@ -166,6 +171,9 @@ namespace
 	long long g_branchPoints = 0, g_branchMismatch = 0;
 	uint32_t g_branchRng = 1;
 	FILE* g_picks = nullptr;
+	// <log>.picks.jobs: "<job> <bytes>" per replay played to its end, the branch log flushed up to
+	// <bytes> first: what a route step stopped half way keeps (BotTrainer::RoutePlanToPlay).
+	std::wstring g_picksJobsPath;
 	// Where a test's time goes (logged at the end): bot steps while playing and while only
 	// watching, and the whole tick observer.
 	LARGE_INTEGER g_qpf = {};
@@ -1107,6 +1115,8 @@ bool Open(const std::wstring& planPath, const Plan& plan, std::string& error)
 		error = "cannot write the evaluation log";
 		return false;
 	}
+	if (_wfopen_s(&g_commit, (planPath + L".commit").c_str(), L"wb") != 0)
+		g_commit = nullptr;   // the test still plays: it only cannot go on from here if it stops
 	g_plan = plan;
 	g_donePath = planPath + L".done";
 	g_replaysDone = 0;
@@ -1128,6 +1138,14 @@ bool Open(const std::wstring& planPath, const Plan& plan, std::string& error)
 		g_picks = nullptr;
 		error = "cannot write the branch log";
 		return false;
+	}
+	g_picksJobsPath.clear();
+	if (g_picks)
+	{
+		g_picksJobsPath = planPath + L".picks.jobs";
+		FILE* jobs = nullptr;
+		if (_wfopen_s(&jobs, g_picksJobsPath.c_str(), L"wb") == 0 && jobs)
+			fclose(jobs);
 	}
 	g_try = TryAllState();
 	if (plan.tryAll > 0 && (_wfopen_s(&g_tryLog, (planPath + L".tryall.tsv").c_str(), L"w") != 0 || !g_tryLog))
@@ -1164,7 +1182,12 @@ void Close()
 	{
 		fclose(g_out);
 		g_out = nullptr;
-		WriteDone(true);
+		if (g_commit)
+			fclose(g_commit);
+		g_commit = nullptr;
+		if (!g_donePath.empty())
+			DeleteFileW(g_donePath.c_str());
+		g_donePath.clear();
 		LOG(1, "[BotEval] closed: %d windows run, %d rewinds, %d takeovers skipped (no save state)\n", g_windowsRun, g_rewinds, g_saveFailures);
 		LOG(1, "[BotEval] timing: %lld ticks in %.0f ms (%.3f ms each); bot playing %lld ticks %.0f ms (%.3f each), watching %lld ticks %.0f ms (%.3f each), %lld not watched; %d windows ended with the combo\n",
 			g_nTicks, g_msAll, g_nTicks ? g_msAll / g_nTicks : 0.0, g_nAct, g_msAct, g_nAct ? g_msAct / g_nAct : 0.0,
@@ -1231,14 +1254,32 @@ void BeginReplay(int jobIndex, int side)
 	g_watching = true;
 }
 
-void EndReplay()
+void EndReplay(bool complete)
 {
 	if (g_active && g_out)
+	{
 		fflush(g_out);
+		// after the rows are written: a commit line never names rows the log does not hold
+		if (complete && g_commit)
+		{
+			fprintf(g_commit, "%d %lld\n", g_job, (long long)_ftelli64(g_out));
+			fflush(g_commit);
+		}
+	}
 	if (g_active)
 	{
 		++g_replaysDone;
 		WriteDone();
+	}
+	if (complete && g_active && g_picks && !g_picksJobsPath.empty() && fflush(g_picks) == 0)
+	{
+		FILE* jobs = nullptr;
+		if (_wfopen_s(&jobs, g_picksJobsPath.c_str(), L"ab") == 0 && jobs)
+		{
+			const int index = g_plan.jobs[g_job].index >= 0 ? g_plan.jobs[g_job].index : g_job;
+			fprintf(jobs, "%d %lld\n", index, (long long)_ftelli64(g_picks));
+			fclose(jobs);
+		}
 	}
 	g_active = false;
 }
@@ -1427,6 +1468,7 @@ void OnTickBody()
 			if (!g_saved)
 			{
 				// No way back: leave this one to the recording.
+				LOG(1, "[BotEval] window %d (round %d, frame %d): no save state, left to the recording\n", (int)g_next, round, frame);
 				if (g_selfRecording)
 				{
 					BotRecorder::Abort();
@@ -1586,6 +1628,10 @@ void OnTickBody()
 				l.chosen = r.chosen;
 				l.n = r.n;
 				l.rec = r;
+				// the slots past its options hold whatever an earlier decision left there: zeros, so the log is
+				// the same whatever this copy of the game played before (a route step resumed after a stop)
+				for (int k = (std::max)(0, r.n); k < BotRuntime::kPickOptions; ++k)
+					l.rec.opt[k] = BotRuntime::PickOption();
 				++g_branchesThisRun;
 				BotRuntime::EvalRestoreMemory(0, 1);
 				if (g_plan.oppSteamId)
@@ -1750,5 +1796,265 @@ void OnTickBody()
 		Rewind();
 	}
 }
+}
+
+// ---- Going on with a test that was cut short (BotEval.h, ResumeMatches) ----
+namespace
+{
+	constexpr uint64_t kFnvBasis = 14695981039346656037ull;
+	uint64_t Fnv(uint64_t h, const void* data, size_t n)
+	{
+		const unsigned char* p = (const unsigned char*)data;
+		for (size_t i = 0; i < n; ++i)
+			h = (h ^ p[i]) * 1099511628211ull;
+		return h;
+	}
+
+	bool HashFile(const std::wstring& path, uint64_t& h)
+	{
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+			return false;
+		static char buf[65536];
+		size_t n;
+		while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+			h = Fnv(h, buf, n);
+		fclose(f);
+		return true;
+	}
+
+	bool Exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+	// A file the test reads, by its size and last write (one written again, even the same, makes another test).
+	void MixFile(uint64_t& h, const std::wstring& folder, const std::wstring& name)
+	{
+		WIN32_FILE_ATTRIBUTE_DATA a = {};
+		h = Fnv(h, name.c_str(), name.size() * sizeof(wchar_t));
+		if (!GetFileAttributesExW((folder + L"\\" + name).c_str(), GetFileExInfoStandard, &a))
+		{
+			h = Fnv(h, "none", 4);
+			return;
+		}
+		const uint32_t v[4] = { a.nFileSizeHigh, a.nFileSizeLow, a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime };
+		h = Fnv(h, v, sizeof(v));
+	}
+
+	// The files BotRuntime::Use loads for a test (the test's own networks and route models when it has them, as it
+	// chooses them). The final training alongside the test writes model.bin and pickscore.bin: they count only for a
+	// test that plays them.
+	void MixBot(uint64_t& h, uint64_t steam, int character, bool test)
+	{
+		const std::wstring folder = BotData::BotFolder(steam, character);
+		h = Fnv(h, &steam, sizeof(steam));
+		h = Fnv(h, &character, sizeof(character));
+		for (const wchar_t* name : { L"frames.bin", L"mech.bin", L"tunables.txt", L"stepedges.tsv" })
+			MixFile(h, folder, name);
+		const bool testNet = test && Exists(folder + L"\\model_test.bin");
+		MixFile(h, folder, testNet ? L"model_test.bin" : L"model.bin");
+		MixFile(h, folder, testNet ? L"pickscore_test.bin" : L"pickscore.bin");
+		const bool testRoutes = test && Exists(folder + L"\\routescore_test.bin");
+		const std::wstring stem = testRoutes ? L"routescore_test" : L"routescore";
+		for (int k = 0; k < 8; ++k)
+			MixFile(h, folder, k == 0 ? stem + L".bin" : stem + L"_" + std::to_wstring(k) + L".bin");
+	}
+
+	// This build of the mod (its link time and size): another build may play the bot differently.
+	uint64_t BuildId()
+	{
+		HMODULE self = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCWSTR)&BuildId, &self) || !self)
+			return 0;
+		const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)self;
+		const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const char*)self + dos->e_lfanew);
+		return ((uint64_t)nt->FileHeader.TimeDateStamp << 32) | nt->OptionalHeader.SizeOfImage;
+	}
+
+	// "" = no test to go on with (no plan, or one that does not load)
+	std::string Fingerprint(const std::wstring& planPath)
+	{
+		Plan plan;
+		std::string error;
+		uint64_t planHash = kFnvBasis;
+		if (!LoadPlan(planPath, plan, error) || !HashFile(planPath, planHash))
+			return std::string();
+		uint64_t bot = kFnvBasis;
+		MixBot(bot, plan.steamId, plan.character, plan.holdoutMod > 0 && !plan.realBot);
+		if (plan.oppSteamId)
+			MixBot(bot, plan.oppSteamId, plan.oppCharacter, false);   // played with holdout 0: its installed files
+		char text[160];
+		sprintf_s(text, "plan %016llx bot %016llx build %016llx jobs %d", (unsigned long long)planHash, (unsigned long long)bot,
+			(unsigned long long)BuildId(), (int)plan.jobs.size());
+		return text;
+	}
+
+	std::wstring RecordPath(const std::wstring& plan) { return plan + L".resume"; }
+
+	std::string ReadRecord(const std::wstring& plan)
+	{
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, RecordPath(plan).c_str(), L"rb") != 0 || !f)
+			return std::string();
+		char line[256] = {};
+		const bool ok = fgets(line, sizeof(line), f) != nullptr;
+		fclose(f);
+		std::string s = ok ? line : "";
+		while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+			s.pop_back();
+		return s;
+	}
+
+	void WriteRecord(const std::wstring& plan, const std::string& fingerprint)
+	{
+		const std::wstring tmp = RecordPath(plan) + L".tmp";
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f)
+			return;
+		fprintf(f, "%s\n", fingerprint.c_str());
+		fclose(f);
+		MoveFileExW(tmp.c_str(), RecordPath(plan).c_str(), MOVEFILE_REPLACE_EXISTING);
+	}
+
+	// Full paths of the files matching <plan><pattern>.
+	std::vector<std::wstring> Matching(const std::wstring& plan, const wchar_t* pattern)
+	{
+		std::vector<std::wstring> out;
+		const size_t slash = plan.find_last_of(L"\\/");
+		const std::wstring folder = slash == std::wstring::npos ? std::wstring() : plan.substr(0, slash + 1);
+		WIN32_FIND_DATAW fd;
+		HANDLE h = FindFirstFileW((plan + pattern).c_str(), &fd);
+		if (h == INVALID_HANDLE_VALUE)
+			return out;
+		do
+			out.push_back(folder + fd.cFileName);
+		while (FindNextFileW(h, &fd));
+		FindClose(h);
+		return out;
+	}
+
+	// A log's commit lines: the jobs it holds whole, and its length after the last of them (0 = none). A line cut
+	// short (the game died writing it) is not one.
+	long long ReadCommits(const std::wstring& path, int jobs, std::vector<int>& held)
+	{
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+			return 0;
+		long long last = 0;
+		char line[128];
+		while (fgets(line, sizeof(line), f))
+		{
+			int job = -1;
+			long long bytes = 0;
+			if (!strchr(line, '\n') || sscanf_s(line, "%d %lld", &job, &bytes) != 2 || job < 0 || job >= jobs || bytes < last)
+				break;
+			held.push_back(job);
+			last = bytes;
+		}
+		fclose(f);
+		return last;
+	}
+
+	long long FileBytes(const std::wstring& path)
+	{
+		WIN32_FILE_ATTRIBUTE_DATA a = {};
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a))
+			return -1;
+		return ((long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+	}
+
+	bool CutAt(const std::wstring& path, long long bytes)
+	{
+		HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h == INVALID_HANDLE_VALUE)
+			return false;
+		LARGE_INTEGER at;
+		at.QuadPart = bytes;
+		const bool ok = SetFilePointerEx(h, at, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+		CloseHandle(h);
+		return ok;
+	}
+
+	// "<base>.commit" -> "<base>"
+	std::wstring BaseOf(const std::wstring& commit) { return commit.substr(0, commit.size() - 7); }
+}
+
+bool ResumeMatches(const std::wstring& planPath)
+{
+	const std::string record = ReadRecord(planPath);
+	return !record.empty() && record == Fingerprint(planPath);
+}
+
+int PrepareResume(const std::wstring& planPath, int jobs, std::vector<bool>& done)
+{
+	done.assign((size_t)(std::max)(0, jobs), false);
+	const std::string fingerprint = Fingerprint(planPath);
+	const std::string record = ReadRecord(planPath);
+	if (fingerprint.empty() || record != fingerprint)
+	{
+		if (!record.empty())
+			LOG(1, "[BotEval] %ls: another test than the one that stopped (%s, now %s): it starts from its first replay\n",
+				planPath.c_str(), record.c_str(), fingerprint.c_str());
+		ForgetResume(planPath);
+		if (!fingerprint.empty())
+			WriteRecord(planPath, fingerprint);
+		return -1;
+	}
+	int kept = 0;
+	// kept logs of earlier runs (cut already), then the logs of the run that stopped: cut after their last finished
+	// replay (what follows is a replay it was in the middle of, a row maybe half written) and kept
+	for (const std::wstring& commit : Matching(planPath, L".kept*.commit"))
+	{
+		std::vector<int> held;
+		ReadCommits(commit, jobs, held);
+		for (int j : held)
+			done[j] = true;
+		++kept;
+	}
+	for (const std::wstring& commit : Matching(planPath, L".copy*.commit"))
+	{
+		const std::wstring base = BaseOf(commit), log = base + L".out.csv";
+		std::vector<int> held;
+		const long long bytes = ReadCommits(commit, jobs, held);
+		if (held.empty() || FileBytes(log) < bytes || !CutAt(log, bytes))
+		{
+			DeleteFileW(log.c_str());
+			DeleteFileW(commit.c_str());
+			continue;
+		}
+		int k = 0;
+		while (Exists(planPath + L".kept" + std::to_wstring(k) + L".out.csv") || Exists(planPath + L".kept" + std::to_wstring(k) + L".commit"))
+			++k;
+		const std::wstring keptBase = planPath + L".kept" + std::to_wstring(k);
+		if (!MoveFileW(log.c_str(), (keptBase + L".out.csv").c_str()) || !MoveFileW(commit.c_str(), (keptBase + L".commit").c_str()))
+		{
+			DeleteFileW(log.c_str());
+			DeleteFileW(commit.c_str());
+			DeleteFileW((keptBase + L".out.csv").c_str());
+			continue;
+		}
+		for (int j : held)
+			done[j] = true;
+		++kept;
+	}
+	int count = 0;
+	for (bool d : done)
+		count += d ? 1 : 0;
+	LOG(1, "[BotEval] %ls: the same test as the one that stopped: %d of %d replays already played (%d logs kept)\n",
+		planPath.c_str(), count, jobs, kept);
+	return count;
+}
+
+std::vector<std::wstring> KeptLogs(const std::wstring& planPath)
+{
+	return Matching(planPath, L".kept*.out.csv");
+}
+
+void ForgetResume(const std::wstring& planPath)
+{
+	DeleteFileW(RecordPath(planPath).c_str());
+	for (const wchar_t* pattern : { L".kept*.out.csv", L".kept*.commit", L".copy*.out.csv", L".copy*.commit", L".copy*.done" })
+		for (const std::wstring& f : Matching(planPath, pattern))
+			DeleteFileW(f.c_str());
+	DeleteFileW((planPath + L".commit").c_str());
 }
 }

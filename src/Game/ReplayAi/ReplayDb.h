@@ -117,11 +117,19 @@ namespace ReplayDb
 	// 404 (a missing endpoint) and every other status are not this.
 	bool IsPlayerNotFound(int status, const std::string& body);
 
-	// Whether the database's own API (version 2) answers. Asked once, again after 10 minutes
-	// when it did not.
+	// Whether the database's own API (version 2) answers. Asked once; when it did not, again
+	// after a minute while a window that uses it is open (KeepChecking), else after 10 minutes.
+	// A "server down" answer to any later request (no connection, 502-504, 52x) makes it ask
+	// again. Blocks on the network until the server answers or times out: never on the render
+	// thread (use V2State there).
 	bool HasV2();
-	// The same, without asking: 1 yes, 0 no, -1 not known yet (for the UI thread).
+	// The same, without asking: 1 yes, 0 no (down: searches use the backup), -1 not known yet
+	// (for the UI thread).
 	int V2State();
+	// Every frame from a window that uses the database (render thread; never touches the
+	// network itself): marks it wanted, so a failed check is repeated every minute, and starts
+	// that check on a worker thread when it is due.
+	void KeepChecking();
 	// The database's website: the public one, or a test server's own copy (its /web/) when
 	// BBCF_IM_REPLAYDB_V2 / replaydb_v2.txt names one.
 	std::wstring WebsiteUrl();

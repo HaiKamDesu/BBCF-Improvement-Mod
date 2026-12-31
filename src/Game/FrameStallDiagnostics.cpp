@@ -10,6 +10,7 @@
 #include <Windows.h>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 
 namespace
 {
@@ -74,6 +75,35 @@ namespace
 	double g_rateWorstMs = 0.0;
 	double g_rateBestMs = 0.0;
 	unsigned long long g_rateOver33 = 0;
+	// The window's frame times in 0.25 ms bins (the last bin holds everything slower), for the
+	// percentiles and the "late frame" counts of the [FrameRate] line: an average of 16.8 ms says
+	// nothing about whether one frame in ten missed its 16.7 ms slot.
+	constexpr int kRateBins = 160;          // 0..40 ms
+	constexpr double kRateBinMs = 0.25;
+	unsigned g_rateHist[kRateBins] = {};
+
+	double RatePercentile(unsigned long long frames, double fraction)
+	{
+		if (frames == 0)
+			return 0.0;
+		const unsigned long long want = (unsigned long long)(fraction * (double)frames);
+		unsigned long long seen = 0;
+		for (int i = 0; i < kRateBins; ++i)
+		{
+			seen += g_rateHist[i];
+			if (seen > want)
+				return (i + 1) * kRateBinMs;   // the bin's upper edge
+		}
+		return kRateBins * kRateBinMs;
+	}
+
+	unsigned long long RateFramesFrom(double ms)
+	{
+		unsigned long long n = 0;
+		for (int i = (int)(ms / kRateBinMs); i < kRateBins; ++i)
+			n += g_rateHist[i];
+		return n;
+	}
 	// Which A/B arm the frames accumulated so far belong to.
 	bool g_rateArmOn = true;
 
@@ -280,6 +310,12 @@ namespace
 			if (frameGapMs > g_rateWorstMs) g_rateWorstMs = frameGapMs;
 			if (g_rateBestMs == 0.0 || frameGapMs < g_rateBestMs) g_rateBestMs = frameGapMs;
 			if (frameGapMs >= 33.0) ++g_rateOver33;
+			{
+				int bin = (int)(frameGapMs / kRateBinMs);
+				if (bin < 0) bin = 0;
+				if (bin >= kRateBins) bin = kRateBins - 1;
+				++g_rateHist[bin];
+			}
 
 			// With the overlay A/B running, close each summary exactly when the
 			// arm flips, so every line covers one pure arm and the two are
@@ -297,12 +333,15 @@ namespace
 
 				char rateLine[400];
 				sprintf_s(rateLine,
-					"[FrameRate]%s%s %llu frames in %.1fs = %.1f fps (avg %.1fms, best %.1fms, worst %.1fms, %llu frames over 33ms) state=%d\n",
+					"[FrameRate]%s%s %llu frames in %.1fs = %.1f fps (avg %.1fms, best %.1fms, worst %.1fms, %llu frames over 33ms) state=%d"
+					" | p50 %.2f p95 %.2f p99 %.2f ms, %llu over 17.5ms, %llu over 20ms\n",
 					abActive ? (g_rateArmOn ? " [overlay ON ]" : " [overlay OFF]") : "",
 					booting ? " [boot]" : "",
 					g_rateFrameCount, windowSec,
 					windowSec > 0.0 ? g_rateFrameCount / windowSec : 0.0,
-					avgMs, g_rateBestMs, g_rateWorstMs, g_rateOver33, gameState);
+					avgMs, g_rateBestMs, g_rateWorstMs, g_rateOver33, gameState,
+					RatePercentile(g_rateFrameCount, 0.50), RatePercentile(g_rateFrameCount, 0.95),
+					RatePercentile(g_rateFrameCount, 0.99), RateFramesFrom(17.5), RateFramesFrom(20.0));
 
 				LOG(1, "%s", rateLine);
 				AppendToIncidentFile(rateLine);
@@ -313,6 +352,7 @@ namespace
 				g_rateWorstMs = 0.0;
 				g_rateBestMs = 0.0;
 				g_rateOver33 = 0;
+				memset(g_rateHist, 0, sizeof(g_rateHist));
 				g_rateArmOn = armOn;
 			}
 		}

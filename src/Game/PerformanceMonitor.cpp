@@ -865,6 +865,16 @@ namespace
 		g_loggedFirstReportThisMatch = false;
 		if (g_sentThisMatch > 0)
 			LOG(1, "[PerfMonitor] previous match: %u packets sent\n", g_sentThisMatch);
+		// This PC's own numbers for the match that just ended: the report only ever went to the
+		// opponent, so a "my game lagged" session could not be told apart from a heavy-rollback
+		// opponent afterwards (12-30: a whole ranked set at 190 ms against one player).
+		if (g_local.flags & Flag_HasFrames)
+			LOG(1, "[PerfMonitor] previous match, this PC: game+draw p90 %u us, avg %u, max %u (last %u frames), mod %u us/frame, "
+				"frame interval avg %u us, max %u; rollbacks %u, re-simulated frames %u, resim %u us/frame + %u us load (max %u), ping %u ms\n",
+				g_local.gameDrawP90Us, g_local.gameDrawAvgUs, g_local.gameDrawMaxUs, (unsigned)g_local.frameSamples,
+				g_local.modAvgUs, g_local.intervalAvgUs, g_local.intervalMaxUs, g_local.totalRollbacks,
+				g_local.totalResimFrames, g_local.resimFrameAvgUs, g_local.resimLoadUs, g_local.resimFrameMaxUs,
+				(unsigned)g_local.pingMs);
 		g_sentThisMatch = 0;
 		memset(&g_local, 0, sizeof(g_local));
 	}

@@ -245,7 +245,7 @@ void ListeningPartyWindow::DrawPanel(bool)
 	const float em = LabUi::Em();
 #ifdef _DEBUG
 	static bool s_command = false;
-	if (!s_command && TestLink::Active())
+	if (!s_command && TestLink::TestCopy())
 	{
 		s_command = true;
 		TestLink::RegisterCommand("party.preview", [](const std::string& a) { g_preview = a != "0"; });

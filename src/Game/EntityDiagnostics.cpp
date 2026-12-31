@@ -154,7 +154,11 @@ namespace
 
 void EntityDiagnostics::Update()
 {
-	if (!IsLoggingEnabled() || !g_gameVals.pEntityList || !g_gameVals.pGameState)
+	// Developer features only: the question it was built for is answered (see the header), and with
+	// debug logs on for everyone (9.1) it was the one per-frame cost of the log and up to 1500
+	// lines of every matchup's DEBUG.txt.
+	if (!IsLoggingEnabled() || !Settings::settingsIni.enableInDevelopmentFeatures ||
+		!g_gameVals.pEntityList || !g_gameVals.pGameState)
 	{
 		return;
 	}

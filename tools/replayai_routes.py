@@ -103,7 +103,13 @@ def train(bot, plan_paths):
             print('no route data from %s' % os.path.basename(p))
             continue
         jobs = [l.split()[0] for l in open(p) if l.strip() and l.split()[0] not in ('eval', 'set', 'opp', 'envaxis', 'envvar')]
-        b = R.clean(R.load(data))
+        # In plan order, whichever file (copy of the game, or what was left of the plan after a stop: <plan>.r<n>)
+        # each replay's data is in: the models are the same however the plan was played.
+        b = R.load(data)
+        b = b[np.argsort(b['job'], kind='stable')]
+        print('route data %s: %d branch points of %d replays, crc %08x' % (
+            os.path.basename(p), len(b), len(np.unique(b['job'])), zlib.crc32(b.tobytes())))
+        b = R.clean(b)
         if not len(b):
             print('no usable route data in %s' % os.path.basename(p))
             continue

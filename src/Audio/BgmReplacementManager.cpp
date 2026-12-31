@@ -18,6 +18,7 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#include <unordered_map>
 #include <objbase.h>
 
 namespace
@@ -117,8 +118,128 @@ namespace
 			g_imGuiLogger->Log("[BgmReplace] %s", buf);
 	}
 
+	// What the startup check costs (Initialize, on the mod's init thread, racing the game's boot
+	// audio init). Only counts while Initialize runs; one summary line at its end. Every stat
+	// and open here is a seek on a cold hard disk, so those are counted next to the time.
+	struct StartupProbe
+	{
+		bool on = false;
+		LARGE_INTEGER freq = {}, start = {};
+		int stats = 0, opens = 0, listings = 0;
+		unsigned long long bytes = 0;
+		double catalogueMs = 0, loadMs = 0, volumesMs = 0, entriesMs = 0;
+		double usableMs = 0, cueMs = 0, headroomMs = 0;
+	};
+	StartupProbe g_probe;
+
+	double ProbeNow()
+	{
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		return g_probe.freq.QuadPart ? (double)now.QuadPart * 1000.0 / (double)g_probe.freq.QuadPart : 0.0;
+	}
+
+	// Adds the time of its scope to one of the probe's totals, while the probe is on.
+	struct ProbeScope
+	{
+		double* total;
+		double t0;
+		explicit ProbeScope(double& into) : total(g_probe.on ? &into : nullptr), t0(g_probe.on ? ProbeNow() : 0.0) {}
+		~ProbeScope() { if (total) *total += ProbeNow() - t0; }
+	};
+
+	void ProbeStat() { if (g_probe.on) ++g_probe.stats; }
+	void ProbeOpen(unsigned long long bytes) { if (g_probe.on) { ++g_probe.opens; g_probe.bytes += bytes; } }
+	// A text file read whole through an ifstream.
+	void ProbeOpenWhole(std::ifstream& file)
+	{
+		if (!g_probe.on || !file.is_open())
+			return;
+		const std::streampos here = file.tellg();
+		file.seekg(0, std::ios::end);
+		ProbeOpen((unsigned long long)(long long)file.tellg());
+		file.seekg(here);
+	}
+
+	// While Initialize runs, one directory read per folder stands in for a stat per file. On a
+	// cold hard disk every stat is a seek to that file's MFT record (and the game is loading from
+	// the same disk at the same time); a folder's index already carries every name and size, so
+	// the BGM folder's ~200 files and every replacement in BBCFIM_Music cost one read each.
+	// Outside Initialize every check is a fresh stat, as before.
+	struct FolderListing
+	{
+		bool ok = false;
+		std::unordered_map<std::wstring, unsigned long long> files;   // lower-case name -> size
+	};
+	bool g_useListings = false;
+	std::unordered_map<std::wstring, FolderListing> g_listings;   // by lower-case folder path
+
+	std::wstring LowerPathW(std::wstring s)
+	{
+		for (wchar_t& c : s)
+			if (c == L'/')
+				c = L'\\';
+		if (!s.empty())
+			CharLowerBuffW(&s[0], (DWORD)s.size());
+		return s;
+	}
+
+	// Whether the folder holding `path` could be listed; if so, `listed` says whether `path` is
+	// a file in it (not a folder) and `size` is its size.
+	bool ListedFile(const std::string& path, bool& listed, unsigned long long& size)
+	{
+		listed = false;
+		size = 0;
+		std::wstring wide = utf8_to_utf16(path);
+		for (wchar_t& c : wide)
+			if (c == L'/')
+				c = L'\\';
+		const size_t slash = wide.find_last_of(L'\\');
+		if (slash == std::wstring::npos || slash + 1 >= wide.size())
+			return false;
+		const std::wstring dir = wide.substr(0, slash);
+		const std::wstring dirKey = LowerPathW(dir);
+		auto at = g_listings.find(dirKey);
+		if (at == g_listings.end())
+		{
+			FolderListing listing;
+			WIN32_FIND_DATAW fd = {};
+			HANDLE find = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd,
+				FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+			if (g_probe.on)
+				++g_probe.listings;
+			if (find != INVALID_HANDLE_VALUE)
+			{
+				listing.ok = true;
+				do
+				{
+					if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+						continue;
+					listing.files[LowerPathW(fd.cFileName)] =
+						((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+				} while (FindNextFileW(find, &fd));
+				FindClose(find);
+			}
+			at = g_listings.emplace(dirKey, std::move(listing)).first;
+		}
+		if (!at->second.ok)
+			return false;
+		auto file = at->second.files.find(LowerPathW(wide.substr(slash + 1)));
+		if (file != at->second.files.end())
+		{
+			listed = true;
+			size = file->second;
+		}
+		return true;
+	}
+
 	bool FileExists(const std::string& path)
 	{
+		bool listed = false;
+		unsigned long long size = 0;
+		if (g_useListings && ListedFile(path, listed, size))
+			return listed;
+		ProbeStat();
 		WIN32_FILE_ATTRIBUTE_DATA info = {};
 		// Wide: a source path can be any filename the user picked, including one outside
 		// the system codepage.
@@ -130,6 +251,23 @@ namespace
 	{
 		const size_t slash = path.find_last_of("/\\");
 		return slash == std::string::npos ? path : path.substr(slash + 1);
+	}
+
+	// What a cue check found, in the words the log has always used.
+	std::string CueVerdict(int tableIndex, const std::string& pacPath, const std::string& cue,
+		const std::string& expected)
+	{
+		char buf[512];
+		if (cue.empty())
+			_snprintf_s(buf, _TRUNCATE, "Entry %d: WARNING could not read a cue name out of \"%s\" - if this "
+				"track stays silent, that file is not a usable .pac\n", tableIndex, pacPath.c_str());
+		else if (_stricmp(cue.c_str(), expected.c_str()) != 0)
+			_snprintf_s(buf, _TRUNCATE, "Entry %d: WARNING cue mismatch - the file carries cue \"%s\" but the "
+				"game will ask for \"%s\". It will load and play nothing. Rebuild this replacement.\n",
+				tableIndex, cue.c_str(), expected.c_str());
+		else
+			_snprintf_s(buf, _TRUNCATE, "Entry %d: cue \"%s\" verified\n", tableIndex, cue.c_str());
+		return buf;
 	}
 
 	// Kept free of anything needing unwinding so __try is legal here (C2712).
@@ -299,7 +437,12 @@ bool BgmReplacementManager::ApplyPointerOwn(int tableIndex)
 
 	// The one rule that must never be broken: a table entry pointing at a file that isn't
 	// there hangs the game during match load rather than falling back to silence.
-	if (!LooksLikeUsablePac(it->second.pacPath))
+	bool usableNow;
+	{
+		ProbeScope t(g_probe.usableMs);
+		usableNow = LooksLikeUsablePac(it->second.pacPath);
+	}
+	if (!usableNow)
 	{
 		it->second.state = BgmReplacementState::Missing;
 		it->second.error = "The converted file is missing - the original is being used instead";
@@ -321,27 +464,18 @@ bool BgmReplacementManager::ApplyPointerOwn(int tableIndex)
 	// currently reference - reassigning m_owned frees that memory.
 	// Verify the cue before trusting the file. A mismatch here is the difference between
 	// "replaced" and "replaced and audible", and it is invisible at every other layer.
+	//
+	// It only ever warns - the entry is applied either way - so the saved replacements applied
+	// at startup leave it to StartupFollowUp, off the init thread: opening every replacement
+	// there was most of a cold boot's 16 s (2026-12-28, 54 replacements on a hard disk).
 	const BgmReplaceableTrack* const verifyTrack = FindTrack(tableIndex);
 	if (verifyTrack != nullptr)
 	{
-		const std::string cue = ReadPacCueName(it->second.pacPath);
-		if (cue.empty())
-		{
-			LogRepl("Entry %d: WARNING could not read a cue name out of \"%s\" - if this "
-			        "track stays silent, that file is not a usable .pac\n",
-				tableIndex, it->second.pacPath.c_str());
-		}
-		else if (_stricmp(cue.c_str(), verifyTrack->baseName.c_str()) != 0)
-		{
-			LogRepl("Entry %d: WARNING cue mismatch - the file carries cue \"%s\" but the "
-			        "game will ask for \"%s\". It will load and play nothing. Rebuild this "
-			        "replacement.\n",
-				tableIndex, cue.c_str(), verifyTrack->baseName.c_str());
-		}
+		if (m_applyingSavedAtStartup)
+			QueueStartupCueCheck(tableIndex, it->second.pacPath, verifyTrack->baseName);
 		else
-		{
-			LogRepl("Entry %d: cue \"%s\" verified\n", tableIndex, cue.c_str());
-		}
+			LogRepl("%s", CueVerdict(tableIndex, it->second.pacPath,
+				ReadPacCueName(it->second.pacPath), verifyTrack->baseName).c_str());
 	}
 
 	it->second.appliedBeforeBoot = m_applyingSavedAtStartup;
@@ -574,37 +708,93 @@ const BgmReplaceableTrack* BgmReplacementManager::FindTrack(int tableIndex) cons
 
 namespace
 {
-	// Boosted replacements made before only part of a boost was baked (BakeRoomDb, 2026-12-20):
-	// the whole boost was squashed into the file. Made again by the first Update (not during the
-	// game's boot), so the rest can be played on top. Their file plays meanwhile.
-	std::vector<int> g_rebakeAtStart;
+	// The startup work that never decides what the game reads, so Initialize does not wait for it
+	// on the init thread (where it raced the game's boot audio init and held back settings,
+	// language and palettes). The first Update starts it on its own thread and acts on the result:
+	//   - every applied replacement's cue check (a warning only: the entry is applied either way);
+	//   - every boosted replacement's and game-song volume copy's source check: a source changed or
+	//     never measured since it was converted (FindBakeRoom), or one made before only part of a
+	//     boost was baked (BakeRoomDb, 2026-12-20), is made again. Its file plays meanwhile, as it
+	//     always did until the first Update queued the rebuild.
+	struct StartupFollowUp
+	{
+		struct Cue { int index; std::string pac, expected; };
+		struct Source { int index; std::string path; float db; };
+		std::vector<Cue> cues;
+		std::vector<Source> replacements;   // boosted replacements: their source song
+		std::vector<Source> volumes;        // game songs' own volume copies: the shipped .pac
+		// Results, read once `done` is set.
+		std::vector<std::string> messages;
+		std::vector<int> rebuild;
+		std::vector<Source> remakeVolumes;
+		double ms = 0.0;
+		std::atomic<bool> done{ false };
+	};
+	StartupFollowUp g_followUpPending;            // filled by Initialize
+	std::shared_ptr<StartupFollowUp> g_followUp;  // running, until Update has acted on it
+	bool g_followUpStarted = false;
+	bool g_followUpConsumed = false;
+}
+
+void BgmReplacementManager::QueueStartupCueCheck(int tableIndex, const std::string& pacPath, const std::string& expected)
+{
+	g_followUpPending.cues.push_back({ tableIndex, pacPath, expected });
+}
+
+void BgmReplacementManager::QueueStartupVolumeCheck(int tableIndex, const std::string& sourcePath, float db)
+{
+	g_followUpPending.volumes.push_back({ tableIndex, sourcePath, db });
 }
 
 void BgmReplacementManager::Initialize()
 {
 	if (m_initialized)
 		return;
+	QueryPerformanceFrequency(&g_probe.freq);
+	g_probe.on = true;
+	g_useListings = true;
+	const double probeStart = ProbeNow();
 	if (!SnapshotTable())
+	{
+		g_probe.on = false;
+		g_useListings = false;
 		return;
+	}
 
-	BuildCatalogue();
+	{
+		ProbeScope t(g_probe.catalogueMs);
+		BuildCatalogue();
+	}
 	m_initialized = true;
 
-	Load();
+	{
+		ProbeScope t(g_probe.loadMs);
+		Load();
+	}
 
 	// Re-validate every saved assignment against disk before touching a single pointer.
 	m_applyingSavedAtStartup = true;
 	// The game songs' own volumes first: their copies are what an entry with no replacement
 	// points at, so they must be in place before the game's boot reads 201_charaselect.
-	LoadTrackVolumes();
+	{
+		ProbeScope t(g_probe.volumesMs);
+		LoadTrackVolumes();
+	}
+	const double entriesStart = ProbeNow();
 	for (auto& entry : m_assignments)
 	{
-		if (LooksLikeUsablePac(entry.second.pacPath))
+		bool usable;
+		{
+			ProbeScope t(g_probe.usableMs);
+			usable = LooksLikeUsablePac(entry.second.pacPath);
+		}
+		if (usable)
 		{
 			ApplyPointer(entry.first);
-			float room = 0.0f;
-			if (entry.second.gainDb > 0.0f && !FindBakeRoom(entry.second.sourcePath, room))
-				g_rebakeAtStart.push_back(entry.first);
+			// Whether it has to be made again (its source changed, or it predates split boosts)
+			// is StartupFollowUp's question: it never changes what the game reads now.
+			if (entry.second.gainDb > 0.0f)
+				g_followUpPending.replacements.push_back({ entry.first, entry.second.sourcePath, entry.second.gainDb });
 		}
 		else
 		{
@@ -618,13 +808,33 @@ void BgmReplacementManager::Initialize()
 	}
 
 	m_applyingSavedAtStartup = false;
+	g_probe.entriesMs = ProbeNow() - entriesStart;
+	g_useListings = false;
+	g_listings.clear();
 
 	LogRepl("Initialized: %d assignment(s), %d active\n",
 		GetAssignedCount(), GetActiveCount());
+	g_probe.on = false;
+	LogRepl("Startup check: %.0f ms on the init thread (catalogue %.0f, saved lists %.0f, volumes %.0f, "
+		"entries %.0f: file checks %.0f, cue reads %.0f, source checks %.0f); %d stats, %d folder reads, %d opens, "
+		"%llu bytes read; %d cue check(s) and %d source check(s) left for after boot\n",
+		ProbeNow() - probeStart, g_probe.catalogueMs, g_probe.loadMs, g_probe.volumesMs, g_probe.entriesMs,
+		g_probe.usableMs, g_probe.cueMs, g_probe.headroomMs, g_probe.stats, g_probe.listings, g_probe.opens, g_probe.bytes,
+		(int)g_followUpPending.cues.size(), (int)(g_followUpPending.replacements.size() + g_followUpPending.volumes.size()));
 }
 
 bool BgmReplacementManager::LooksLikeUsablePac(const std::string& path)
 {
+	// Only a yes is taken from the folder listing: anything it calls missing or too small is
+	// asked again with a stat, so the listing can never make the startup refuse a file the
+	// stat would have accepted.
+	{
+		bool listed = false;
+		unsigned long long size = 0;
+		if (g_useListings && ListedFile(path, listed, size) && listed && size >= 1024)
+			return true;
+	}
+	ProbeStat();
 	WIN32_FILE_ATTRIBUTE_DATA info = {};
 	if (!GetFileAttributesExW(utf8_to_utf16(path).c_str(), GetFileExInfoStandard, &info))
 		return false;
@@ -654,6 +864,7 @@ std::string BgmReplacementManager::ReadPacCueName(const std::string& path)
 
 	char header[0x20] = {};
 	file.read(header, sizeof(header));
+	ProbeOpen((unsigned long long)file.gcount());
 	if (file.gcount() != (std::streamsize)sizeof(header))
 		return std::string();
 
@@ -666,6 +877,7 @@ std::string BgmReplacementManager::ReadPacCueName(const std::string& path)
 		file.close();
 		if (!PacFile::Read(path, inflated, nullptr) || inflated.size() < sizeof(header))
 			return std::string();
+		if (g_probe.on) g_probe.bytes += (unsigned long long)inflated.size();
 		memcpy(header, inflated.data(), sizeof(header));
 	}
 	if (memcmp(header, "FPAC", 4) != 0)
@@ -686,6 +898,7 @@ std::string BgmReplacementManager::ReadPacCueName(const std::string& path)
 	else
 	{
 		file.read(name.data(), nameField);
+		if (g_probe.on) g_probe.bytes += (unsigned long long)file.gcount();
 		if (file.gcount() <= 0)
 			return std::string();
 	}
@@ -764,14 +977,69 @@ void BgmReplacementManager::Update()
 	if (!m_initialized)
 		return;
 
-	if (!g_rebakeAtStart.empty())
+	// Initialize's follow-up (StartupFollowUp): on its own thread from the first frame, so the
+	// game thread only acts on what it found.
+	if (!g_followUpStarted)
 	{
-		const std::vector<int> again = g_rebakeAtStart;
-		g_rebakeAtStart.clear();
-		for (int index : again)
+		g_followUpStarted = true;
+		auto job = std::make_shared<StartupFollowUp>();
+		job->cues.swap(g_followUpPending.cues);
+		job->replacements.swap(g_followUpPending.replacements);
+		job->volumes.swap(g_followUpPending.volumes);
+		g_followUp = job;
+		// Detached, owning its own copy: never joined, so a quit while it runs cannot wait on it.
+		std::thread([job]() {
+			LARGE_INTEGER freq, t0, t1;
+			QueryPerformanceFrequency(&freq);
+			QueryPerformanceCounter(&t0);
+			try
+			{
+				for (const auto& c : job->cues)
+					job->messages.push_back(CueVerdict(c.index, c.pac, ReadPacCueName(c.pac), c.expected));
+				float room = 0.0f;
+				for (const auto& r : job->replacements)
+					if (!FindBakeRoom(r.path, room))
+						job->rebuild.push_back(r.index);
+				for (const auto& v : job->volumes)
+					if (!FindBakeRoom(v.path, room))
+						job->remakeVolumes.push_back(v);
+			}
+			catch (...)
+			{
+				// Out of memory at worst: what was found so far is acted on.
+			}
+			QueryPerformanceCounter(&t1);
+			job->ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+			job->done = true;
+		}).detach();
+	}
+	if (g_followUp && g_followUp->done)
+	{
+		const std::shared_ptr<StartupFollowUp> job = g_followUp;
+		g_followUp.reset();
+		g_followUpConsumed = true;
+		for (const auto& m : job->messages)
+			LogRepl("%s", m.c_str());
+		LogRepl("Startup follow-up: %d cue check(s), %d source check(s) in %.0f ms off the game thread\n",
+			(int)job->cues.size(), (int)(job->replacements.size() + job->volumes.size()), job->ms);
+		// Boosted replacements made before only part of a boost was baked (BakeRoomDb, 2026-12-20),
+		// or whose source changed since: made again, so the rest can be played on top.
+		for (int index : job->rebuild)
 		{
+			auto it = m_assignments.find(index);
+			if (it == m_assignments.end() || !(it->second.gainDb > 0.0f))
+				continue;   // removed, or no longer boosted, since boot
 			LogRepl("Entry %d was made at %+.1f dB before boosts were split: made again\n", index, GetGainDb(index));
 			Retry(index);
+		}
+		for (const auto& v : job->remakeVolumes)
+		{
+			auto it = m_trackVolume.find(v.index);
+			const BgmReplaceableTrack* track = FindTrack(v.index);
+			if (it == m_trackVolume.end() || it->second.gainDb != v.db || !track)
+				continue;   // its volume changed since boot: that change already queued its copy
+			LogRepl("Track %d (%s) was made at %+.1f dB before boosts were split: made again\n", v.index, track->baseName.c_str(), v.db);
+			QueueVolumeCopy(v.index);
 		}
 	}
 
@@ -811,7 +1079,8 @@ void BgmReplacementManager::Update()
 	};
 	static bool s_formatChecked = false;
 	static std::shared_ptr<FormatCheck> s_formatCheck;
-	if (!s_formatChecked && m_pending.empty() && !m_inFlight.valid())
+	// After the startup follow-up has queued its rebuilds, so one stale file is not converted twice.
+	if (!s_formatChecked && g_followUpConsumed && m_pending.empty() && !m_inFlight.valid())
 	{
 		s_formatChecked = true;
 		auto check = std::make_shared<FormatCheck>();
@@ -1509,6 +1778,7 @@ void BgmReplacementManager::Load()
 	std::ifstream file(GamePath(kSettingsRelPath));
 	if (!file.is_open())
 		return;
+	ProbeOpenWhole(file);
 	m_fileLoaded = true;
 
 	std::string line;
@@ -2130,6 +2400,7 @@ namespace
 	bool ReadMadeGain(const std::string& gainPath, float& out)
 	{
 		std::ifstream in(gainPath);
+		ProbeOpenWhole(in);
 		double v = 0.0;
 		if (!(in >> v))
 			return false;
@@ -2338,6 +2609,7 @@ void BgmReplacementManager::LoadTrackVolumes()
 	std::ifstream file(GamePath("BBCF_IM/music_preferences.ini"));
 	if (!file.is_open())
 		return;
+	ProbeOpenWhole(file);
 	std::string line, section;
 	int ready = 0, queued = 0;
 	while (std::getline(file, line))
@@ -2381,13 +2653,9 @@ void BgmReplacementManager::LoadTrackVolumes()
 			++ready;
 			// A boost made before only part of one was baked (BakeRoomDb, 2026-12-20): made again
 			// (the copy in place plays until then), so the rest can be played on top.
-			float room = 0.0f;
-			if (db > 0.0f && !FindBakeRoom(GamePath(track->originalDir + "/" + track->fileName), room))
-			{
-				LogRepl("Track %d (%s) was made at %+.1f dB before boosts were split: made again\n", index, track->baseName.c_str(), db);
-				QueueVolumeCopy(index);
-				++queued;
-			}
+			// Checked by StartupFollowUp, after boot.
+			if (db > 0.0f)
+				QueueStartupVolumeCheck(index, GamePath(track->originalDir + "/" + track->fileName), db);
 		}
 		else
 		{

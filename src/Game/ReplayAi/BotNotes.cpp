@@ -179,7 +179,7 @@ void Draw()
 #ifdef BBCF_DEV_TOOLS
 	// "botnote.ui": the note box without a bot fight, for screenshots of it (TestLink copies).
 	static bool s_registered = false;
-	if (!s_registered && TestLink::Active())
+	if (!s_registered && TestLink::TestCopy())
 	{
 		s_registered = true;
 		TestLink::RegisterCommand("botnote.ui", [](const std::string&) {

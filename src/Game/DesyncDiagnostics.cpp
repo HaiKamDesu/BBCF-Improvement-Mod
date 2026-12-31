@@ -248,8 +248,15 @@ namespace
 		// Only peers on the same IM packet version announce themselves, so "IM" here means
 		// "IM with a compatible build"; anyone else (vanilla, or an IM too old/new to talk to
 		// us) shows as not IM.
+		// The list includes this side: count only the other seat, or every session against a
+		// vanilla opponent says "yes" (12-31: ten vanilla sessions logged opponentIM=yes ['Kam']).
 		const std::vector<IMPlayer> peers = room->GetIMPlayersInCurrentMatchNonSpec();
-		out += " opponentIM=" + std::string(peers.empty() ? "no" : "yes");
+		const int self = (int)room->GetThisPlayerMatchPlayerIndex();
+		bool opponentIM = false;
+		for (const IMPlayer& p : peers)
+			if (p.matchPlayerIndex != self)
+				opponentIM = true;
+		out += " opponentIM=" + std::string(opponentIM ? "yes" : "no");
 		for (const IMPlayer& p : peers)
 			out += " ['" + p.steamName + "' idx=" + std::to_string(p.matchPlayerIndex) + "]";
 		return out;

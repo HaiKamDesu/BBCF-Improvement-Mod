@@ -2278,14 +2278,27 @@ void SnapshotApparatus::ReportRefused(const char* who) {
 }
 
 bool SnapshotApparatus::EnsureNetInit() {
-	// At most one successful init per apparatus, as when this lived in the constructor.
-	if (this->net_init_ready) {
-		return true;
-	}
 	char* base_addr = GetBbcfBaseAdress();
 	void* DAT_01292888 = base_addr + 0x612888;
-	// Once the game's savestate machinery exists it stays for the session, so this is one
-	// read on every call after the first success.
+	// One init per battle. A replay's battle drops the savestate machinery when it ends (flag back
+	// to 0, no snapshot manager), and an apparatus kept for the next battle - its owner keeps it
+	// while both players' objects sit at the same addresses, which the allocator often gives
+	// them - would otherwise refuse every save there ("no snapshot manager yet"): the Ghost Bots
+	// exam lost every takeover of about one replay in 30 that way, a different one each run.
+	// Only when there is no manager either: an existing one is never set up twice.
+	if (this->net_init_ready) {
+		if (*(int*)DAT_01292888 != 0) {
+			return true;
+		}
+		static_DAT_of_PTR_on_load_4* holder = (static_DAT_of_PTR_on_load_4*)(base_addr + 0x612718);
+		if (holder->ptr_snapshot_manager_mine) {
+			return true;
+		}
+		LOG(1, "[Snapshot] this=%p: the battle it was set up for is gone (no snapshot manager); setting up again\n", this);
+		this->net_init_ready = false;
+	}
+	// Machinery the game already has (training keeps it for the session; a replay's battle only
+	// until it ends): nothing to set up.
 	if (*(int*)DAT_01292888 != 0) {
 		this->net_init_ready = true;
 		return true;
@@ -2762,10 +2775,20 @@ bool SnapshotApparatus::load_snapshot_prealloc(int index)
 	return true;
 	return false;
 }
+// Bot builds and exams rewind tens of thousands of times a session (Toby 12-27: 63,000 loads,
+// 120 MB of DEBUG.txt). The full per-load trace goes for the first loads of a session and then
+// one load in 1000; a failed load, or one that needed queue repairs, is always traced.
+static unsigned g_loadIndexCalls = 0;
+static bool LoadIndexVerbose() { return g_loadIndexCalls <= 16 || g_loadIndexCalls % 1000 == 0; }
+
 bool SnapshotApparatus::load_snapshot_index(int index) {
 	/* leave buf as zero to not involve our own buffers and just the "built in" snapshot buffer of 10*/
-	LOG(1, "[Snapshot] load_snapshot_index begin this=%p index=%d snapshot_count=%u\n", this, index, this->snapshot_count);
-	LogSnapshotRuntimeContext("load_snapshot_index");
+	++g_loadIndexCalls;
+	const bool verbose = LoadIndexVerbose();
+	if (verbose) {
+		LOG(1, "[Snapshot] load_snapshot_index begin this=%p index=%d snapshot_count=%u (load %u)\n", this, index, this->snapshot_count, g_loadIndexCalls);
+		LogSnapshotRuntimeContext("load_snapshot_index");
+	}
 	if (!this->EnsureNetInit()) {
 		ReportRefused("load_snapshot_index");
 		return false;
@@ -2808,6 +2831,7 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 			slot_framecount);
 		return false;
 	}
+	if (verbose) {
 	LOG(1, "[Snapshot] load_snapshot_index slot=%d dest_buf=%p field2_0x8=%d framecount=%u\n",
 		physical_slot,
 		dest_buf,
@@ -2816,7 +2840,8 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 	LogSlotNeighborhood(snap_manager, physical_slot);
 	LogMemRegionInfo("load_snapshot_index/dest_buf", dest_buf);
 	LogMemRegionInfo("load_snapshot_index/callbacks_ptr", this->callbacks_ptr);
-	if (this->callbacks_ptr) {
+	}
+	if (verbose && this->callbacks_ptr) {
 		LOG(1,
 			"[Snapshot] load_snapshot_index callbacks save=%p load=%p free=%p\n",
 			this->callbacks_ptr->save_game_state,
@@ -2833,11 +2858,13 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 	char nops[] = "\x90\x90\x90\x90\x90\x90\x90\x90";
 	char jmp_short_23[] = "\xEB\x23";
 	char oldmem_load[3];
-	LogPatchSiteBytes("load_snapshot_index/prelude_before", ptr_oldmem_load);
+	if (verbose)
+		LogPatchSiteBytes("load_snapshot_index/prelude_before", ptr_oldmem_load);
 	memcpy(oldmem_load, ptr_oldmem_load, 3);
 	WriteToProtectedMemory((uintptr_t)ptr_oldmem_load, jmp_short_23, 2);
 	WriteToProtectedMemory((uintptr_t)ptr_oldmem_load + 2, nops, 1);
-	LogPatchSiteBytes("load_snapshot_index/prelude_after_patch", ptr_oldmem_load);
+	if (verbose)
+		LogPatchSiteBytes("load_snapshot_index/prelude_after_patch", ptr_oldmem_load);
 	/// PRELUDE_END
 
 
@@ -2847,7 +2874,8 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 	//unsigned char* buf = (unsigned char*)snap_manager->_saved_states_related_struct[(savegame_count % 10) - 1]._ptr_buf_saved_frame;
 	bool load_ok = false;
 	if (BBCF_ENABLE_UNLIMITED_REPLAY_TAKEOVER) {
-		LogRuntimeQueueProbe("load_snapshot_index/pre_call");
+		if (verbose)
+			LogRuntimeQueueProbe("load_snapshot_index/pre_call");
 		TryBootstrapQueueDispatchRecords("load_snapshot_index/pre_call");
 		DWORD runtimeQ20 = 0;
 		const uintptr_t queueBase = 0x00A12718u;
@@ -2894,7 +2922,8 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 			load_ok = false;
 		}
 		if (queueRuntimeReady) {
-			LogRuntimeQueueProbe("load_snapshot_index/post_call");
+			if (verbose)
+				LogRuntimeQueueProbe("load_snapshot_index/post_call");
 			EndQueueGuard("load_snapshot_index/post_call");
 			EndHotObjGuard("load_snapshot_index/post_call");
 			StopHotObjTrace("load_snapshot_index/post_call");
@@ -2905,6 +2934,7 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 		g_lastLoadIndexDestBuf = nullptr;
 		g_lastLoadIndexDestSize = 0;
 		g_queueRepairEnabledForLoad = false;
+		if (verbose || !load_ok || g_queueRepairEventsThisLoad != 0 || g_queueRepairPatchesThisLoad != 0)
 		LOG(1,
 			"[Snapshot][QREPAIR] load_snapshot_index/post_call summary events=%d patched=%d recoveries7854=%d recoveries785566=%d recoveries79ecea=%d recoveries784710=%d recoveries7862e0=%d recoveries78631c=%d recoveries78635d=%d recoveries786362=%d recoveries786a1b=%d recoveries787086=%d success=%d\n",
 			g_queueRepairEventsThisLoad,
@@ -2957,9 +2987,11 @@ bool SnapshotApparatus::load_snapshot_index(int index) {
 
 	///CLEANUP
 	WriteToProtectedMemory((uintptr_t)ptr_oldmem_load, oldmem_load, 3);
-	LogPatchSiteBytes("load_snapshot_index/prelude_after_restore", ptr_oldmem_load);
+	if (verbose)
+		LogPatchSiteBytes("load_snapshot_index/prelude_after_restore", ptr_oldmem_load);
 	///CLEANUP_END
-	LOG(1, "[Snapshot] load_snapshot_index end success=%d\n", load_ok ? 1 : 0);
+	if (verbose || !load_ok)
+		LOG(1, "[Snapshot] load_snapshot_index end success=%d (load %u)\n", load_ok ? 1 : 0, g_loadIndexCalls);
 	return load_ok;
 }
 bool SnapshotApparatus::check_if_valid(CharData* p1, CharData* p2)

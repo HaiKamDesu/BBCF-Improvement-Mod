@@ -1,12 +1,17 @@
 #include "TestUi.h"
 
 #ifdef BBCF_DEV_TOOLS
+#include "Core/GameFocus.h"
+#include "Core/HotkeyManager.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
+#include "Core/Settings.h"
 #include "Game/gamestates.h"
+#include "Game/StageCatalog.h"
 #include "Network/TestLink.h"
 #include "Overlay/Widget/JukeboxNowPlaying.h"
 #include "Overlay/Window/MainMenu/MainMenuNav.h"
+#include "Overlay/Window/MainWindow.h"
 #include "Overlay/Window/Ranked/RankedProgressWindow.h"
 #include "Overlay/Window/ReplayBrowserWindow.h"
 #include "Overlay/WindowManager.h"
@@ -39,10 +44,14 @@ namespace
 	bool g_dragAlt = false;
 	bool g_wheelCtrl = false;   // "ui.wheel x y n ctrl": Ctrl held for that scroll
 	bool g_wheelCtrlRelease = false;   // "ui.drag ... alt": Alt held for the whole drag
+	// "hotkey.capture <ms> [iniKey]": a rebind prompt listening for that long; what it catches
+	// is logged and, with an ini key, assigned to that action.
+	ULONGLONG g_captureUntil = 0;
+	std::string g_captureAction;
 
 	void Register()
 	{
-		if (g_registered || !TestLink::Active()) return;
+		if (g_registered || !TestLink::TestCopy()) return;
 		g_registered = true;
 		TestLink::RegisterCommand("ui.menu", [](const std::string& a) {
 			MainMenu::GoToPage((MainMenu::PageId)atoi(a.c_str()));
@@ -136,8 +145,31 @@ namespace
 				w->OpenProfileOf(_strtoui64(a.c_str(), nullptr, 10), -1);
 		});
 		TestLink::RegisterCommand("ui.ranked", [](const std::string& a) { OpenRankedFromMainMenu((uint32_t)strtoul(a.c_str(), nullptr, 10)); });
+		// "ui.hotkey <binding>" ("Ctrl+F12", "F3"): that key held for 3 frames as far as the mod's
+		// hotkeys can tell, focus or not - presses a hotkey, or answers a rebind prompt.
+		TestLink::RegisterCommand("ui.hotkey", [](const std::string& a) {
+			HotkeyManager::InjectKeysForTest(HotkeyManager::BindingFromString(a), 3);
+		});
+		TestLink::RegisterCommand("hotkey.focus", [](const std::string& a) {
+			HotkeyManager::HoldFocusForTest((unsigned int)strtoul(a.c_str(), nullptr, 10));
+		});
+		TestLink::RegisterCommand("hotkey.capture", [](const std::string& a) {
+			const size_t sp = a.find(' ');
+			g_captureUntil = GetTickCount64() + strtoul(a.c_str(), nullptr, 10);
+			g_captureAction = sp == std::string::npos ? std::string() : a.substr(sp + 1);
+			HotkeyManager::BeginCapture();
+			LOG(1, "[TestUi] capture: listening\n");
+		});
+		// "focus.lose": the game window active with no keyboard focus (the boot-time beeping keys).
+		TestLink::RegisterCommand("focus.lose", [](const std::string&) { GameFocus::LoseFocusForTest(); });
 		TestLink::RegisterCommand("ui.release", [](const std::string&) { g_driving = false; g_steps.clear(); });
 		TestLink::RegisterCommand("ui.shot", [](const std::string& path) { g_shotPath = path; });
+		// "ui.guiscale <f>": the Mod GUI scale for this session (settings.ini untouched), applied next frame.
+		// "ui.settings": the F1 menu with the Settings window open on it.
+		TestLink::RegisterCommand("ui.settings", [](const std::string&) {
+			if (MainWindow* w = WindowManager::GetInstance().GetWindowContainer()->GetWindow<MainWindow>(WindowType_Main)) { w->Open(); w->RequestSettings(); }
+		});
+		TestLink::RegisterCommand("ui.guiscale", [](const std::string& a) { Settings::settingsIni.modGuiScale = (float)atof(a.c_str()); });
 		// "ui.type <text>": typed into the focused text box; "ui.wheel <x> <y> <notches>" (+ up).
 		TestLink::RegisterCommand("ui.type", [](const std::string& text) { g_typed += text; });
 		TestLink::RegisterCommand("ui.wheel", [](const std::string& a) {
@@ -149,6 +181,21 @@ namespace
 			g_steps.push_back({ x, y, 0, false, true });
 			g_wheel += n;
 			g_wheelCtrl = got == 4 && mod[0] == 'c';
+		});
+		// "stage.pick <name>": the character select's stage cursor on the first catalogue stage
+		// whose name starts with <name> (hidden stages too), as the stage picker does.
+		TestLink::RegisterCommand("stage.pick", [](const std::string& name) {
+			for (int i = 0; i < StageCatalog::Count(); ++i)
+			{
+				const StageCatalog::Stage& st = StageCatalog::Get(i);
+				if (!name.empty() && _strnicmp(st.name, name.c_str(), name.size()) == 0)
+				{
+					StageCatalog::Pick(i);
+					LOG(1, "[TestUi] stage.pick: %s (catalogue %d, cursor %d,%d, hidden id %d)\n", st.name, i, st.x, st.y, st.hiddenStageId);
+					return;
+				}
+			}
+			LOG(1, "[TestUi] stage.pick: no stage named %s\n", name.c_str());
 		});
 		TestLink::RegisterCommand("stage.clean", [](const std::string& on) {
 			g_stageClean = on != "0";
@@ -203,6 +250,27 @@ namespace
 void BeforeNewFrame()
 {
 	Register();
+	if (g_captureUntil)
+	{
+		HotkeyBinding got;
+		if (HotkeyManager::PollCapture(got))
+		{
+			g_captureUntil = 0;
+			LOG(1, "[TestUi] capture: got %s\n", HotkeyManager::BindingToString(got).c_str());
+			const HotkeyManager::Action action = HotkeyManager::ActionFromIniKey(g_captureAction.c_str());
+			if (!g_captureAction.empty() && action != HotkeyManager::Hotkey_Count)
+			{
+				HotkeyManager::SetBinding(action, got);
+				LOG(1, "[TestUi] capture: %s now bound to %s\n", g_captureAction.c_str(), HotkeyManager::DisplayString(got).c_str());
+			}
+		}
+		else if (GetTickCount64() >= g_captureUntil)
+		{
+			g_captureUntil = 0;
+			HotkeyManager::CancelCapture();
+			LOG(1, "[TestUi] capture: nothing pressed\n");
+		}
+	}
 	if (g_stageClean && isInMatch())
 	{
 		if (g_gameVals.pIsHUDHidden)

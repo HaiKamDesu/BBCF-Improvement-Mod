@@ -95,6 +95,10 @@ namespace ReplayLibrary
 	// (searching already, asked too soon, database not available in this build).
 	bool SearchDatabase(const DbQuery& query, std::string& whyNot);
 	bool SearchPage(int page, std::string& whyNot);
+	// The last search again from its first page, with nothing kept: for when the database went
+	// down or came back (ReplayDb::V2State changed), so the list comes from the server in use now.
+	// True when started (or nothing was searched yet); false while a search is still running.
+	bool SearchAgain(std::string& whyNot);
 
 	// Plays the replay now: downloads it first when it is a database one, then takes the game
 	// to the replay theater and starts it. False with a reason when the game is somewhere a

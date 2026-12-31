@@ -61,7 +61,7 @@ namespace ReplayStatsView
 
 	// A rank box you can type in ("lead" finds Leader, "20" LV20): 0 = any. True when changed.
 	bool RankPicker(const char* id, int& rank, const char* anyText, float width);
-	// What a rank is called: LV1..LV35, Leader, Hero, Kisshin, Hades, Ruler.
+	// What a rank is called: LV1..LV35, Leader, Hero, Kishin, Hades, Ruler.
 	const char* RankName(int rank);
 	// The right-click menu of a player (profile, replays, bot, Steam): call between
 	// BeginPopup / EndPopup.

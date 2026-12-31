@@ -29,7 +29,7 @@ namespace ControllerSettings
                 // for screenshots of it (TestLink copies).
                 static bool s_registered = false;
                 static bool s_devHooksOff = false;
-                if (!s_registered && TestLink::Active())
+                if (!s_registered && TestLink::TestCopy())
                 {
                         s_registered = true;
                         TestLink::RegisterCommand("ctlsection.ui", [](const std::string& args) { s_devHooksOff = args == "hooksoff 1"; });

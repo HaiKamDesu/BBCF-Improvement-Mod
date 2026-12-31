@@ -617,8 +617,8 @@ namespace
 	void AskImage(int forLayer)
 	{
 		NativeFileDialog::Request request;
-		request.title = "Image for this CD";
-		request.filters.push_back({ "Images (*.png;*.jpg;*.jpeg;*.bmp)", "*.png;*.jpg;*.jpeg;*.bmp" });
+		request.title = L("Image for this CD");
+		request.filters.push_back({ L("Images") + " (*.png;*.jpg;*.jpeg;*.bmp)", "*.png;*.jpg;*.jpeg;*.bmp" });
 		if (forLayer >= 0 && forLayer < (int)g_design.layers.size() && !g_design.layers[forLayer].image.empty())
 			request.initialPath = g_design.layers[forLayer].image;
 		if (NativeFileDialog::Open(kOwner, request))
@@ -1394,7 +1394,7 @@ namespace
 	void RegisterTestCommands()
 	{
 		static bool registered = false;
-		if (registered || !TestLink::Active()) return;
+		if (registered || !TestLink::TestCopy()) return;
 		registered = true;
 		// "jukebox.compose <cd key>": the editor, open on that CD (with the Jukebox open).
 		TestLink::RegisterCommand("jukebox.compose", [](const std::string& key) { Open(key); });
@@ -1650,8 +1650,8 @@ void ExportImage(const std::string& cdKey)
 	if (!cd) return;
 	NativeFileDialog::Request request;
 	request.save = true;
-	request.title = "Export the CD's picture";
-	request.filters.push_back({ "PNG image (*.png)", "*.png" });
+	request.title = L("Export the CD's picture");
+	request.filters.push_back({ L("PNG image") + " (*.png)", "*.png" });
 	request.defaultExtension = "png";
 	request.initialPath = SafeFileName(cd->title) + ".png";
 	if (NativeFileDialog::Open(kExportOwner, request))

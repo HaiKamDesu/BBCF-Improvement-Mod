@@ -7,6 +7,7 @@
 #include "Game/CharData.h"
 #include "Game/gamestates.h"
 #include "Game/HatPlacements.h"
+#include "Hooks/hooks_detours.h"
 #include "Overlay/Window/HatEditor/HatModel.h"
 #include "Overlay/Seasonal.h"
 
@@ -679,6 +680,118 @@ namespace
 		return true;
 	}
 
+	// ---- a late-attached device -------------------------------------------------------------------
+	// On a start where the late attach adopted the game's device (hooks_detours.cpp, LateAttach), the
+	// game calls d3d9 on its own device, never through Direct3DDevice9ExWrapper: the wrapper's
+	// SetTexture and Draw*Primitive, where the hat texture is swapped in, never see the hat's draw. The
+	// item was then drawn as the game set it up, the fighter's palette-index atlas page with no palette
+	// over the hat's rectangle: the dark translucent squares in ranked (Kam, 12-29 and 12-30; every boot
+	// that lost the start-up race and fell back to the late attach). While the hat's item is drawn, the
+	// SetTexture and Draw*Primitive entries of the game device's function table point at functions that
+	// do what the wrapper's do, then get their own values back: same thread, one item.
+	// The entries are changed in place, not by pointing the device at a copied table: d3d9's device
+	// class calls virtual functions of its own past the 134 COM methods through the same table
+	// (CD3DBase::SetStreamSource_FP calls entry 157), so a copy of unknown length is not safe (it
+	// called a null entry on 12-30).
+	constexpr int kSlotSetTexture = 65, kSlotDrawPrimitive = 81, kSlotDrawIndexedPrimitive = 82;
+	typedef HRESULT(__stdcall* SetTexture_t)(IDirect3DDevice9Ex*, DWORD, IDirect3DBaseTexture9*);
+	void** g_swapEntries = nullptr;   // the device's table while ours are in
+	void* g_swapOwn[3] = {};          // its own SetTexture, DrawPrimitive, DrawIndexedPrimitive
+	bool g_lateSwap = true;           // hat.lateswap 0: without it, as before the fix (developer builds)
+
+	void HatSlotsIn(void** table);
+	void HatSlotsOut(void** table)
+	{
+		table[kSlotSetTexture] = g_swapOwn[0];
+		table[kSlotDrawPrimitive] = g_swapOwn[1];
+		table[kSlotDrawIndexedPrimitive] = g_swapOwn[2];
+	}
+
+	HRESULT __stdcall SwappedSetTexture(IDirect3DDevice9Ex* device, DWORD stage, IDirect3DBaseTexture9* texture)
+	{
+		OnSetTexture(stage, texture);
+		return reinterpret_cast<SetTexture_t>(g_swapOwn[0])(device, stage, texture);
+	}
+
+	// The hat's draw itself: the device's own entries go back in for it, so the texture swap and the
+	// draw (WithHatTexture) call d3d9 as usual, then ours return for the rest of the item.
+	HRESULT __stdcall SwappedDrawPrimitive(IDirect3DDevice9Ex* device, D3DPRIMITIVETYPE type, UINT startVertex, UINT primCount)
+	{
+		HatSlotsOut(g_swapEntries);
+		const HRESULT hr = DrawPrimitive(device, type, startVertex, primCount);
+		HatSlotsIn(g_swapEntries);
+		return hr;
+	}
+
+	HRESULT __stdcall SwappedDrawIndexedPrimitive(IDirect3DDevice9Ex* device, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex,
+		UINT numVertices, UINT startIndex, UINT primCount)
+	{
+		HatSlotsOut(g_swapEntries);
+		const HRESULT hr = DrawIndexedPrimitive(device, type, baseVertex, minIndex, numVertices, startIndex, primCount);
+		HatSlotsIn(g_swapEntries);
+		return hr;
+	}
+
+	void HatSlotsIn(void** table)
+	{
+		table[kSlotSetTexture] = reinterpret_cast<void*>(&SwappedSetTexture);
+		table[kSlotDrawPrimitive] = reinterpret_cast<void*>(&SwappedDrawPrimitive);
+		table[kSlotDrawIndexedPrimitive] = reinterpret_cast<void*>(&SwappedDrawIndexedPrimitive);
+	}
+
+	// For one RenderItem_Draw: our entries in on a late-attached device, nothing on a normal start.
+	struct LateDeviceSwap
+	{
+		void** table = nullptr;
+		DWORD protect = 0;
+		bool reprotect = false;
+		LateDeviceSwap()
+		{
+			IDirect3DDevice9Ex* device = g_lateSwap ? LateAttachedGameDevice() : nullptr;
+			if (!device)
+				return;
+			void** t = *reinterpret_cast<void***>(device);
+			// d3d9 keeps this table in writable memory on the machines seen; anywhere else it is made
+			// writable for the item and set back after.
+			MEMORY_BASIC_INFORMATION mbi = {};
+			if (!VirtualQuery(&t[kSlotSetTexture], &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+				return;
+			const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+			if (!(mbi.Protect & writable))
+			{
+				if (!VirtualProtect(&t[kSlotSetTexture], (kSlotDrawIndexedPrimitive - kSlotSetTexture + 1) * sizeof(void*), PAGE_READWRITE, &protect))
+					return;
+				reprotect = true;
+			}
+			table = t;
+			g_swapEntries = t;
+			g_swapOwn[0] = t[kSlotSetTexture];
+			g_swapOwn[1] = t[kSlotDrawPrimitive];
+			g_swapOwn[2] = t[kSlotDrawIndexedPrimitive];
+			HatSlotsIn(t);
+			static bool s_logged = false;
+			if (!s_logged)
+			{
+				s_logged = true;
+				LOG(1, "[HatRenderer] the game's device came through the late attach: the hat's draw goes through its function table (%s memory)\n",
+					reprotect ? "read-only" : "writable");
+			}
+		}
+		~LateDeviceSwap()
+		{
+			if (!table)
+				return;
+			HatSlotsOut(table);
+			if (reprotect)
+			{
+				DWORD ignored = 0;
+				VirtualProtect(&table[kSlotSetTexture], (kSlotDrawIndexedPrimitive - kSlotSetTexture + 1) * sizeof(void*), protect, &ignored);
+			}
+		}
+		LateDeviceSwap(const LateDeviceSwap&) = delete;
+		LateDeviceSwap& operator=(const LateDeviceSwap&) = delete;
+	};
+
 	// Replaces "call RenderItem_Draw" in the render list loop: thiscall(renderer, item), ret 4.
 	int g_scanItems = 0;   // hat.itemscan: log the items of the next frames
 	void __fastcall RenderItemDrawHook(void* renderer, void* /*edx*/, void* item)
@@ -748,7 +861,10 @@ namespace
 			g_drawGenuine = genuine;
 			g_drawReturn = _ReturnAddress();
 			g_intercepting = true;
-			g_renderItemDraw(renderer, item);
+			{
+				LateDeviceSwap swap;
+				g_renderItemDraw(renderer, item);
+			}
 			g_intercepting = false;
 			g_drawSlot = -1;
 			g_drawItem = nullptr;
@@ -911,7 +1027,7 @@ namespace
 #ifdef BBCF_DEV_TOOLS
 	void RegisterCommands()
 	{
-		if (!TestLink::Active())
+		if (!TestLink::TestCopy())
 			return;
 		// "hat.pipeline 0|1": the game's sprite pass (1) or the old overlay (0).
 		TestLink::RegisterCommand("hat.pipeline", [](const std::string& a) {
@@ -942,6 +1058,12 @@ namespace
 			g_traceLast.clear();
 			LOG(1, "[HatTrace] tracing %d frames\n", g_traceFrames);
 		});
+		// "hat.lateswap 0|1": on a late-attached device, the hat's draw through the device's table (1)
+		// or as before the fix (0: the black squares).
+		TestLink::RegisterCommand("hat.lateswap", [](const std::string& a) {
+			g_lateSwap = a != "0";
+			LOG(1, "[HatRenderer] late-attach table swap %s\n", g_lateSwap ? "on" : "off");
+		});
 		TestLink::RegisterCommand("hat.nooffset", [](const std::string& a) { g_ignoreOffset = a == "1"; });
 		TestLink::RegisterCommand("hat.itemscan", [](const std::string& a) { g_scanItems = a.empty() ? 60 : atoi(a.c_str()); });
 		TestLink::RegisterCommand("hat.cssdump", [](const std::string& a) { g_cssDump = a.empty() ? 1 : atoi(a.c_str()); });
@@ -957,9 +1079,13 @@ namespace
 			if ((side != 1 && side != 2) || !g_gameVals.pEntityList)
 				return;
 			std::string names;
-			for (scrState* st : parse_scr_guarded(GetBbcfBaseAdress(), side))
+			// A throwaway parse: its states are freed here, nothing keeps them.
+			std::vector<scrState*> states = parse_scr_guarded(GetBbcfBaseAdress(), side);
+			for (scrState* st : states)
 				if (st && st->name.compare(0, 3, "Cmn") != 0 && st->name.compare(0, 3, "Nml") != 0)
 					names += st->name + " ";
+			for (scrState* st : states)
+				delete st;
 			const CharData* e = (const CharData*)g_gameVals.pEntityList[side - 1];
 			LOG(1, "[HatRenderer] P%d now %.20s; states: %s\n", side, e ? e->currentAction : "", names.c_str());
 		});

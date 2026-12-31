@@ -2,12 +2,14 @@
 #include "Game/TrainingSide.h"
 #include "Hooks/hooks_battle_input.h"
 
+#include "Game/Playbacks/ActionDelay.h"
 #include "Game/Playbacks/DummyActionManager.h"
 #include "Game/Scr/ScrStateNames.h"
 
 #include "Core/Localization.h"
 #include "Core/Settings.h"
 #include "Core/interfaces.h"
+#include "Game/CharData.h"
 #include "Core/logger.h"
 #include "Core/utils.h"
 #include "Core/HotkeyManager.h"
@@ -561,6 +563,8 @@ namespace TrainingTestCommands {
     int g_left[2] = {};
     bool g_on[2] = {};
     int g_lastFrame = -1;
+    int g_traceLeft = 0;
+    std::string g_traceLast;
 
     uint16_t ParseToken(const std::string& t, int* frames) {
         uint16_t packed = 5; *frames = 1;
@@ -580,7 +584,7 @@ namespace TrainingTestCommands {
     }
     void Register() {
         static bool done = false;
-        if (done || !TestLink::Active()) return;
+        if (done || !TestLink::TestCopy()) return;
         done = true;
         TestLink::RegisterCommand("dev.input", [](const std::string& args) {
             std::istringstream in(args);
@@ -596,6 +600,23 @@ namespace TrainingTestCommands {
             uintptr_t rva = args == "begin" ? ADDR_TimestopEffect_Begin : args == "end" ? ADDR_TimestopEffect_End : ADDR_TimestopEffect_Stop;
             LOG(1, "[TestCmd] dev.timestop %s obj=%p\n", args.c_str(), obj);
             if (obj) reinterpret_cast<CmdFn>(base + rva)(obj);
+        });
+        // "dev.stat <side 0|1> <hp> <heat>": that player's health and heat (10000 = full), -1 keeps one
+        // (an Astral Heat in training needs a full gauge and the opponent at 35% or less).
+        TestLink::RegisterCommand("dev.stat", [](const std::string& args) {
+            int side = 0, hp = -1, heat = -1;
+            sscanf_s(args.c_str(), "%d %d %d", &side, &hp, &heat);
+            CharData* c = side ? g_interfaces.player2.GetData() : g_interfaces.player1.GetData();
+            if (!c) return;
+            if (hp >= 0) c->currentHP = hp;
+            if (heat >= 0) c->heatMeter = heat;
+            LOG(1, "[TestCmd] dev.stat: P%d hp %d/%d heat %d\n", side + 1, c->currentHP, c->maxHP, c->heatMeter);
+        });
+        // "dev.trace <frames>": for that many game frames, a line whenever either player's action changes
+        // (frame, actions, health, heat, hitstop), to see what a dev.input sequence did.
+        TestLink::RegisterCommand("dev.trace", [](const std::string& args) {
+            g_traceLeft = atoi(args.c_str());
+            g_traceLast.clear();
         });
         TestLink::RegisterCommand("dev.topt", [](const std::string& args) {
             char name[32] = {}; int value = 0;
@@ -616,6 +637,19 @@ namespace TrainingTestCommands {
         const int frame = *g_gameVals.pFrameCount;
         const bool newFrame = frame != g_lastFrame;
         g_lastFrame = frame;
+        if (newFrame && g_traceLeft > 0) {
+            --g_traceLeft;
+            CharData* a = g_interfaces.player1.GetData();
+            CharData* b = g_interfaces.player2.GetData();
+            if (a && b) {
+                const std::string now = std::string(a->currentAction) + " / " + b->currentAction;
+                if (now != g_traceLast) {
+                    g_traceLast = now;
+                    LOG(1, "[TestCmd] trace f=%d %s | hp %d/%d heat %d/%d hs %d/%d\n", frame, now.c_str(), a->currentHP, b->currentHP,
+                        a->heatMeter, b->heatMeter, a->hitstop, b->hitstop);
+                }
+            }
+        }
         for (int side = 0; side < 2; ++side) {
             if (!newFrame) break;
             if (g_on[side]) {
@@ -685,6 +719,8 @@ void UnlimitedPlaybackManager::Tick() {
         m_gapActionableFrame = -1;
         m_recActionableFrame = -1;
         m_traceFramesLeft = 0;
+        m_traceLogged = false;
+        m_traceSkipped = 0;
         m_probeActive = false;
         StopLoop(nullptr);
         ClearLoopCustomSnapshot();
@@ -760,7 +796,6 @@ void UnlimitedPlaybackManager::Tick() {
         }
     }
 
-    ProcessPendingTriggerDelays(frame);
     ProcessPendingActionDelays(frame);
     ReassertPendingBurst(frame);
 
@@ -831,7 +866,6 @@ void UnlimitedPlaybackManager::ResetTriggerRuntimeState(bool enableRuntime) {
         m_triggers[i].lastTriggeredFrame = -999999;
         // A countdown left over from before the reset would fire into a match that has
         // moved on, so it goes with the rest of the runtime state.
-        m_triggers[i].pendingFireFrame = -1;
         m_triggers[i].pendingActionFrame = -1;
         m_triggers[i].pendingActionIndex = -1;
         m_triggers[i].pendingActionOwner = nullptr;
@@ -2485,38 +2519,17 @@ bool UnlimitedPlaybackManager::TryFireTrigger(TriggerType trigger, int currentFr
     // Trace the frames the inputs land on, whichever trigger it was.
     m_traceFramesLeft = 12;
 
-    // A delay means the condition has been met but the action is deliberately late, so the
-    // cooldown starts now: the trigger must not re-detect while it is counting down.
-    if (config.delayFrames > 0) {
-        config.pendingFireFrame = currentFrame + config.delayFrames;
-        config.lastTriggeredFrame = currentFrame;
-        // Stamped at detection, so the row lights up when the condition happened rather
-        // than after the delay, which is what tells you the trigger saw it at all.
-        config.lastFiredMs = GetTickCount64();
-        return true;
-    }
-
+    // The action is picked now and waits out whatever is left of its delay (a late delay,
+    // or the difference between its delay and the earliest one on the trigger) as a pending
+    // action, which also starts the cooldown: the trigger must not re-detect while it waits.
     return StartResolvedAction(trigger, currentFrame);
 }
 
-void UnlimitedPlaybackManager::ProcessPendingTriggerDelays(int currentFrame) {
-    for (int i = 0; i < Trigger_Count; ++i) {
-        TriggerConfig& config = m_triggers[i];
-        if (config.pendingFireFrame < 0) {
-            continue;
-        }
-        // Disarmed or reconfigured mid-countdown: drop it rather than fire something the
-        // trigger is no longer set to.
-        if (!config.enabled) {
-            config.pendingFireFrame = -1;
-            continue;
-        }
-        if (currentFrame < config.pendingFireFrame) {
-            continue;
-        }
-        config.pendingFireFrame = -1;
-        StartResolvedAction(static_cast<TriggerType>(i), currentFrame);
+int UnlimitedPlaybackManager::TriggerLead(TriggerType trigger) const {
+    if (!DummyActionManager::CanFireEarly(trigger)) {
+        return 0;
     }
+    return ActionDelay::Lead(DummyActionManager::Instance().EarliestTimingDelay(trigger));
 }
 
 void UnlimitedPlaybackManager::ProcessPendingActionDelays(int currentFrame) {
@@ -2532,7 +2545,7 @@ void UnlimitedPlaybackManager::ProcessPendingActionDelays(int currentFrame) {
         config.pendingActionIndex = -1;
         config.pendingActionOwner = nullptr;
 
-        // Disarmed mid-countdown: drop it, as ProcessPendingTriggerDelays does.
+        // Disarmed mid-countdown: drop it rather than play something the trigger is no longer set to.
         if (!config.enabled) {
             continue;
         }
@@ -2554,6 +2567,7 @@ void UnlimitedPlaybackManager::ProcessPendingActionDelays(int currentFrame) {
             continue;
         }
         resolved.delayFrames = 0;
+        resolved.timingApplied = true;
         if (!ExecuteResolvedAction(trigger, resolved, currentFrame)) {
             LOG(1, "[UP] Dropped delayed action '%s' on '%s': it could not start (is a CF slot still borrowed?).\n",
                 resolved.name.c_str(), TriggerDisplayName(trigger));
@@ -2596,6 +2610,25 @@ bool UnlimitedPlaybackManager::StartResolvedAction(TriggerType trigger, int curr
             static_cast<unsigned int>(DummyActionManager::Instance().Get(trigger).actions.size()));
         PushToast(L("Nothing to play for this trigger."));
         return false;
+    }
+
+    // When it plays. The condition was caught `lead` frames before the delay-0 moment (fewer
+    // if the state was shorter than that); the action waits until its own delay comes round.
+    const DummyActionManager& actions = DummyActionManager::Instance();
+    const DummyActionManager::Trigger& slot = actions.Get(trigger);
+    if (resolved.actionIndex >= 0 && static_cast<size_t>(resolved.actionIndex) < slot.actions.size()) {
+        const DummyActionManager::Action& action = slot.actions[static_cast<size_t>(resolved.actionIndex)];
+        const int configured = actions.EffectiveDelay(trigger, action);
+        const int timing = ActionDelay::ForTiming(configured, DummyActionManager::HeldForActionable(action));
+        const int lead = TriggerLead(trigger);
+        const int toActionable = DummyActionManager::CanFireEarly(trigger)
+            ? m_triggerEvents[trigger].framesToActionable : 0;
+        resolved.delayFrames = ActionDelay::Wait(lead, toActionable, timing);
+        resolved.timingApplied = true;
+        LOG(1, "[UP][TIMING] %s: action #%d '%s' delay %d (%s), lead %d, %d frame(s) to actionable; caught on game frame %d, starts in %d frame(s), first input on game frame %d\n",
+            TriggerDisplayName(trigger), resolved.actionIndex + 1, resolved.name.c_str(), configured,
+            action.delayOverride ? "own" : "trigger", lead, toActionable, currentFrame,
+            resolved.delayFrames, currentFrame + resolved.delayFrames + 1);
     }
     return ExecuteResolvedAction(trigger, resolved, currentFrame);
 }
@@ -2650,7 +2683,7 @@ bool UnlimitedPlaybackManager::ExecuteResolvedAction(TriggerType trigger, Resolv
     // inputs), it played in the middle of a tech's hop - the dummy hopped and attacked in the
     // air. So it waits for the frame before the first actionable one (forced now, it starts on
     // that frame), the way a perfectly buffered reversal comes out. A late delay still counts.
-    if (resolved.animation && !resolved.viaActionOverride && resolved.actionIndex >= 0) {
+    if (resolved.animation && !resolved.viaActionOverride && resolved.actionIndex >= 0 && !resolved.timingApplied) {
         const int toActionable = m_triggerEvents[trigger].framesToActionable;
         if (toActionable > 1) {
             LOG(1, "[UP] Animation '%s' on '%s' held %d frame(s) for the first actionable frame\n",
@@ -2659,9 +2692,8 @@ bool UnlimitedPlaybackManager::ExecuteResolvedAction(TriggerType trigger, Resolv
         }
     }
 
-    // The action's own delay, whatever its source. It starts now that the trigger has fired
-    // (after any delay the trigger itself has) and picked this action; the action is resolved
-    // again and played by ProcessPendingActionDelays.
+    // What is left of the action's delay, whatever its source (StartResolvedAction works it
+    // out); the action is resolved again and played by ProcessPendingActionDelays.
     if (resolved.delayFrames > 0 && resolved.actionIndex >= 0) {
         if (TrainingSide::Dummy().IsCharDataNullPtr()) {
             return false;
@@ -2787,7 +2819,9 @@ bool UnlimitedPlaybackManager::ResolveTriggerAction(TriggerType trigger, Resolve
         const DummyActionManager::Trigger& slot = actions.Get(trigger);
         out->actionIndex = static_cast<int>(picked - slot.actions.data());
     }
-    out->delayFrames = (std::max)(0, action.delayFrames);
+    // When it plays is the caller's to say: a trigger firing times it from the action's
+    // delay (StartResolvedAction), a "play now" plays it now.
+    out->delayFrames = 0;
 
     switch (action.source) {
     case DummyActionManager::Source_Recording:
@@ -4321,11 +4355,38 @@ void UnlimitedPlaybackManager::UpdateTriggerTiming(int currentFrame) {
         const auto word = [raw](size_t offset) { return *reinterpret_cast<const unsigned int*>(raw + offset); };
         const int pbPos = m_runtimePlaybackManager.bbcf_base_adress
             ? *reinterpret_cast<int*>(m_runtimePlaybackManager.bbcf_base_adress + 0x13AD940) : -99;
-        LOG(1, "[UP][TRACE] f=%d %s at=%d pbPos=%d in=0x%03X f2264=%08X f25C=%08X f260=%08X f225C=%08X f516C=%d f24974=%08X\n",
-            currentFrame, action.c_str(), actionTime, pbPos,
-            static_cast<unsigned int>(GetLastObservedBattleInputPacked(static_cast<uint32_t>(TrainingSide::DummyIndex()))),
-            word(0x2264), word(0x25C), word(0x260), word(0x225C), static_cast<int>(word(0x516C)), word(0x24974));
+        const unsigned int input =
+            static_cast<unsigned int>(GetLastObservedBattleInputPacked(static_cast<uint32_t>(TrainingSide::DummyIndex())));
+        const unsigned int f2264 = word(0x2264);
+        // Every frame only with developer features: debug logs are on for everyone (9.1) and
+        // this was 3600 lines a minute of DEBUG.txt in training. Otherwise a line is written when
+        // the state, the move mask or the dummy's input changes (the frames a decision shows up
+        // on), with how many identical frames it skipped.
+        const bool changed = !m_traceLogged || action != m_traceLastAction
+            || f2264 != m_traceLastMask || input != m_traceLastInput;
+        if (Settings::settingsIni.enableInDevelopmentFeatures || changed) {
+            LOG(1, "[UP][TRACE] f=%d %s at=%d pbPos=%d in=0x%03X f2264=%08X f25C=%08X f260=%08X f225C=%08X f516C=%d f24974=%08X (+%d same)\n",
+                currentFrame, action.c_str(), actionTime, pbPos, input,
+                f2264, word(0x25C), word(0x260), word(0x225C), static_cast<int>(word(0x516C)), word(0x24974),
+                m_traceSkipped);
+            m_traceLogged = true;
+            m_traceLastAction = action;
+            m_traceLastMask = f2264;
+            m_traceLastInput = input;
+            m_traceSkipped = 0;
+        }
+        else {
+            ++m_traceSkipped;
+        }
         if (m_traceFramesLeft > 0) { --m_traceFramesLeft; }
+    }
+    else if (m_traceLogged) {
+        // The trace ended: the next window starts with a full line.
+        if (m_traceSkipped > 0) {
+            LOG(1, "[UP][TRACE] f=%d trace closed (+%d same)\n", currentFrame, m_traceSkipped);
+        }
+        m_traceLogged = false;
+        m_traceSkipped = 0;
     }
 
     // Countdowns. The guard handlers (FUN_005BF1D0, the *GuardLoop states) re-enable the
@@ -4427,7 +4488,7 @@ bool UnlimitedPlaybackManager::ShouldTriggerWakeup() {
         return false;
     }
 
-    const int lead = (std::max)(0, -m_triggers[Trigger_Wakeup].delayFrames);
+    const int lead = TriggerLead(Trigger_Wakeup);
     const TriggerFrameEvents& ev = m_triggerEvents[Trigger_Wakeup];
     bool cond;
     if (ev.framesToActionable >= 0) {
@@ -4479,8 +4540,13 @@ bool UnlimitedPlaybackManager::ShouldTriggerGap() {
     // after it. Only possible because blockstun is a countdown, i.e. the gap is knowable in
     // advance - which is why a negative delay means nothing on the other triggers.
     const std::string currentAction = p2->currentAction;
-    const int lead = (std::max)(0, -m_triggers[Trigger_Gap].delayFrames);
-    const bool cond = (p2->blockstun == 1 + lead && currentAction.find("Guard") != std::string::npos);
+    // Caught on the frame blockstun reaches 1 + lead, or on its first frame if it starts
+    // below that: a lead set by one action that wants to be very early must not stop the
+    // trigger from firing at all on a short blockstun (StartResolvedAction then waits only
+    // what is left).
+    const int lead = TriggerLead(Trigger_Gap);
+    const bool cond = (p2->blockstun >= 1 && p2->blockstun <= 1 + lead
+        && currentAction.find("Guard") != std::string::npos);
 
     const bool edge = (cond && !m_prevGapCondition);
     m_prevGapCondition = cond;
@@ -4623,8 +4689,9 @@ bool UnlimitedPlaybackManager::ShouldTriggerOnHitRecovery() {
         }
     }
     const bool teching = currentAction.find("CmnActUkemi") != std::string::npos;
-    const int lead = (std::max)(0, -m_triggers[Trigger_OnHitRecovery].delayFrames);
-    const bool cond = !knockedDown && !teching && p2->hitstun == 1 + lead;
+    // As the gap: caught at 1 + lead, or on hitstun's first frame if it is shorter.
+    const int lead = TriggerLead(Trigger_OnHitRecovery);
+    const bool cond = !knockedDown && !teching && p2->hitstun >= 1 && p2->hitstun <= 1 + lead;
 
     const bool edge = (cond && !m_prevOnHitRecoveryCondition);
     m_prevOnHitRecoveryCondition = cond;
@@ -4650,7 +4717,7 @@ bool UnlimitedPlaybackManager::ShouldTriggerThrowTech() {
     // fires once per tech.
     const std::string currentAction = dummy->currentAction;
     const TimedState* ts = FindTimedState(currentAction);
-    const int lead = (std::max)(0, -m_triggers[Trigger_ThrowTech].delayFrames);
+    const int lead = TriggerLead(Trigger_ThrowTech);
     bool cond = false;
     if (ts && ts->trigger == Trigger_ThrowTech) {
         const TriggerFrameEvents& ev = m_triggerEvents[Trigger_ThrowTech];

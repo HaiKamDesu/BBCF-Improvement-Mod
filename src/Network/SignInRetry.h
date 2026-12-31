@@ -18,7 +18,7 @@
 // is set as soon as the failure is seen, as vanilla does, so nothing can upload while the
 // question is up; the profile sync clears it on a real download.
 //
-// The text comes from the mod's localization: a hook on the game's localize lookup
+// The text comes from the mod's localization through ModGameText (src/Game/ModGameText.h), a hook on the game's localize lookup
 // (Localize_Helper 0x006B2070) answers the mod's own message keys.
 namespace SignInRetry
 {

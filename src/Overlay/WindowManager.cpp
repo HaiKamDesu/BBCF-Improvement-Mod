@@ -3,7 +3,12 @@
 #include "Game/ReplayAi/BotNotes.h"
 #include "Game/ReplayAi/ReplaySim.h"
 #include "WindowManager.h"
+#include "OverlayProfile.h"
+#include "Core/Automation.h"
+#include "Core/dllmain.h"
 #include "Overlay/TestUi.h"
+#include "Overlay/OffscreenImage.h"
+#include "Window/ReplayAiWindow.h"
 #include "Game/ReplayAi/BotBuilder.h"
 #include "Core/LaaStress.h"
 #include "Core/TestProbes.h"
@@ -33,16 +38,19 @@
 #include "Window/UnlimitedPlaybackWindow.h"
 #include "Window/WinePopupWindow.h"
 
+#include "Audio/GameMute.h"
 #include "Game/EntityDiagnostics.h"
 #include "Game/OnlineInputDelay.h"
 #include "Game/TasManager.h"
 #include "Game/ReplayPauseHud.h"
 #include "Game/DesyncChecksumFix.h"
 #include "Game/ReplayFiles/ReplayLinks.h"
+#include "Core/FileImport.h"
 #include "Overlay/Window/ReplayDBPopupWindow.h"
 #include "Overlay/Window/MusicSharePopupWindow.h"
 #include "Overlay/Window/SetupWizardWindow.h"
 #include "Overlay/Window/DisplayConfirm.h"
+#include "Overlay/Window/PartyLeavePrompt.h"
 #include "Overlay/Window/ProfileRollbackPrompt.h"
 #include "Network/ResultUpload.h"
 #include "Overlay/Window/InterfaceSettingsPage.h"
@@ -71,6 +79,7 @@
 #include "Core/WineCheck.h"
 #include "Core/utils.h"
 #include "Web/update_check.h"
+#include "Web/UploadQueue.h"
 #include "Audio/MusicManager.h"
 #include "Audio/BgmReplacementManager.h"
 #include "Updater/UpdateCoordinator.h"
@@ -389,7 +398,7 @@ static void LogOverlayInputState(int openWindows)
 	static char s_warnedModal[128] = { 0 };
 	// The website-replay question (ReplayLinks) holds the clicks and the keyboard on purpose,
 	// centred on screen until it is answered: not a stuck modal, so neither warning is written.
-	const bool deliberate = modal != nullptr && modalOnScreen && ReplayLinks::PromptOpen();
+	const bool deliberate = modal != nullptr && modalOnScreen && (ReplayLinks::PromptOpen() || FileImport::PromptOpen());
 	if (modal == nullptr || deliberate)
 	{
 		s_modalSinceMs = 0;
@@ -521,6 +530,10 @@ WindowManager& WindowManager::GetInstance()
 	return *m_instance;
 }
 
+// Set when Initialize gave up waiting for the init thread; Render then starts the overlay once
+// that thread is done.
+static bool s_overlayStartPutOff = false;
+
 bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 {
 	if (m_initialized)
@@ -539,6 +552,31 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 	{
 		LOG(2, "Direct3DDevice9 not found!\n");
 		return false;
+	}
+
+	// The title hook can get here before the init thread has built what the windows read: on
+	// 2026-12-28 the BGM replacement check took 16 s off a cold disk (168 replacements), BootInto
+	// had the game at the title screen 10 s after launch, and PaletteEditorWindow's constructor
+	// read palettes through a still-null PaletteManager (AV reading 0x34). Skipping the logos by
+	// hand gets there nearly as fast. So wait for that state; the game is at a still title screen
+	// meanwhile. If it never comes, do not build the overlay on half a mod: return, and Render
+	// starts it on the first frame after the init thread is done (or a title/menu hook calls this
+	// again first) - without waiting a second time.
+	{
+		const ULONGLONG waitStart = GetTickCount64();
+		if (!WaitForModCoreInit(0))
+		{
+			LOG(0, "[Init] Overlay start is waiting for the init thread (settings, language, palettes)\n");
+			if (s_overlayStartPutOff || !WaitForModCoreInit(60000))
+			{
+				s_overlayStartPutOff = true;
+				LOG(0, "[Init] Init thread still not done after %llu ms; overlay start put off\n",
+					GetTickCount64() - waitStart);
+				return false;
+			}
+			LOG(0, "[Init] Init thread done after waiting %llu ms; starting the overlay\n",
+				GetTickCount64() - waitStart);
+		}
 	}
 
 	ImGui::CreateContext();
@@ -575,6 +613,7 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 	// After the ImGui DX9 backend, which is what proves the device is usable.
 	Branding::Initialize(device);
 	PaletteThumbnails::Initialize(device);
+	OffscreenImage::Initialize(device);
 	SteamAvatars::Initialize(device);
 
 	m_pLogger = g_imGuiLogger;
@@ -650,6 +689,25 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 	ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(mplusMedium_compressed_data, mplusMedium_compressed_size,
 		unicodeFontSize, &config);
 
+	// The font of the pictures the mod saves (OffscreenImage: the Ghost Bot card): DroidSans with
+	// M+ merged in for Japanese, the same whatever the menu size, so a card looks the same on
+	// every PC. M+ is the overlay's own copy, shared (not decompressed a second time: it is
+	// megabytes in a 32-bit process); the atlas is dynamic, so nothing is baked until a card asks.
+	{
+		const ImFontConfig& mplus = ImGui::GetIO().Fonts->Sources.back();
+		void* const mplusData = mplus.FontData;
+		const int mplusSize = mplus.FontDataSize;
+		ImFont* cardFont = ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(DroidSans_compressed_data, DroidSans_compressed_size, 20.0f);
+		if (cardFont && mplusData && mplusSize > 0)
+		{
+			ImFontConfig shared;
+			shared.MergeMode = true;
+			shared.FontDataOwnedByAtlas = false;
+			ImGui::GetIO().Fonts->AddFontFromMemoryTTF(mplusData, mplusSize, 25.0f, &shared);
+		}
+		OffscreenImage::SetFont(cardFont);
+	}
+
 
 	//ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(DroidSans_compressed_data, DroidSans_compressed_size, 20);
 	// Set up toggle buttons
@@ -688,7 +746,8 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 	srand(time(NULL));
 
 	StartAsyncUpdateCheck();
-	//StartAsyncReplayUpload();
+	// Replays kept while the database server was down: sent again from a worker thread.
+	UploadQueue::Start();
 
 	// The start-up questions. A new player (none answered yet) gets them all in the setup
 	// wizard; anyone else gets a popup for each one still open, one at a time, in the order of
@@ -813,8 +872,18 @@ void WindowManager::Render()
 {
 	if (!m_initialized)
 	{
+		// A start put off at the title (the init thread was over 60 s late) used to wait for the
+		// next title/menu hook, which never comes while the player stays on the main menu - and
+		// BootInto puts them there. Start it on the first frame the init thread is done instead.
+		if (s_overlayStartPutOff && WaitForModCoreInit(0))
+		{
+			s_overlayStartPutOff = false;
+			LOG(0, "[Init] Init thread done after the overlay start was put off; starting the overlay\n");
+			Initialize(g_gameProc.hWndGameWindow, g_interfaces.pD3D9ExWrapper);
+		}
 		return;
 	}
+	OverlayProfile::Frame profile;
 
 	if (!g_interfaces.pSteamApiHelper)
 	{
@@ -844,16 +913,21 @@ void WindowManager::Render()
 	// The "return to Character Select?" confirm dialog's message id only exists in the
 	// render-phase UI buffer, so the Jukebox has to sample it from here.
 	GetMusicManager().PollDialogRenderPhase();
+	OverlayProfile::Mark("PollDialogRenderPhase");
 	GetMusicManager().NoteScene();
+	OverlayProfile::Mark("NoteScene");
 	GetBgmReplacements().Update();
+	OverlayProfile::Mark("BgmReplacements");
 	// Every frame on every screen (the game-frame hook does not run in menus): playlists ->
 	// replacements and the rotation.
 	JukeboxLibrary::Update();
+	OverlayProfile::Mark("JukeboxLibrary (rest)");
 
 	// Sampled here rather than from the hitbox overlay so the entity catalogue is produced whether
 	// or not that window happens to be open.
 	if (!BotBuilder::Busy())
 		EntityDiagnostics::Update();
+		OverlayProfile::Mark("EntityDiagnostics");
 
 	// One line whenever the game changes mode or state. Cheap - two integer compares per frame -
 	// and it gives anything reading the log a precise sync point, so an automated run can wait for
@@ -906,9 +980,11 @@ void WindowManager::Render()
 		// out a full heartbeat before it can know the last press landed, and at two seconds
 		// that window was long enough to fire a second and third press - which confirmed
 		// straight past the menu the script was trying to stop on. The rate only matters while
-		// something is driving the game; 7200 lines an hour is well within what the log takes.
+		// something is driving the game, so without automation (every player's game) it is
+		// every 30 s: 7200 lines an hour was a few percent of everyone's DEBUG.txt for nothing.
+		const unsigned long long beatMs = Automation::Enabled() ? 500 : 30000;
 		if (mode != s_mode || state != s_state || playback != s_playback
-			|| s_roundLive != s_prevRoundLive || now - s_lastBeat > 500)
+			|| s_roundLive != s_prevRoundLive || now - s_lastBeat > beatMs)
 		{
 			LOG(1, "[State] gameMode=%d gameState=%d playback=%d round=%s\n",
 				mode, state, playback, s_roundLive ? "live" : "intro");
@@ -951,6 +1027,7 @@ void WindowManager::Render()
 		DesyncChecksumFix::SetEnabled(DesyncChecksumFix::BothSidesHaveFix());
 	}
 
+	OverlayProfile::Mark("state block");
 	if (g_interfaces.pSteamApiHelper->IsSteamOverlayActive())
 	{
 		return;
@@ -965,6 +1042,7 @@ void WindowManager::Render()
 	LOG(7, "WindowManager::Render\n");
 
 	HandleButtons();
+	OverlayProfile::Mark("HandleButtons");
 
 	// Overlay self-A/B (OverlayAbTestSeconds): drop the entire ImGui pass for
 	// this frame. Hotkeys above still run, so the mod stays usable; only the
@@ -1038,6 +1116,7 @@ void WindowManager::Render()
 	TestUi::BeforeNewFrame();
 	ImGui::NewFrame();
 	Seasonal::NewFrame();
+	OverlayProfile::Mark("NewFrame");
 
 	// Each window answers for itself, rather than a skip list of the ones known not to want
 	// a mouse. The overlays that only draw in specific game states answer no while they are
@@ -1064,13 +1143,16 @@ void WindowManager::Render()
 
 
 	DrawAllWindows();
+	OverlayProfile::Mark("DrawAllWindows (rest)");
 	MainMenu::DrawFreezeToast();   // "paused by the mod, press C to unpause" while the freeze holds
+	MainMenu::DrawMuteToast();     // "game muted by the mod, press Ctrl+F12 to unmute" while muted
 #ifdef BBCF_DEV_TOOLS
 	HatEditorWindow::Tick();         // autosave, test commands
 	HatEditorWindow::DrawInGame();   // "Show hat in game": the hats on the fighters
 	ColourSlotArt::DrawTestPreview(); // "ui.colours <character> [slot]": the colour-slot pictures
 #endif
 	BotNotes::Draw();   // Ctrl+C in a bot fight writes a note into its fight log
+	OverlayProfile::Mark("HatEditor..BotNotes");
 
 	// Hotkey-triggered save/load runs here, in the same frame phase the buttons that used to
 	// be its only trigger ran in. See ScrWindow::RunPendingSaveStateRequests.
@@ -1084,6 +1166,7 @@ void WindowManager::Render()
 	DrawRankedProgressOverlayStandalone();
 	DrawNetworkSquareColorProgressStandalone();
 	DrawConnectionIconsStandalone(m_windowContainer->GetWindow(WindowType_Main)->IsOpen());
+	OverlayProfile::Mark("ConnectionIcons");
 	DrawUnlimitedPlaybackLoopSetupIndicatorStandalone();
 	RebellionIII::DrawOverGamePanel();   // the Strive panel over the game's own, while III is shown
 	DrawSaveStateSetupDelayStandalone();
@@ -1093,11 +1176,14 @@ void WindowManager::Render()
 	Updater::UpdateCoordinator::GetInstance().DrawSkippedLink();
 
 	ReplayLinks::DrawPrompt();   // a replay link from the website asking what to do (over everything)
+	FileImport::DrawPrompt();    // files dropped on the window: import them?
 	DisplayConfirm::Draw();      // after a display-settings restart: keep them, or they go back
+	PartyLeavePrompt::Draw();    // leaving someone's listening party (Next, Stop, a CD just for me)?
 	ProfileRollbackPrompt::Draw(); // the network profile came back wiped or rolled back: restore or keep
 	ResultUpload::DrawQuitPrompt(); // closing while a match result is still being saved
 	Seasonal::DrawGreeting();    // Dec 25 / Jan 1: a one-time greeting (popup on menus, notification elsewhere)
 	g_notificationBar->DrawNotifications();
+	OverlayProfile::Mark("Notifications");
 
 	// While a Ghost Bot build plays replays the game flashes through them at high speed: the
 	// screen behind the build window is darkened (flashing is rough for people with epilepsy,
@@ -1106,7 +1192,10 @@ void WindowManager::Render()
 	if (buildPlaysReplays)
 		ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, IM_COL32(0, 0, 0, 235));
 
+	ReplayAiWindow::BotCardFrame();     // (its dev commands)
+	OffscreenImage::BuildPending();   // a picture being saved (the Ghost Bot card): built inside the frame
 	ImGui::Render();
+	OverlayProfile::Mark("ImGui::Render");
 	// During a Replay AI build only its window is shown: the game is just a tool playing
 	// replays at high speed then. Everything was updated and laid out as always; the other
 	// windows' draw lists are dropped from what gets rendered.
@@ -1130,6 +1219,8 @@ void WindowManager::Render()
 	g_overlayLastRenderTick = GetTickCount();
 	LogOverlayInputState(openWindowCount);
 	ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+	OverlayProfile::Mark("RenderDrawData");
+	OffscreenImage::RenderPending();   // after the overlay's render, which uploaded the glyphs it uses
 	TestUi::AfterOverlay(g_interfaces.pD3D9ExWrapper);
 }
 
@@ -1160,7 +1251,7 @@ void WindowManager::HandleButtons()
 #endif
 		// (the bot-fight note box too: the Enter that saves a note used to pause the game)
 		LocalInput::Manager::Get().SetGameInputMuted((database && database->IsOpen()) || hatEditorOpen || BotBuilder::Busy() || BotNotes::IsOpen() ||
-			ReplayLinks::PromptOpen() || DisplayConfirm::PromptOpen() || ProfileRollbackPrompt::PromptOpen() || ResultUpload::QuitPromptOpen() ||
+			ReplayLinks::PromptOpen() || FileImport::PromptOpen() || DisplayConfirm::PromptOpen() || PartyLeavePrompt::MutesGame() || ProfileRollbackPrompt::PromptOpen() || ResultUpload::QuitPromptOpen() ||
 			StagePickerOpen() || LobbyAvatarMaker::PickerOpen());   // their Esc closes them, and must not back out of the game's menus
 	}
 	LocalInput::Manager::Get().Tick(false);
@@ -1252,7 +1343,15 @@ void WindowManager::HandleButtons()
 
 	if (HotkeyManager::WasPressed(HotkeyManager::Hotkey_JukeboxNextTrack))
 	{
-		GetMusicManager().PlayNextTrack();
+		PartyLeavePrompt::NextHotkey();   // in someone's listening party: asks before leaving it
+	}
+
+	// Every sound the game makes, off / on (Audio/GameMute.h). Audio only: the Windows mixer
+	// mute of this process; the game itself runs exactly the same.
+	GameMute::Tick();
+	if (HotkeyManager::WasPressed(HotkeyManager::Hotkey_MuteGame))
+	{
+		GameMute::Toggle();
 	}
 
 	// Ensures freeze always engages immediately when requested, rather than waiting
@@ -1298,5 +1397,6 @@ void WindowManager::DrawAllWindows() const
 			continue;
 		}
 		window.second->Update();
+		OverlayProfile::Mark("window", static_cast<int>(window.first));
 	}
 }

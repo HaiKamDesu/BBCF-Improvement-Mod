@@ -39,6 +39,7 @@ enum WindowType_
         WindowType_JukeboxToast,
         WindowType_MusicSharePopup,
         WindowType_SetupWizard,
+        WindowType_BugReport,
 #ifdef BBCF_DEV_TOOLS
         WindowType_HatEditor,   // developer builds only (Window/HatEditor)
 #endif

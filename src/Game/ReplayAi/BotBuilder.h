@@ -76,7 +76,10 @@ namespace BotBuilder
 	// A worker copy joins the build another copy started (BotFarm).
 	bool StartFarmWorker(std::string& whyNot);
 	// Dev: plays an evaluation plan (BotEval) through the same replay queue instead of building.
-	bool StartEval(const std::wstring& planPath, std::string& whyNot);
+	// resume: a test the build steps play (BotPipeline), which goes on where it stopped when the game crashed or was
+	// closed in it (BotEval::PrepareResume); playedBefore: how many of its replays were played then (-1 = it starts
+	// clean). Without it, the plan plays from its first replay, as always.
+	bool StartEval(const std::wstring& planPath, std::string& whyNot, bool resume = false, int* playedBefore = nullptr);
 
 	enum Stage
 	{

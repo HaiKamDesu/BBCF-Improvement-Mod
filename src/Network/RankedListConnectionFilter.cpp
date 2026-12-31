@@ -1,5 +1,8 @@
 #include "RankedListConnectionFilter.h"
 
+#include "LobbyFixes.h"
+#include "StuckRoomRules.h"
+
 #include "Core/Localization.h"
 #include "Core/Settings.h"
 #include "Core/interfaces.h"
@@ -19,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 
 namespace
@@ -1855,9 +1859,22 @@ void RankedListConnectionFilter::PollGameListAndApplyOrder()
 			{
 				hide = true;
 				reason = HiddenReason::Requirement;
-				LOG(1, "[RankedListFilter] requirement hide: %llu rttFilter=%d areaFilter=%d sessionFlag=0x%X needs digit %d, ours %d\n",
-					static_cast<unsigned long long>(row.steamId), static_cast<int>(row.rttFilter),
-					static_cast<int>(row.areaFilter), static_cast<unsigned>(row.sessionFlag), requiredDigit, delayDigit);
+				// Once per room and verdict: this runs on every list poll (2.5 times a second), and
+				// repeating the same rooms' line was a third of a busy online session's DEBUG.txt.
+				static std::map<unsigned long long, unsigned> s_loggedHide;
+				const unsigned verdict = static_cast<unsigned>(row.sessionFlag) ^ (static_cast<unsigned>(row.rttFilter & 0xFF) << 16) ^
+					(static_cast<unsigned>(row.areaFilter & 0xF) << 24) ^ (static_cast<unsigned>(requiredDigit & 0xF) << 28) ^
+					(static_cast<unsigned>(delayDigit & 0xF) << 20);
+				if (s_loggedHide.size() > 1024)
+					s_loggedHide.clear();
+				auto logged = s_loggedHide.find(row.steamId);
+				if (logged == s_loggedHide.end() || logged->second != verdict)
+				{
+					s_loggedHide[row.steamId] = verdict;
+					LOG(1, "[RankedListFilter] requirement hide: %llu rttFilter=%d areaFilter=%d sessionFlag=0x%X needs digit %d, ours %d\n",
+						static_cast<unsigned long long>(row.steamId), static_cast<int>(row.rttFilter),
+						static_cast<int>(row.areaFilter), static_cast<unsigned>(row.sessionFlag), requiredDigit, delayDigit);
+				}
 			}
 		}
 		// NOTE: an earlier build refused to live-hide the row under the
@@ -3861,15 +3878,51 @@ void RankedListConnectionFilter::InspectRoomAfterJoin()
 	}
 	m_roomInspectedLobbyId = m_pendingLobbyId;
 
-	// Second gate behind OnJoinLobbyAttempt's: the room itself must be a ranked
-	// room. In a player room a joiner landing past the match pair is just a
-	// spectator - flagging it (2026-09-30, Karren) also closed the P2P session
-	// with the host we were still sitting with, and the room rendered empty.
-	RoomType roomType = RoomType_Ranked;
-	if (!g_interfaces.pRoomManager->TryGetRoomType(&roomType) || roomType != RoomType_Ranked)
+	// The decision lives in StuckRoom::ClassifyJoinedRoom (tested against logged rooms by
+	// tools/stuckroom). It only judges joins on the ranked menu task: in a player room a joiner
+	// landing past the match pair is just a spectator (2026-09-30, Karren). On the ranked menu a
+	// room of another type is the same stale room as a slot past the pair: the host's table still
+	// holds a room they were in (2026-12-28, Torterror: an FFA room, us at slot 5).
+	StuckRoom::RoomView view{};
 	{
-		LOG(1, "[RankedListFilter] room after join is not ranked (type 0x%02X) - stale-room check skipped\n",
-			static_cast<unsigned int>(roomType));
+		RoomType roomType = RoomType_Ranked;
+		view.readable = g_interfaces.pRoomManager->TryGetRoomType(&roomType);
+		view.type = static_cast<uint8_t>(roomType);
+		view.status = StuckRoom::kRoomStatusFunctional;   // PollPendingConnectionConfirmation checked IsRoomFunctional
+		for (uint16_t i = 0; i < MAX_PLAYERS_IN_ROOM && i < 8; ++i)
+		{
+			const RoomMemberEntry* const e = g_interfaces.pRoomManager->GetRoomMemberEntryByIndex(i);
+			if (e != nullptr)
+			{
+				view.members[i] = StuckRoom::Member{ e->steamId, e->seatFlags, e->matchPlayerIndex };
+			}
+		}
+		// Our own entry is matched by pointer below; make sure the view finds it by id too.
+		bool found = false;
+		for (const StuckRoom::Member& m : view.members)
+		{
+			found = found || (m.steamId == me->steamId);
+		}
+		if (!found)
+		{
+			view.members[7] = StuckRoom::Member{ me->steamId, me->seatFlags, me->matchPlayerIndex };
+		}
+	}
+	int32_t task = -1;
+	{
+		const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetBbcfBaseAdress());
+		const int32_t* const taskPtr = moduleBase != 0
+			? reinterpret_cast<const int32_t*>(moduleBase + kRankedNetworkStructRva) : nullptr;
+		if (taskPtr != nullptr && !IsBadReadPtr(taskPtr, sizeof(int32_t)))
+		{
+			task = *taskPtr;
+		}
+	}
+	const StuckRoom::JoinVerdict verdict = StuckRoom::ClassifyJoinedRoom(view, me->steamId, static_cast<uint32_t>(task));
+	if (verdict == StuckRoom::JoinVerdict::NotJudged)
+	{
+		LOG(1, "[RankedListFilter] room after join is not on the ranked menu (task %d, type 0x%02X) - stale-room check skipped\n",
+			task, static_cast<unsigned int>(view.type));
 		return;
 	}
 
@@ -3880,28 +3933,33 @@ void RankedListConnectionFilter::InspectRoomAfterJoin()
 	int othersInPair = 0;
 	DumpRoomSlots("room after join", me, sinceJoinMs, &occupied, &othersInPair);
 
-	// The signature: we are not in the match pair.
-	if (me->matchPlayerIndex < 2)
+	if (verdict != StuckRoom::JoinVerdict::StaleNotInPair && verdict != StuckRoom::JoinVerdict::StaleWrongType)
 	{
 		return;
 	}
 
 	char reason[160];
-	sprintf_s(reason, "stale room: our slot matchPlayer=%u matchId=%u, %d occupied, %d other(s) already in the pair",
-		me->matchPlayerIndex, me->matchId, occupied, othersInPair);
+	if (verdict == StuckRoom::JoinVerdict::StaleWrongType)
+	{
+		sprintf_s(reason, "stale room: a room of type 0x%02X instead of ranked, our slot matchPlayer=%u, %d occupied",
+			static_cast<unsigned int>(view.type), me->matchPlayerIndex, occupied);
+	}
+	else
+	{
+		sprintf_s(reason, "stale room: our slot matchPlayer=%u matchId=%u, %d occupied, %d other(s) already in the pair",
+			me->matchPlayerIndex, me->matchId, occupied, othersInPair);
+	}
 	LOG(1, "[RankedListFilter] !!! %s (lobby=%llu owner=%llu, +%llums after join)\n",
 		reason, static_cast<unsigned long long>(m_pendingLobbyId),
 		static_cast<unsigned long long>(m_pendingConnectionTarget), sinceJoinMs);
 
 	const uint64_t lobbyId = m_pendingLobbyId;
 	const uint64_t owner = m_pendingConnectionTarget;
-	const bool autoLeave = Settings::settingsIni.rankedStaleRoomAutoLeave &&
-		g_interfaces.pSteamMatchmakingWrapper != nullptr;
+	const bool autoLeave = Settings::settingsIni.rankedStaleRoomAutoLeave;
 	MarkLobbyBroken(lobbyId, owner, reason);
-	// We are still in the host's room until the player cancels (or the auto
-	// leave below runs); closing the P2P session here would cut the room's
-	// traffic out from under the game while it is still on screen.
-	MarkUnreachable(owner, reason, autoLeave);
+	// We are still in the host's room until the game's cancel runs; closing the P2P session
+	// here would cut the room's traffic out from under the game while it is still on screen.
+	MarkUnreachable(owner, reason, false);
 	if (g_notificationBar != nullptr)
 	{
 		g_notificationBar->AddNotification(autoLeave
@@ -3910,13 +3968,15 @@ void RankedListConnectionFilter::InspectRoomAfterJoin()
 	}
 	if (autoLeave)
 	{
-		// Clear the pending state first so the wrapper's OnLeaveLobby does not
-		// mark the same failure a second time with a generic reason.
+		// Clear the pending state first so OnLeaveLobby does not mark the same failure a second
+		// time with a generic reason. The leave itself is the game's own cancel from the popup
+		// (LobbyFixes::LeaveRankedRoom), so the host gets our leave message like after a manual
+		// cancel, and it only runs before any match.
 		m_pendingLobbyId = 0;
 		m_pendingConnectionTarget = 0;
 		m_pendingJoinTickMs = 0;
 		LOG(1, "[RankedListFilter] auto-leaving stale lobby %llu\n", static_cast<unsigned long long>(lobbyId));
-		g_interfaces.pSteamMatchmakingWrapper->LeaveLobby(CSteamID(lobbyId));
+		LobbyFixes::LeaveRankedRoom(lobbyId, reason);
 	}
 }
 

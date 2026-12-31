@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "../Core/FileAssociations.h"
 #include "../Core/FirewallMirror.h"
 #include "../Core/LaaExeFlag.h"
 
@@ -283,14 +284,26 @@ namespace
 		ParseIni(oldText, oldValues);
 		std::vector<IniLine> newLines = ParseIni(newText, newValues);
 
+		// Built as lines so a key the new default adds can go INTO the section it belongs to.
+		// This used to append "\n[Section]\nkey=value" at the end of the file for every new key:
+		// the profile API reads only the first [Settings] section, so each of those keys was
+		// dead on arrival, and long-lived installs collected ~20 repeated headers that way.
 		std::set<std::string> emitted;
-		std::string output;
+		std::vector<std::string> out;
+		std::vector<std::string> outSection; // section of each line ("" before the first header)
+		std::string section;
 		for (size_t i = 0; i < currentLines.size(); ++i)
 		{
 			IniLine line = currentLines[i];
+			// The split on '\n' leaves one empty piece after a final newline; it is not a line.
+			if (i + 1 == currentLines.size() && line.raw.empty())
+				break;
 			if (!line.keyValue)
 			{
-				output += line.raw + "\n";
+				if (!line.section.empty())
+					section = line.section;
+				out.push_back(line.raw);
+				outSection.push_back(section);
 				continue;
 			}
 			const std::string id = KeyId(line.section, line.key);
@@ -299,24 +312,54 @@ namespace
 			std::map<std::string, std::string>::const_iterator oldIt = oldValues.find(id);
 			if (newIt != newValues.end() && oldIt != oldValues.end() && line.value == oldIt->second)
 				line.value = newIt->second;
-			output += line.key + "=" + line.value + "\n";
+			out.push_back(line.key + "=" + line.value);
+			outSection.push_back(section);
 		}
 
-		std::string lastSection;
 		for (size_t i = 0; i < newLines.size(); ++i)
 		{
 			const IniLine& line = newLines[i];
-			if (!line.section.empty() && !line.keyValue && line.raw.find('[') != std::string::npos)
-				lastSection = line.section;
 			if (!line.keyValue)
 				continue;
 			const std::string id = KeyId(line.section, line.key);
 			if (emitted.find(id) != emitted.end())
 				continue;
-			output += "\n[" + line.section + "]\n";
-			output += line.key + "=" + line.value + "\n";
 			emitted.insert(id);
+
+			// After the last non-blank line of the FIRST section with this name.
+			size_t first = out.size();
+			for (size_t j = 0; j < out.size(); ++j)
+			{
+				if (outSection[j] == line.section) { first = j; break; }
+			}
+			if (first == out.size())
+			{
+				// No such section yet: start it once; later keys of it land under this header.
+				if (!out.empty() && !Trim(out.back()).empty())
+				{
+					out.push_back("");
+					outSection.push_back(section);
+				}
+				out.push_back("[" + line.section + "]");
+				outSection.push_back(line.section);
+				out.push_back(line.key + "=" + line.value);
+				outSection.push_back(line.section);
+				continue;
+			}
+			size_t at = first + 1;
+			for (size_t j = first + 1; j < out.size() && outSection[j] == line.section; ++j)
+			{
+				// Stop at the next header even if it repeats this section's name.
+				if (!Trim(out[j]).empty() && Trim(out[j])[0] == '[') break;
+				if (!Trim(out[j]).empty()) at = j + 1;
+			}
+			out.insert(out.begin() + at, line.key + "=" + line.value);
+			outSection.insert(outSection.begin() + at, line.section);
 		}
+
+		std::string output;
+		for (size_t i = 0; i < out.size(); ++i)
+			output += out[i] + "\n";
 
 		return WriteText(currentPath, output);
 	}
@@ -649,6 +692,9 @@ namespace
 			RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\bbcfim");
 			Log(h, "Removed the bbcfim:// replay links");
 		}
+		// The mod's file types (double-click on a palette, a Ghost Bot...): the same reason.
+		if (const int removed = FileAssociations::Unregister())
+			Log(h, "Removed the file types (%d key(s)/value(s))", removed);
 
 		UninstallStats stats;
 		const std::wstring mod = Combine(installRoot, L"BBCF_IM");
@@ -681,6 +727,7 @@ namespace
 				DeleteTree(h, Combine(mod, folder), stats);
 			DeleteOne(h, Combine(mod, L"BBCFIM_Link.exe"), stats);   // the replay-link program
 			DeleteOne(h, Combine(mod, L"link_request.txt"), stats);
+			DeleteTree(h, Combine(mod, L"Imports"), stats);   // opened files waiting for the game (copies)
 			for (const wchar_t* pattern : { L"DEBUG*.txt", L"*.log", L"DCodeBlobFail_*.bin", L"*.tmp", L"*.bak-before-*",
 				L"bbsave_backup_before_rollback_*.dat", L"HookAddrCache.bin", L"PaletteCache.bin",
 				L"Laa*.txt" })   // 4 GB mode's markers (LaaExe.cpp)
@@ -842,6 +889,157 @@ namespace
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// --import <file>: a mod file double-clicked in Explorer (or "Open with"). The mod registers its
+// file types to BBCF_IM\BBCFIM_Link.exe (FileAssociations.h). The file is checked against that
+// table (its type and a size cap), copied into BBCF_IM\Imports\pending (a copy: a file opened
+// from inside a zip or a browser's downloads can be gone a moment later), and the game is woken
+// (Local\BBCFIM_FileImport) or started through Steam. The mod lists what arrived and asks
+// before importing anything (FileImport.cpp). No window.
+namespace
+{
+	// The game's exe path of a process, or "".
+	std::wstring ProcessPath(DWORD pid)
+	{
+		HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+		if (!p)
+			return L"";
+		wchar_t path[MAX_PATH] = {};
+		DWORD size = MAX_PATH;
+		const bool ok = QueryFullProcessImageNameW(p, 0, path, &size) != 0;
+		CloseHandle(p);
+		return ok ? path : L"";
+	}
+
+	bool InFolder(const std::wstring& path, const std::wstring& root)
+	{
+		return path.size() > root.size() && _wcsnicmp(path.c_str(), root.c_str(), root.size()) == 0 &&
+			(path[root.size()] == L'\\' || path[root.size()] == L'/');
+	}
+
+	bool IsGameRunningIn(const std::wstring& root)
+	{
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snap == INVALID_HANDLE_VALUE)
+			return false;
+		PROCESSENTRY32W e = { sizeof(e) };
+		bool found = false;
+		for (BOOL ok = Process32FirstW(snap, &e); ok && !found; ok = Process32NextW(snap, &e))
+			if ((_wcsicmp(e.szExeFile, L"BBCF.exe") == 0 || _wcsicmp(e.szExeFile, L"BBCF_IM_4GB.exe") == 0) &&
+				InFolder(ProcessPath(e.th32ProcessID), root))
+				found = true;
+		CloseHandle(snap);
+		return found;
+	}
+
+	BOOL CALLBACK RaiseGameWindowIn(HWND hwnd, LPARAM rootParam)
+	{
+		DWORD owner = 0;
+		GetWindowThreadProcessId(hwnd, &owner);
+		if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER))
+			return TRUE;
+		if (!InFolder(ProcessPath(owner), *(const std::wstring*)rootParam))
+			return TRUE;
+		if (IsIconic(hwnd))
+			ShowWindow(hwnd, SW_RESTORE);
+		SetForegroundWindow(hwnd);
+		return FALSE;
+	}
+
+	int ImportFile(const std::wstring& source)
+	{
+		const FileAssociations::Type* type = FileAssociations::Find(source);
+		if (!type)
+			return 2;
+		WIN32_FILE_ATTRIBUTE_DATA attr = {};
+		if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &attr) || (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+			return 2;
+		const unsigned long long size = ((unsigned long long)attr.nFileSizeHigh << 32) | attr.nFileSizeLow;
+		if (size == 0 || size > type->maxBytes)
+			return 2;
+
+		wchar_t self[MAX_PATH] = {};
+		GetModuleFileNameW(nullptr, self, MAX_PATH);
+		std::wstring folder = self;
+		folder = folder.substr(0, folder.find_last_of(L"\\/"));
+		const std::wstring imports = folder + L"\\Imports", pending = imports + L"\\pending";
+		CreateDirectoryW(imports.c_str(), nullptr);
+		CreateDirectoryW(pending.c_str(), nullptr);
+
+		// pending\<time>-<pid>\<name>: unique when twenty files are opened at once, in the order they
+		// came, and the file keeps its own name (a palette is named after its file). The name keeps
+		// only what is safe in a file name.
+		std::wstring name = source.substr(source.find_last_of(L"\\/") + 1);
+		for (wchar_t& c : name)
+			if (c < 32 || wcschr(L"<>:\"/\\|?*", c))
+				c = L'_';
+		if (name.size() > 120)
+			name = name.substr(name.size() - 120);
+		FILETIME now;
+		GetSystemTimeAsFileTime(&now);
+		wchar_t prefix[64] = {};
+		swprintf_s(prefix, L"%016llx-%lu", ((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime, GetCurrentProcessId());
+		const std::wstring box = pending + L"\\" + prefix;
+		if (!CreateDirectoryW(box.c_str(), nullptr))
+			return 3;
+		const std::wstring dest = box + L"\\" + name, part = dest + L".part";
+		if (!CopyFileW(source.c_str(), part.c_str(), FALSE))
+		{
+			RemoveDirectoryW(box.c_str());
+			return 3;
+		}
+		SetFileAttributesW(part.c_str(), FILE_ATTRIBUTE_NORMAL);   // a read-only source stays deletable here
+		if (!MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING))
+		{
+			DeleteFileW(part.c_str());
+			RemoveDirectoryW(box.c_str());
+			return 3;
+		}
+
+		// Only this install's game counts (another copy of the game may be running: a second
+		// install, a test copy). BBCF_NOFOCUS=1 (tests): the file is left, nothing raised or started.
+		const std::wstring root = folder.substr(0, folder.find_last_of(L"\\/"));
+		wchar_t nofocus[4] = {};
+		const bool quiet = GetEnvironmentVariableW(L"BBCF_NOFOCUS", nofocus, 4) > 0 && nofocus[0] == L'1';
+		if (IsGameRunningIn(root))
+		{
+			if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\BBCFIM_FileImport"))
+			{
+				SetEvent(ev);
+				CloseHandle(ev);
+			}
+			if (!quiet)
+				EnumWindows(RaiseGameWindowIn, (LPARAM)&root);
+			return 0;
+		}
+		if (quiet)
+			return 0;
+		// Twenty files opened at once start the game once: the first copy launches it, the rest see
+		// the marker (younger than a minute) and only leave their file.
+		const std::wstring marker = pending + L"\\.launching";
+		WIN32_FILE_ATTRIBUTE_DATA m = {};
+		if (GetFileAttributesExW(marker.c_str(), GetFileExInfoStandard, &m))
+		{
+			const unsigned long long t = ((unsigned long long)m.ftLastWriteTime.dwHighDateTime << 32) | m.ftLastWriteTime.dwLowDateTime;
+			const unsigned long long n = ((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime;
+			if (n > t && n - t < 60ull * 10000000ull)
+				return 0;
+		}
+		HANDLE f = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+		if (f != INVALID_HANDLE_VALUE)
+			CloseHandle(f);
+		// Test copies of the game (outside Steam's install) start their own exe, as Relaunch does.
+		wchar_t direct[4] = {};
+		if (GetEnvironmentVariableW(L"BBCF_IM_RELAUNCH_DIRECT", direct, 4) > 0 && direct[0] == L'1')
+		{
+			ShellExecuteW(nullptr, L"open", (root + L"\\BBCF.exe").c_str(), nullptr, root.c_str(), SW_SHOWNORMAL);
+		}
+		else
+			ShellExecuteW(nullptr, L"open", L"steam://rungameid/586140", nullptr, nullptr, SW_SHOWNORMAL);
+		return 0;
+	}
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
 	int argc = 0;
@@ -852,6 +1050,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 			const std::wstring url = argv[i + 1];
 			LocalFree(argv);
 			return OpenLink(url);
+		}
+		else if (std::wstring(argv[i]) == L"--import")
+		{
+			const std::wstring file = argv[i + 1];
+			LocalFree(argv);
+			return ImportFile(file);
 		}
 	std::wstring handoffPath;
 	DWORD relaunchAfter = 0;

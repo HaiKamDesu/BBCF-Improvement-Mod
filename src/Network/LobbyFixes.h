@@ -35,6 +35,14 @@ namespace LobbyFixes
 	// "failed to connect".
 	void OnJoinFailed(uint32_t enterResponse);
 
+	// Leave the ranked room in `lobby` from its "match found" popup through the game's own
+	// cancel (task 4 state 0x2E -> 0x30), as soon as the popup is open with no dialog up and
+	// before any match; given up after 10 s. Works with LobbyFixes=0 too.
+	void LeaveRankedRoom(uint64_t lobby, const char* why);
+
+	// Developer builds: a test copy isolated with "stuckroom.isolate 1" joins nobody.
+	bool DevBlocksJoin();
+
 	// Once per frame on the main thread, after Steam's callbacks have run.
 	void Tick();
 }

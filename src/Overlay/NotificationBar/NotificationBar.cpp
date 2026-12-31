@@ -16,7 +16,7 @@ void NotificationBar::DrawNotifications()
 	// Test copies only: "notify <text>" puts a notice up even with notifications turned off,
 	// so the bar can be looked at without waiting for something to announce.
 	static bool s_devCommands = false;
-	if (!s_devCommands && TestLink::Active())
+	if (!s_devCommands && TestLink::TestCopy())
 	{
 		s_devCommands = true;
 		TestLink::RegisterCommand("notify", [this](const std::string& text) {

@@ -101,17 +101,27 @@ void StartAsyncUpdateCheck()
 
 
 
-void StartAsyncReplayUpload() {
+bool ReplayUploadAllowed(std::string& consent)
+{
 	// Only on a yes (1): -1 is "not chosen yet", which must never upload (it passed the old !value check).
 	if (Settings::settingsIni.uploadReplayData <= 0 || g_modVals.uploadReplayDataVeto) {
-		return;
+		return false;
 	}
 	// A Ghost Bot match saved by RecordBotMatches is half a bot's inputs: kept locally (offline testing), never uploaded
 	// (2026-12-13: the recording tests had sent such matches to the database as "Offline player" vs "Offline player").
 	if (ReplaySim::RecordingBotMatch()) {
 		LOG(1, "[Upload] skipped: a recorded Ghost Bot match is not uploaded\n");
-		return;
+		return false;
 	}
-		CloseHandle(CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)UploadReplayBinary, nullptr, 0, nullptr));
-	
+	// Saved with the replay if the server is down and it has to wait (UploadQueue).
+	consent = "UploadReplayData=1; no opponent veto; not a Ghost Bot recording";
+	return true;
 }
+
+void StartAsyncReplayUpload() {
+	std::string consent;
+	if (!ReplayUploadAllowed(consent))
+		return;
+	CloseHandle(CreateThread(nullptr, 0, UploadReplayBinary, new std::string(consent), 0, nullptr));
+}
+

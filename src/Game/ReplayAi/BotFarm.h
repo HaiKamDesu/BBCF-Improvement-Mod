@@ -83,7 +83,7 @@ namespace BotFarm
 	// The build's request fields that decide each replay's side (BotBuilder::Request
 	// fromList, sourceSteam): a worker records the same side the main copy would. Without
 	// them a bot recorded again (a list of sides) had every worker look for the key's own
-	// player in each replay: Kisshin+'s group bot lost 1,491 of 1,500 (2026-11-22).
+	// player in each replay: Kishin+'s group bot lost 1,491 of 1,500 (2026-11-22).
 	void SetSource(bool fromList, uint64_t sourceSteam);
 	bool FromList();
 	uint64_t SourceSteam();
@@ -110,6 +110,15 @@ namespace BotFarm
 	// the keys of other copies to them.
 	void SetBattleKey(int key);
 	void Report(int index);   // the replay was dealt with (recorded, rejected or skipped)
+	// A build: a copy about to write a replay into the bot takes one of the request's places first
+	// and writes it only if it got one, so the copies together never write more than asked. The
+	// main copy stops the build on the copies' counters, and a copy counts a replay only once it
+	// is packed and written (100 ms and more): every copy that reached a replay's end while the
+	// others brought the count to the goal wrote one more (10 asked -> 11 or 14, 9.0.1).
+	// ReleaseRecord gives the place back when nothing was written. RecordsLeft: places not taken.
+	bool ReserveRecord();
+	void ReleaseRecord();
+	int RecordsLeft();
 	void Heartbeat(const Counters& mine);
 	StopReason Stopped();
 	Totals GetTotals();

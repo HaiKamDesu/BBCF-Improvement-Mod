@@ -148,3 +148,8 @@ float BakedGainDb(float requestedDb, float roomDb);
 // entry is dropped when its file changed size or time. Thread-safe (converters run on workers).
 void RememberBakeRoom(const std::string& sourcePath, float roomDb);
 bool FindBakeRoom(const std::string& sourcePath, float& roomDb);
+// Without waiting (for a scan on the game thread): `known` false when the answer is not at hand
+// (the file not read yet, the entry not checked against its source this session, or another
+// thread holding the table); SettleBakeRoom (on a worker) makes it so.
+bool FindBakeRoomNoWait(const std::string& sourcePath, float& roomDb, bool& known);
+void SettleBakeRoom(const std::string& sourcePath);

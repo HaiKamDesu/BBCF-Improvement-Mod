@@ -2,6 +2,10 @@
 
 #include "MainMenuNav.h"
 
+#include <string>
+
+class ScrWindow;
+
 namespace MainMenu
 {
 	void DrawGamePage(const PageContext& ctx);
@@ -19,4 +23,11 @@ namespace MainMenu
 	void TickFreezeAndStepHotkeys();
 	// The "paused by the mod, press <key> to unpause" toast under the round timer.
 	void DrawFreezeToast();
+	// "Game muted by the mod, press <key> to unmute" while the mute hotkey has the game muted.
+	void DrawMuteToast();
+
+	// A training file dropped or opened from outside (FileImport): the current setup is saved to
+	// `backupPath` first (the same export as the Training page's), then the file replaces it.
+	// `message` says what happened, for a notification.
+	bool ImportTrainingFileWithBackup(ScrWindow* scr, const std::string& path, const std::string& backupPath, std::string& message);
 }

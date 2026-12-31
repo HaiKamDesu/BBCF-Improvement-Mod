@@ -20,6 +20,8 @@ PlayerExtendedData player2;
 // 9.0.1 only "both idle on the same frame" ended an exchange, so a dummy-action trigger that
 // acts the frame its blockstun ends (panopticon 12-23: Platinum 236C after Susanoo 5B) never
 // let one end and the readout kept the previous exchange's number forever.
+// Frames in which time stood for either one (frozen by the other's superflash, or hitstop on
+// both) are not counted; see the end of the function.
 // A player who is free and is hit again, or starts something new while the other is still in
 // stun, reopens the exchange (what "both busy again" did before). One that uses its advantage
 // (presses a button while the other is still recovering) keeps it.
@@ -71,6 +73,17 @@ void getFrameAdvantage(const PlayerExtendedData& player1, const PlayerExtendedDa
         LOG(1, "[FrameAdv] exchange ended: P1 %+d (P1 free %s, P2 free %s)\n", s.timer, kHow[how1], kHow[how2]);
         return;
     }
+    // Only frames in which time passed for both players count. A player held by the other's
+    // superflash (Overdrive, a Distortion) is frozen while the other one's animation plays
+    // on, and frames where neither moves (hitstop shared by both) are no one's either. Once
+    // a reversal made one of them free, counting those frames against the one still
+    // recovering turned an Overdrive out of blockstun into +74 (bananaken 12-25: +84).
+    // Hitstop of the busy player alone still counts: a projectile's hitstop on the defender
+    // is time the attacker can use.
+    const bool timeStood = player1.isHeldByFreeze() || player2.isHeldByFreeze()
+        || (!player1.advancedThisFrame() && !player2.advancedThisFrame());
+    if (timeStood)
+        return;
     if (!s.p1Free) s.timer -= 1;
     if (!s.p2Free) s.timer += 1;
 }

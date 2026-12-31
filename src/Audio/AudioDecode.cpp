@@ -1,4 +1,5 @@
 #include "AudioDecode.h"
+#include "Core/Localization.h"
 #include "Core/logger.h"
 #include "Audio/PacFile.h"
 
@@ -96,7 +97,7 @@ std::string FilterPattern()
 
 std::string FilterDescription()
 {
-    return "Audio files (" + FilterPattern() + ")";
+    return L("Audio files") + " (" + FilterPattern() + ")";
 }
 
 // ============================================================================

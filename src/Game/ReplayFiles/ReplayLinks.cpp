@@ -370,7 +370,7 @@ namespace
 	void RegisterDevCommands()
 	{
 		static bool s_commands = false;
-		if (s_commands || !TestLink::Active())
+		if (s_commands || !TestLink::TestCopy())
 			return;
 		s_commands = true;
 		TestLink::RegisterCommand("rs.replaylink", [](const std::string& args) {
@@ -429,7 +429,12 @@ void Tick()
 		return;
 	if (!g_registerStarted.exchange(true))
 	{
-		std::thread(Register).detach();
+		// A test copy of the game (TestLink) leaves the PC's bbcfim:// alone: registering it
+		// pointed every link click at the test copy until the real game started again.
+		if (!TestLink::TestCopy())
+			std::thread(Register).detach();
+		else
+			LOG(1, "[ReplayLinks] test copy: bbcfim:// not registered\n");
 		std::thread(WaitForLinks).detach();
 	}
 
@@ -548,7 +553,7 @@ void DrawPrompt()
 	// and Esc, but nothing showed (2026-12-16).
 	if (!ImGui::IsPopupOpen(ImGui::GetID(id), ImGuiPopupFlags_AnyPopupLevel))
 		ImGui::OpenPopup(id);
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.25f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.25f);
 	const float em = LabUi::Em();
 	const float width = 440.0f * em;
 	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -623,7 +628,7 @@ void DrawPrompt()
 			{
 				// the same WIN tag as the replay database's rows
 				const char* win = "WIN";
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 				const ImVec2 ws = ImGui::CalcTextSize(win);
 				const float padX = 5.0f * em, padY = 2.0f * em;
 				const float wx = right ? ix - gap - (std::max)(ns.x, ss.x) - ws.x - padX * 2 - gap : tx + (std::max)(ns.x, ss.x) + gap;
@@ -634,7 +639,7 @@ void DrawPrompt()
 			}
 		}
 		// VS in a small disc, as in the replay database's rows
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 		const char* vs = "VS";
 		const ImVec2 vsz = ImGui::CalcTextSize(vs);
 		const ImVec2 c(o.x + w * 0.5f, o.y + rowH * 0.5f);

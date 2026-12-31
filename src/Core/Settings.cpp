@@ -7,6 +7,7 @@
 #include "Core/interfaces.h"
 #include "Game/ReplayAi/BotFarm.h"
 #include "D3D9EXWrapper/ScreenScaling.h"
+#include "IniDuplicateRepair.h"
 
 #include <atlstr.h>
 #include <ctime>
@@ -147,6 +148,91 @@ void WriteEmbeddedConfigFiles()
 }
 }
 
+
+namespace
+{
+// Repeated [Settings] headers (an old updater appended "\n[Settings]\nKey=value" for every key
+// a release added): the profile API reads only the first section, so every key under a later
+// header was dead and a hand edit there did nothing. Fold them into the first one, once, before
+// anything reads the file. Nothing the mod reads changes value: a key the first section has
+// keeps that value; a key only found further down moves up only when it holds the default it
+// was being read as, otherwise it stays behind a '#'.
+void RepairDuplicateSettingsSections(const std::wstring& iniPath)
+{
+        if (BotFarm::IsWorker())
+                return; // workers share the player's file; the player's own copy repairs it
+
+        std::string text;
+        {
+                std::ifstream in(iniPath, std::ios::binary);
+                if (!in)
+                        return;
+                text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        if (text.empty() || text.size() > 4 * 1024 * 1024)
+                return;
+        // A BOM'd or UTF-16 file: leave it to the profile API's own rules rather than guess them.
+        if ((unsigned char)text[0] == 0xEF || (unsigned char)text[0] == 0xFF || (unsigned char)text[0] == 0xFE)
+                return;
+
+        struct KeyDefault { const char* key; char type; const char* def; };
+        std::vector<KeyDefault> kKeys;
+#define SETTING(_type, _var, _inistring, _defaultval) \
+        kKeys.push_back({ _inistring, (strcmp(#_type, "bool") == 0 ? 'b' : strcmp(#_type, "int") == 0 ? 'i' : strcmp(#_type, "float") == 0 ? 'f' : 's'), _defaultval })
+#include "settings.def"
+#undef SETTING
+        const IniDuplicateRepair::Result r = IniDuplicateRepair::MergeDuplicateSections(text, "Settings",
+                [&kKeys](const std::string& key) {
+                        IniDuplicateRepair::KeyInfo info;
+                        for (const auto& k : kKeys)
+                        {
+                                if (_stricmp(k.key, key.c_str()) != 0) continue;
+                                info.known = true;
+                                info.type = k.type;
+                                info.defaultValue = k.def;
+                                // Read differently when absent than when present (see loadSettingsFile).
+                                info.absenceMeaningful = _stricmp(k.key, "GenerateDebugLogs") == 0 ||
+                                        _stricmp(k.key, "FrameDataShowAdvantage") == 0;
+                                break;
+                        }
+                        return info;
+                });
+        if (!r.changed)
+                return;
+
+        SYSTEMTIME now = {};
+        GetLocalTime(&now);
+        wchar_t stamp[32] = {};
+        swprintf_s(stamp, L"%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
+        std::wstring backup = iniPath + L".bak-" + stamp;
+        if (GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+                swprintf_s(stamp, L"-%02u%02u%02u", now.wHour, now.wMinute, now.wSecond);
+                backup += stamp;
+        }
+        if (!CopyFileW(iniPath.c_str(), backup.c_str(), TRUE))
+        {
+                ForceLog("[Init][Settings] duplicate [Settings] headers found but the backup failed (err=%lu); file left as is\n", GetLastError());
+                return;
+        }
+
+        const std::wstring tmp = iniPath + L".tmp";
+        const DWORD writeError = WriteTextFile(tmp, r.text);
+        if (writeError != ERROR_SUCCESS ||
+                !MoveFileExW(tmp.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+                ForceLog("[Init][Settings] duplicate [Settings] repair could not be written (err=%lu); file left as is\n",
+                        writeError != ERROR_SUCCESS ? writeError : GetLastError());
+                DeleteFileW(tmp.c_str());
+                return;
+        }
+        ForceLog("[Init][Settings] folded %d repeated [Settings] header(s) into the first: %d key(s) moved up, "
+                "%d kept as comments, %d unread duplicate(s) dropped; backup '%s'\n",
+                r.duplicateHeaders, r.promoted, r.commentedOut, r.droppedDuplicates, NarrowForLog(backup).c_str());
+        for (const std::string& note : r.notes)
+                ForceLog("[Init][Settings]   %s\n", note.c_str());
+}
+}
 
 bool Settings::WaitUntilLoaded(DWORD timeoutMs, const char* waiter)
 {
@@ -328,6 +414,8 @@ bool Settings::loadSettingsFile()
 	// install where nothing was wrong.
 	ForceLog("[Init][Settings] resolved path='%s'\n", NarrowForLog(iniPathWide).c_str());
 
+	RepairDuplicateSettingsSections(iniPathWide);
+
         if (GetFileAttributes(strINIPath) == 0xFFFFFFFF)
         {
                 ForceLog("[Init][Settings] settings.ini missing, using defaults\n");
@@ -378,6 +466,25 @@ bool Settings::loadSettingsFile()
         if (debugLoggingSettingMissing)
         {
                 settingsIni.generateDebugLogs = true;
+        }
+
+        // 9.1: debug logs on for everyone, once (see DebugLogsTurnedOnOnce in settings.def). After
+        // this the player's choice is the setting again: turning it off sticks. A fresh install got
+        // its settings.ini from the template just above, so the file exists here in every normal
+        // case; with no file the values stay in memory and the next save writes them.
+        if (!settingsIni.debugLogsTurnedOnOnce)
+        {
+                const bool wasOn = settingsIni.generateDebugLogs;
+                settingsIni.generateDebugLogs = true;
+                settingsIni.debugLogsTurnedOnOnce = true;
+                const bool haveFile = GetFileAttributes(strINIPath) != INVALID_FILE_ATTRIBUTES;
+                if (haveFile)
+                {
+                        changeSetting("GenerateDebugLogs", "1");
+                        changeSetting("DebugLogsTurnedOnOnce", "1");
+                }
+                ForceLog("[Init][Settings] debug logs turned on once for 9.1 (were %s)%s\n",
+                        wasOn ? "on" : "off", haveFile ? "" : "; no settings.ini to write it to");
         }
 
         // Frame data (9.0.1): advantage used to be a column of the frame history bar, on by

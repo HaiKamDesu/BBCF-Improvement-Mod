@@ -1,0 +1,6 @@
+LZMA encoder and decoder from the LZMA SDK 26.06 by Igor Pavlov (https://www.7-zip.org/sdk.html,
+https://github.com/ip7z/7zip tag 26.06, directory C/). Public domain, as stated at the top of
+every file. Unmodified. Compiled with Z7_ST (single-threaded, no LzFindMt/Threads code).
+Used by Core/BugReportPack.cpp (crash_report.dmp -> crash_report.dmp.lzma, encoder only) and
+Game/ReplayAi/BotPackageFormat.cpp (.bbcfbot files, both ways; LzmaDec.c/.h added 2026-12-29,
+from the same tag as the encoder).

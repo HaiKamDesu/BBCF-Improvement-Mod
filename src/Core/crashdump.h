@@ -10,6 +10,10 @@
 // Custom exception handler to generate memory dump upon crash
 LONG WINAPI UnhandledExFilter(PEXCEPTION_POINTERS ExPtr);
 void InstallCrashHandlers();
+// 4 GB game only: reserves 16 MB at the top of the address space for dbghelp, released when a
+// crash bundle is written, so an out-of-address-space crash still gets its dump. Call from
+// DllMain before HighMemoryReserve::OnProcessAttach holds the rest of the upper half.
+void ReserveCrashDumpHeadroom();
 void WriteCrashBundle(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDialog = true);
 
 // For fatal conditions that never raise a dispatchable exception, so there is no
@@ -24,6 +28,12 @@ void WriteCrashBundleForCurrentContext(const char* reason, DWORD pseudoException
 // on the calling thread (type, throwing module, stack) plus an address-space summary, then
 // writes a bundle and shows the crash dialog. Never throws.
 void ReportCxxExceptionSwallowedByGame(const char* where);
+
+// The process's address space in one line ("address space: N MB committed, N MB reserved, N MB free,
+// largest free block N MB"), for logs that track memory over a long run.
+void DescribeAddressSpaceForLog(char* out, size_t size);
+// Every heap of the process holding 16 MB or more of address space: in use, committed, reserved.
+void DescribeHeapsForLog(char* out, size_t size);
 
 
 // Last resort for a crash handler that HANGS rather than faults.

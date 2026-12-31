@@ -262,6 +262,7 @@ HRESULT APIENTRY Direct3D9ExWrapper::CreateDeviceEx(UINT Adapter, D3DDEVTYPE Dev
 		Settings::applySettingsIni(pPresentationParameters);
 		logD3DPParams(pPresentationParameters, false);
 		Direct3DDevice9ExWrapper *ret = new Direct3DDevice9ExWrapper(ppReturnedDeviceInterface, pPresentationParameters, this);
+		ret->m_nullDevice = nullDevice;
 	}
 	else
 	{

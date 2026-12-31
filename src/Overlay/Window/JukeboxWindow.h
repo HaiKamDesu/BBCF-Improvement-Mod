@@ -56,7 +56,6 @@ private:
 	// Play, or, in someone else's listening party, ask first (just for me / request it).
 	void PlayOrAsk(const std::string& key);
 	void PlayPlaylistOrAsk(int index);
-	void DrawAskModal();
 
 	static bool s_pickMode;
 	char m_search[128] = {};
@@ -90,9 +89,6 @@ private:
 	std::vector<std::string> m_orderNow, m_lastOrder;   // the shelf's CDs in the order shown
 	std::string m_notPickable;         // pick mode: a CD character select cannot play
 	bool m_openNotPickable = false;
-	std::string m_askKey;              // the CD the "who picks the music" question is about
-	int m_askPlaylist = -1;            // ...or the playlist
-	bool m_openAsk = false;
 	std::string m_pendingTarget;       // a game song dropped in the empty replacement row, waiting for its CD
 
 	// A playlist's right-click menu and its modals (2026-12-18).

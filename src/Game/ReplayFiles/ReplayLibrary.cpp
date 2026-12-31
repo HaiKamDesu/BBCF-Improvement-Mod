@@ -405,7 +405,10 @@ namespace
 				shown = it->second;
 			else
 			{
-				const ULONGLONG gap = ReplayDb::HasV2() ? kMinPageGapMs : kMinSearchGapMs;
+				// V2State, never HasV2: this runs on the render thread (holding g_mutex), and HasV2
+				// asks the server when it does not know yet - a slow or unreachable one froze
+				// the game for its whole timeout (2.1 s, 12-25). The worker asks.
+				const ULONGLONG gap = ReplayDb::V2State() == 1 ? kMinPageGapMs : kMinSearchGapMs;
 				if (GetTickCount64() - g_lastSearchMs < gap && g_lastSearchMs)
 				{
 					whyNot = "wait a few seconds between searches";
@@ -668,6 +671,26 @@ void RefreshBotReplayCache(uint64_t steamId, int character)
 		return;
 	std::vector<BotReplay> replays;
 	BuildTrainingCache(steamId, character, cachePath, size, written, replays);
+}
+
+bool SearchAgain(std::string& whyNot)
+{
+	DbQuery query;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		if (!g_lastSearchMs)
+			return true;   // nothing was searched yet: nothing to redo
+		if (g_searching)
+		{
+			whyNot = "a search is already running";
+			return false;
+		}
+		query = g_lastQuery;
+		// what is kept came from the other server (or is an error): ask again, at once
+		g_cache.clear();
+		g_lastSearchMs = 0;
+	}
+	return StartSearch(query, 0, whyNot);
 }
 
 bool SearchPage(int page, std::string& whyNot)

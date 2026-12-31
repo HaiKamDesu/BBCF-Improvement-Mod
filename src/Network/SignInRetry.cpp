@@ -5,6 +5,7 @@
 #include "Core/logger.h"
 #include "Core/utils.h"
 #include "Game/GhidraDefs.h"
+#include "Game/ModGameText.h"
 #include "Hooks/HookManager.h"
 
 #include <Windows.h>
@@ -23,14 +24,6 @@ namespace
 	constexpr uintptr_t kNetworkEntryCallRva = 0xA70E4;
 	const uint8_t kNetworkEntryCall[] = { 0x8B, 0xCE, 0xE8, 0xA5, 0x8B, 0x00, 0x00 };
 	constexpr uintptr_t kNetworkEntryTaskRva = 0xAFC90;
-
-	// Localize_Helper (0x006B2070), thiscall(table, const char* key, int* outIndex), ret 8:
-	// binary search of the loaded text ids, returns the text (UTF-16) or 0. Starts
-	// push ebp / mov ebp,esp / sub esp,0Ch / push ebx / push esi / mov esi,ecx; the first
-	// 6 bytes are replaced. No branch in the exe lands inside them (3 callers, all `call`).
-	constexpr uintptr_t kLocalizeLookupRva = 0x2B2070;
-	const uint8_t kLocalizeLookupHead[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x53, 0x56, 0x8B, 0xF1 };
-	constexpr int kLocalizeLookupPatchSize = 6;
 
 	// ---- Game functions ----
 	constexpr uintptr_t kPollLoginRva = 0x6A390;        // Uei_PollLogin: -100 pending, 0 ok, 100 failed, 0x6E not registered
@@ -87,12 +80,6 @@ namespace
 		Text_Count
 	};
 	const char* const kTextKeys[Text_Count] = { "BBCFIM_SignInFailed", "BBCFIM_SignInRetry", "BBCFIM_SignInContinue" };
-	constexpr char kTextKeyPrefix[] = "BBCFIM_";
-	constexpr size_t kTextCapacity = 512;
-	// Never freed or moved: text elements keep the pointer for as long as they are shown.
-	wchar_t g_texts[Text_Count][kTextCapacity] = {};
-
-	DWORD g_lookupJmpBack = 0;
 	bool g_installed = false;
 	int g_failures = 0;
 	int g_testFailuresDone = 0;
@@ -124,95 +111,6 @@ namespace
 		return !IsBadReadPtr(at, size) && memcmp(at, expected, size) == 0;
 	}
 
-	// The English game font has no accented letters (an o with an acute accent draws as a
-	// stray icon, checked in-game), so they are written without the accent; anything else outside ASCII is dropped.
-	wchar_t FoldForGameFont(wchar_t c)
-	{
-		if (c < 0x80)
-		{
-			return c;
-		}
-		// Latin-1 accented letters, then the same letters without the accent.
-		static const wchar_t kFrom[] = L"\x00C0\x00C1\x00C2\x00C3\x00C4\x00C5\x00E0\x00E1\x00E2\x00E3\x00E4\x00E5\x00C8\x00C9\x00CA\x00CB\x00E8\x00E9\x00EA\x00EB\x00CC\x00CD\x00CE\x00CF\x00EC\x00ED\x00EE\x00EF\x00D2\x00D3\x00D4\x00D5\x00D6\x00F2\x00F3\x00F4\x00F5\x00F6\x00D9\x00DA\x00DB\x00DC\x00F9\x00FA\x00FB\x00FC\x00D1\x00F1\x00C7\x00E7\x00DD\x00FD\x00FF";
-		static const wchar_t kTo[] = L"AAAAAAaaaaaaEEEEeeeeIIIIiiiiOOOOOoooooUUUUuuuuNnCcYyy";
-		for (size_t i = 0; kFrom[i] != 0; ++i)
-		{
-			if (kFrom[i] == c)
-			{
-				return kTo[i];
-			}
-		}
-		return 0;
-	}
-
-	void SetText(ModText which, const std::string& utf8)
-	{
-		wchar_t wide[kTextCapacity] = {};
-		if (MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, wide, static_cast<int>(kTextCapacity)) <= 0)
-		{
-			// Too long for the buffer: keep what fits.
-			MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(kTextCapacity / 2), wide, static_cast<int>(kTextCapacity - 1));
-			wide[kTextCapacity - 1] = 0;
-		}
-		wchar_t* const out = g_texts[which];
-		size_t length = 0;
-		for (size_t i = 0; wide[i] != 0 && length + 1 < kTextCapacity; ++i)
-		{
-			const wchar_t c = FoldForGameFont(wide[i]);
-			if (c != 0)
-			{
-				out[length++] = c;
-			}
-		}
-		out[length] = 0;
-	}
-
-	// ---- Localize lookup hook ----
-
-	const wchar_t* __cdecl LookupModText(const char* key)
-	{
-		if (key == nullptr || strncmp(key, kTextKeyPrefix, sizeof(kTextKeyPrefix) - 1) != 0)
-		{
-			return nullptr;
-		}
-		for (int i = 0; i < Text_Count; ++i)
-		{
-			if (strcmp(key, kTextKeys[i]) == 0)
-			{
-				return g_texts[i][0] != 0 ? g_texts[i] : nullptr;
-			}
-		}
-		return nullptr;
-	}
-
-	// Entered by the game's `call` with ecx = table, [esp+4] = key, [esp+8] = outIndex.
-	// Answers the mod's ids itself (ret 8, as the function does); anything else runs the
-	// game's lookup from the replaced prologue on.
-	void __declspec(naked) LocalizeLookupHook()
-	{
-		__asm
-		{
-			push ecx
-			push dword ptr [esp + 8]
-			call LookupModText
-			add esp, 4
-			pop ecx
-			test eax, eax
-			jz game_lookup
-			mov edx, dword ptr [esp + 8]
-			test edx, edx
-			jz done
-			mov dword ptr [edx], 0FFFFFFFFh
-		done:
-			ret 8
-		game_lookup:
-			push ebp
-			mov ebp, esp
-			sub esp, 0Ch
-			jmp[g_lookupJmpBack]
-		}
-	}
-
 	// ---- The question ----
 
 	void CopyKey(uint8_t* params, size_t offset, const char* key)
@@ -230,10 +128,10 @@ namespace
 	// (state 0x65, LOBBY_RegistConfirm), with the mod's text and the cursor on Retry.
 	void OpenQuestion()
 	{
-		SetText(Text_Message, L("Couldn't sign in to the profile server.") + "^n;" +
+		ModGameText::Set(kTextKeys[Text_Message], L("Couldn't sign in to the profile server.") + "^n;" +
 			L("If you continue, your match results won't be saved to the server."));
-		SetText(Text_Retry, L("Retry"));
-		SetText(Text_Continue, L("Continue without saving"));
+		ModGameText::Set(kTextKeys[Text_Retry], L("Retry"));
+		ModGameText::Set(kTextKeys[Text_Continue], L("Continue without saving"));
 
 		alignas(4) static uint8_t params[kParamsSize + 8];
 		memset(params, 0, sizeof(params));
@@ -331,17 +229,14 @@ void SignInRetry::InstallHooks()
 	{
 		return;
 	}
-	if (!BytesMatch(kNetworkEntryCallRva, kNetworkEntryCall, sizeof(kNetworkEntryCall)) ||
-		!BytesMatch(kLocalizeLookupRva, kLocalizeLookupHead, sizeof(kLocalizeLookupHead)))
+	if (!BytesMatch(kNetworkEntryCallRva, kNetworkEntryCall, sizeof(kNetworkEntryCall)))
 	{
 		LOG(1, "[SignInRetry] game code differs from the RE'd build; failed sign-ins left vanilla\n");
 		return;
 	}
 
 	// The text first: without it the question would show its raw ids.
-	g_lookupJmpBack = HookManager::SetHook("SignInRetryLocalize", static_cast<DWORD>(Base() + kLocalizeLookupRva),
-		kLocalizeLookupPatchSize, reinterpret_cast<void*>(LocalizeLookupHook));
-	if (g_lookupJmpBack == 0)
+	if (!ModGameText::Install())
 	{
 		LOG(1, "[SignInRetry] localize hook not installed; failed sign-ins left vanilla\n");
 		return;

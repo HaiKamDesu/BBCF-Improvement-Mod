@@ -9,7 +9,11 @@
 
 #include <iostream>
 #include "Core/interfaces.h"
+#include "Core/logger.h"
+#include "UploadQueue.h"
 #include <atlstr.h>
+#include <memory>
+#include <vector>
 
 #pragma comment(lib,"wininet.lib")
 
@@ -104,9 +108,26 @@ unsigned long DownloadUrlBinary(std::wstring& wUrl, void** outBuffer)
 	return returnedBytesRead;
 }
 
-//int UploadReplayBinary() { return 1; }
+std::string RunningUploadVersion()
+{
+    std::string version = MOD_VERSION;
+    if (!version.empty() && (version[0] == 'v' || version[0] == 'V'))
+        version.erase(0, 1);
+    return version;
+}
 
-int UploadReplayBinary() {
+bool IsServerDownUpload(int status)
+{
+    // No answer at all (0), a timeout (408), "slow down" (429), or a gateway / Cloudflare saying the
+    // server behind it is not there (502-504, 520-524). Any other answer is about this upload, and
+    // sending it again would get the same answer.
+    return status == 0 || status == 408 || status == 429 || status == 502 || status == 503 || status == 504
+        || (status >= 520 && status <= 524);
+}
+
+int SendReplayUpload(const unsigned char* fileData, unsigned long fileSize, const std::string& version, int* httpStatus) {
+    if (httpStatus)
+        *httpStatus = 0;   // stays 0 when no answer came back
     HINTERNET hInternet = NULL, hConnect = NULL, hRequest = NULL;
  //   const wchar_t* serverAddress = L"50.118.225.175"; // IP address
     CA2W pszwide (g_modVals.uploadReplayDataHost.c_str());
@@ -183,42 +204,22 @@ int UploadReplayBinary() {
 
     // The mod version that recorded this replay, for the database's "replays per mod version"
     // statistic. It is a header so the 64 KiB body stays byte-identical: every server reads only
-    // the body and ignores headers it does not know. This is the one upload path and it sends the
-    // replay the game has just recorded (the save hook right after the match), so the running
-    // version IS the recording version. An upload of an older file from disk must not send it.
+    // the body and ignores headers it does not know.
     // Never fails the upload: without the header the server just stores no version.
-    static const std::wstring versionHeader = []() {
-        std::string version = MOD_VERSION;
-        if (!version.empty() && (version[0] == 'v' || version[0] == 'V'))
-            version.erase(0, 1);
-        return L"X-BBCF-IM-Version: " + std::wstring(version.begin(), version.end()) + L"\r\n";
-    }();
+    // A replay sent again from the upload queue (UploadQueue) passes the version saved with it,
+    // the one that recorded it, not the running one after an update.
+    const std::wstring versionHeader = L"X-BBCF-IM-Version: " + std::wstring(version.begin(), version.end()) + L"\r\n";
     if (!HttpAddRequestHeaders(hRequest, versionHeader.c_str(), (DWORD)versionHeader.size(), HTTP_ADDREQ_FLAG_ADD)) {
         g_imGuiLogger->Log("[Upload] version header not added (%lu); uploading without it\n", GetLastError());
     }
 
-     //Get replay file data adress from memory
-    int bbcf_base_adress = (int)GetBbcfBaseAdress();
-    //char* file_data_in_mem = (char*)(bbcf_base_adress + 0x115b478);
-    char* file_data_in_mem = (char*)(bbcf_base_adress + 0x11B0348);
-    DWORD fileSize = 0x10000; //all replays without exception are 64kib
-    // Allocate memory for file data
-    LPBYTE fileData = new BYTE[fileSize];
-    // DWORD bytesRead;
-    if (! *file_data_in_mem) {
-        delete[] fileData;
-        return 1;
-    }
-   
-    memcpy(fileData, file_data_in_mem, fileSize);
     //ok
     // Step 5: Send the request
-    if (!HttpSendRequest(hRequest, NULL, 0, fileData, fileSize)) {
+    if (!HttpSendRequest(hRequest, NULL, 0, (LPVOID)fileData, fileSize)) {
         DWORD error_num = GetLastError();
         InternetCloseHandle(hRequest);
         InternetCloseHandle(hConnect);
         InternetCloseHandle(hInternet);
-        delete[] fileData;
         g_imGuiLogger->Log("[error] UploadReplayBinary failed. Failed to send request.\n\thost: '%s'\n\tendpoint: '%s'\n\tport: %d\n\ttls: %d\n\t%s\n",
             g_modVals.uploadReplayDataHost.c_str(),
             g_modVals.uploadReplayDataEndpoint.c_str(),
@@ -228,15 +229,14 @@ int UploadReplayBinary() {
         return error_num;
     }
 
-    //ok
-    delete[] fileData;
-
     // Step 6: Check what the server actually said. HttpSendRequest succeeding only means
     // WinINet got *a* response back - it says nothing about whether the server accepted
     // the upload (2xx) or rejected/errored on it (4xx/5xx), so that has to be checked explicitly.
     DWORD statusCode = 0;
     DWORD statusCodeSize = sizeof(statusCode);
     HttpQueryInfo(hRequest, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &statusCode, &statusCodeSize, NULL);
+    if (httpStatus)
+        *httpStatus = (int)statusCode;
 
     std::string responseBody;
     char responseBuffer[2048];
@@ -269,5 +269,38 @@ int UploadReplayBinary() {
         statusCode,
         responseBody.c_str());
     return 0;
+}
+
+int UploadReplayBytes(const unsigned char* data, unsigned long size, const std::string& version, const std::string& consent)
+{
+    int status = 0;
+    const int result = SendReplayUpload(data, size, version, &status);
+    if (result == 0)
+    {
+        UploadQueue::Kick();   // the server takes uploads: send anything still waiting
+        return 0;
+    }
+    if (IsServerDownUpload(status))
+        UploadQueue::Add(data, size, version, consent, status);
+    else
+        LOG(1, "[Upload] not kept for a retry: the server answered %d, which is about this upload\n", status);
+    return result;
+}
+
+DWORD WINAPI UploadReplayBinary(LPVOID param)
+{
+    // What allowed this upload (StartAsyncReplayUpload), saved with the replay if it has to wait.
+    std::unique_ptr<std::string> consent(static_cast<std::string*>(param));
+    //Get replay file data adress from memory
+    int bbcf_base_adress = (int)GetBbcfBaseAdress();
+    char* file_data_in_mem = (char*)(bbcf_base_adress + 0x11B0348);
+    const DWORD fileSize = 0x10000; //all replays without exception are 64kib
+    if (!*file_data_in_mem)
+        return 1;
+    std::vector<unsigned char> fileData(fileSize);
+    memcpy(fileData.data(), file_data_in_mem, fileSize);
+    // This sends the replay the game has just recorded (the save hook right after the match), so
+    // the running version IS the recording version.
+    return (DWORD)UploadReplayBytes(fileData.data(), fileSize, RunningUploadVersion(), consent ? *consent : std::string());
 }
 	

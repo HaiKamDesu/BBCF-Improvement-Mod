@@ -18,6 +18,7 @@ namespace
 {
 	const char kMagic[8] = { 'B', 'B', 'C', 'F', 'B', 'O', 'T', 1 };
 	constexpr uint32_t kVersion = 1;
+	// The files a version 1 package may hold (what a version 1 file is read for).
 	const wchar_t* const kFiles[] = { L"bot.ini", L"frames.bin", L"actions.txt", L"replays.txt", L"rejected.txt", L"model.bin", L"mech.bin", L"custom.ini",
 		L"scorecard.txt", L"list.txt",
 		// its route models (2026-12-05: every build makes them; an older mod reads past them)
@@ -52,12 +53,6 @@ namespace
 		}
 	};
 
-	bool WriteHashed(FILE* f, Hasher& hash, const void* data, size_t size)
-	{
-		hash.Add(data, size);
-		return fwrite(data, 1, size, f) == size;
-	}
-
 	bool ReadHashed(FILE* f, Hasher& hash, void* data, size_t size)
 	{
 		if (fread(data, 1, size, f) != size)
@@ -74,11 +69,55 @@ namespace
 		return false;
 	}
 
+	// Our own scratch folders only (<bot>.importing, <bot>.old): every file in them, then the folder.
 	void DeleteFolder(const std::wstring& folder)
 	{
-		for (const wchar_t* k : kFiles)
-			DeleteFileW((folder + L"\\" + k).c_str());
+		WIN32_FIND_DATAW fd;
+		HANDLE h = FindFirstFileW((folder + L"\\*").c_str(), &fd);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+					DeleteFileW((folder + L"\\" + fd.cFileName).c_str());
+			} while (FindNextFileW(h, &fd));
+			FindClose(h);
+		}
 		RemoveDirectoryW(folder.c_str());
+	}
+
+	std::string ErrorText(BotPackageFormat::Error e)
+	{
+		using E = BotPackageFormat::Error;
+		switch (e)
+		{
+		case E::Open: return L("the file could not be opened");
+		case E::NotBot: return L("this is not a Ghost Bot file");
+		case E::Newer: return L("this bot file was made by a newer version of the mod");
+		case E::CutShort: return L("the bot file is cut short");
+		case E::Write: return L("the bot could not be written to the mod's folder");
+		case E::NoFrames: return L("this bot has no recorded replays yet");
+		case E::Memory: return L("not enough memory to pack or unpack this bot");
+		case E::Mismatch: return L("the bot did not come out exactly as it was packed");
+		case E::Cancelled: return L("cancelled");
+		default: return L("the bot file is damaged");
+		}
+	}
+
+	// Name and Replays from a bot.ini's text.
+	void ReadIni(const std::string& ini, Info& info)
+	{
+		auto value = [&](const char* key) {
+			const std::string text = "\n" + ini;
+			const size_t at = text.find(std::string("\n") + key + "=");
+			if (at == std::string::npos)
+				return std::string();
+			const size_t start = at + strlen(key) + 2;
+			const size_t end = text.find_first_of("\r\n", start);
+			return text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+		};
+		info.name = value("Name");
+		info.replays = atoi(value("Replays").c_str());
 	}
 
 	// Reads the package. With `folder` set, the files are written there as they go by;
@@ -174,18 +213,7 @@ namespace
 				left -= chunk;
 			}
 			if (wname == L"bot.ini")
-			{
-				auto value = [&](const char* key) {
-					const size_t at = ini.find(std::string("\n") + key + "=");
-					if (at == std::string::npos)
-						return std::string();
-					const size_t start = at + strlen(key) + 2;
-					const size_t end = ini.find_first_of("\r\n", start);
-					return ini.substr(start, end == std::string::npos ? std::string::npos : end - start);
-				};
-				info.name = value("Name");
-				info.replays = atoi(value("Replays").c_str());
-			}
+				ReadIni(ini, info);
 		}
 		uint64_t stored = 0;
 		const uint64_t computed = hash.h;
@@ -198,77 +226,55 @@ namespace
 	}
 }
 
-bool Export(uint64_t steamId, int character, const std::string& path, std::string& error)
+bool Export(uint64_t steamId, int character, const std::string& path, std::string& error, BotPackageFormat::Progress* progress)
 {
 	const std::wstring folder = BotData::BotFolder(steamId, character);
 	// every replay's date in dates.tsv first: the player importing it has none of the replay files
 	BotData::FillReplayDates(folder);
-	struct Entry { std::wstring name; uint64_t size; };
-	std::vector<Entry> entries;
-	for (const wchar_t* k : kFiles)
+	BotPackageFormat::Stats stats;
+	BotPackageFormat::Error e;
+	if (!BotPackageFormat::Write(folder, steamId, character, utf8_to_utf16(path), BotPackageFormat::Options(), progress, &stats, e))
 	{
-		WIN32_FILE_ATTRIBUTE_DATA attr = {};
-		if (GetFileAttributesExW((folder + L"\\" + k).c_str(), GetFileExInfoStandard, &attr) &&
-			!(attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-			entries.push_back({ k, ((uint64_t)attr.nFileSizeHigh << 32) | attr.nFileSizeLow });
-	}
-	bool hasFrames = false;
-	for (const Entry& e : entries)
-		hasFrames |= e.name == L"frames.bin" && e.size > sizeof(BotData::SegmentHeader);
-	if (!hasFrames)
-	{
-		error = L("this bot has no recorded replays yet");
+		error = e == BotPackageFormat::Error::Open ? L("the bot's files could not be read") :
+			e == BotPackageFormat::Error::Write ? L("the file could not be written") : ErrorText(e);
+		LOG(1, "[BotPackage] export %llu_%d failed: %s\n", (unsigned long long)steamId, character, error.c_str());
 		return false;
 	}
-	const std::wstring wpath = utf8_to_utf16(path);
-	const std::wstring partial = wpath + L".part";
-	bool ok = false;
-	{
-		File out = OpenFile(partial, L"wb");
-		if (!out)
-		{
-			error = L("the file could not be written");
-			return false;
-		}
-		Hasher hash;
-		const uint32_t version = kVersion, fileCount = (uint32_t)entries.size();
-		const int32_t ch = character;
-		ok = WriteHashed(out.get(), hash, kMagic, 8) && WriteHashed(out.get(), hash, &version, 4) &&
-			WriteHashed(out.get(), hash, &steamId, 8) && WriteHashed(out.get(), hash, &ch, 4) &&
-			WriteHashed(out.get(), hash, &fileCount, 4);
-		std::vector<char> buffer(1 << 16);
-		for (size_t i = 0; ok && i < entries.size(); ++i)
-		{
-			const std::string name = utf16_to_utf8(entries[i].name);
-			const uint8_t nameLength = (uint8_t)name.size();
-			File in = OpenFile(folder + L"\\" + entries[i].name, L"rb");
-			ok = in && WriteHashed(out.get(), hash, &nameLength, 1) && WriteHashed(out.get(), hash, name.data(), nameLength) &&
-				WriteHashed(out.get(), hash, &entries[i].size, 8);
-			for (uint64_t left = entries[i].size; ok && left > 0;)
-			{
-				const size_t chunk = (size_t)(left < buffer.size() ? left : buffer.size());
-				ok = fread(buffer.data(), 1, chunk, in.get()) == chunk && WriteHashed(out.get(), hash, buffer.data(), chunk);
-				left -= chunk;
-			}
-		}
-		const uint64_t sum = hash.h;
-		ok = ok && fwrite(&sum, 1, 8, out.get()) == 8;
-	}
-	if (!ok || !MoveFileExW(partial.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING))
-	{
-		DeleteFileW(partial.c_str());
-		error = L("the file could not be written");
-		return false;
-	}
-	LOG(1, "[BotPackage] exported %llu_%d to %s\n", (unsigned long long)steamId, character, path.c_str());
+	LOG(1, "[BotPackage] exported %llu_%d to %s: %llu replays (%llu carried as they are), %.1f MB, %.1f s on %d threads "
+		"(%u MB dictionary, %.0f MB of address space free, %.0f MB given)\n", (unsigned long long)steamId, character, path.c_str(), stats.segments,
+		stats.segmentsStored, stats.packedBytes / 1048576.0, stats.seconds, stats.threads, stats.dictSize >> 20, stats.freeSpace / 1048576.0,
+		stats.budget / 1048576.0);
 	return true;
 }
 
 bool Inspect(const std::string& path, Info& info, std::string& error)
 {
 	info = Info();
-	if (!Read(path, info, nullptr, error))
+	BotPackageFormat::Error e = BotPackageFormat::Error::None;
+	const uint32_t version = BotPackageFormat::PeekVersion(utf8_to_utf16(path), e);
+	if (version == 0)
+	{
+		error = ErrorText(e);
 		return false;
+	}
+	if (version == kVersion)
+	{
+		if (!Read(path, info, nullptr, error))
+			return false;
+	}
+	else
+	{
+		BotPackageFormat::Header header;
+		std::string ini;
+		if (!BotPackageFormat::ReadHeader(utf8_to_utf16(path), header, &ini, e))
+		{
+			error = ErrorText(e);
+			return false;
+		}
+		info.steamId = header.steamId;
+		info.character = header.character;
+		ReadIni(ini, info);
+	}
 	std::wstring folder = BotData::BotFolder(info.steamId, info.character);
 	info.exists = GetFileAttributesW((folder + L"\\frames.bin").c_str()) != INVALID_FILE_ATTRIBUTES;
 	// A bot made from a replay search has a number of this PC (1000, 1001...), not a player's:
@@ -281,12 +287,14 @@ bool Inspect(const std::string& path, Info& info, std::string& error)
 	return true;
 }
 
-bool Import(const std::string& path, Info& info, std::string& error)
+bool Import(const std::string& path, Info& info, std::string& error, BotPackageFormat::Progress* progress)
 {
-	// Checked in full first, then unpacked next to the final folder and swapped in, so a bad
-	// file or a full disk never leaves half a bot (or destroys the one being replaced).
+	// Checked first, then unpacked next to the final folder (and checked file by file) and swapped
+	// in, so a bad file or a full disk never leaves half a bot (or destroys the one being replaced).
 	if (!Inspect(path, info, error))
 		return false;
+	BotPackageFormat::Error e = BotPackageFormat::Error::None;
+	const uint32_t version = BotPackageFormat::PeekVersion(utf8_to_utf16(path), e);
 	const std::wstring folder = BotData::BotFolder(info.steamId, info.character);
 	const std::wstring incoming = folder + L".importing", old = folder + L".old";
 	CreateDirectoryW(GamePathW(L"BBCF_IM\\ReplayAI").c_str(), nullptr);
@@ -297,12 +305,25 @@ bool Import(const std::string& path, Info& info, std::string& error)
 		error = L("the bot could not be written to the mod's folder");
 		return false;
 	}
-	Info unpacked;
-	if (!Read(path, unpacked, &incoming, error))
+	BotPackageFormat::Stats stats;
+	if (version == kVersion)
 	{
+		Info unpacked;
+		if (!Read(path, unpacked, &incoming, error))
+		{
+			DeleteFolder(incoming);
+			return false;
+		}
+	}
+	else if (!BotPackageFormat::Extract(utf8_to_utf16(path), incoming, BotPackageFormat::Options(), progress, &stats, e))
+	{
+		error = ErrorText(e);
+		LOG(1, "[BotPackage] import of %s failed: %s\n", path.c_str(), error.c_str());
 		DeleteFolder(incoming);
 		return false;
 	}
+	if (progress)
+		progress->stage = BotPackageFormat::Stage_Installing;
 	DeleteFolder(old);
 	const bool hadOld = MoveFileExW(folder.c_str(), old.c_str(), 0) != 0;
 	if (!MoveFileExW(incoming.c_str(), folder.c_str(), 0))
@@ -317,8 +338,10 @@ bool Import(const std::string& path, Info& info, std::string& error)
 		DeleteFolder(old);
 	if (BotData::IsList(info.steamId))   // its number on this PC (Inspect may have given it a free one)
 		WritePrivateProfileStringW(L"Bot", L"SteamId", std::to_wstring(info.steamId).c_str(), (folder + L"\\bot.ini").c_str());
-	LOG(1, "[BotPackage] imported %s (%llu_%d, %d replays) from %s\n", info.name.c_str(),
-		(unsigned long long)info.steamId, info.character, info.replays, path.c_str());
+	LOG(1, "[BotPackage] imported %s (%llu_%d, %d replays) from %s (version %u%s)\n", info.name.c_str(),
+		(unsigned long long)info.steamId, info.character, info.replays, path.c_str(), version,
+		version == kVersion ? "" : FormatText(", every file checked, %.1f s on %d threads, %.0f MB of address space free",
+			stats.seconds, stats.threads, stats.freeSpace / 1048576.0).c_str());
 	return true;
 }
 }

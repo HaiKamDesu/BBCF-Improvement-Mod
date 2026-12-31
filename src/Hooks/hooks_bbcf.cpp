@@ -21,6 +21,7 @@
 #include "Game/GlyphAtlasGuard.h"
 #include "Game/NetColourBadgeGuard.h"
 #include "Game/CaretTextGuard.h"
+#include "Game/OnlineLobbyConfirm.h"
 #include "Game/LongNameCopyGuard.h"
 #include "Game/NetplayArenaKeeper.h"
 #include "Core/TestProbes.h"
@@ -9144,7 +9145,7 @@ void __declspec(naked)GetEntityListDeleteAddr()
 DWORD GetIsHUDHiddenJmpBackAddr = 0;
 void __declspec(naked)GetIsHUDHidden()
 {
-	LOG_ASM(2, "GetIsHUDHidden\n");
+	// No LOG here: this runs every frame (215 MB of DEBUG.txt in one overnight bot build).
 
 	__asm
 	{
@@ -10068,6 +10069,7 @@ bool placeHooks_bbcf()
 	InstallGlyphAtlasGuard();
 	InstallNetColourBadgeGuard();   // a room with a colour above 8 crashed every room list showing it
 	InstallCaretTextGuard();        // a name with a 0x5E byte (U+5Exx, U+xx5E, caret) hit BB_Assert line 995 and quit
+	InstallOnlineLobbyConfirm();    // Yes/No before NETWORK > ONLINE LOBBY (a misclick there means minutes of connecting)
 	InstallLongNameCopyGuard();     // a Steam name of 32+ UTF-8 bytes fast-failed the game when a lobby peer appeared
 	InstallBgmPanelOffsetGuard();
 	TrainingDummyGuard::InstallGamePatches(); // proximity block / wake-up crouch for the training dummy

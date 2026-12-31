@@ -745,7 +745,7 @@ namespace
 	void RegisterTestCommands()
 	{
 		static bool s_done = false;
-		if (s_done || !TestLink::Active())
+		if (s_done || !TestLink::TestCopy())
 			return;
 		s_done = true;
 		// "avatar.maker <tab>": opens the picker on a part (0 character, 1 colour, 2/3 accessory).

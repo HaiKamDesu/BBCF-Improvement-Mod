@@ -68,14 +68,17 @@ public:
         // reversal's motion gets delivered before the gap so the attack lands on the first
         // actionable frame. One field rather than two, because "wait 3" and "fire 3 early"
         // are the same axis.
+        //
+        // This is the delay of every action on the trigger that does not override it with
+        // its own (DummyActionManager::Action::delayOverride). The condition is caught as
+        // early as the earliest action needs (TriggerLead) and the picked action waits out
+        // the rest; see Game/Playbacks/ActionDelay.h.
         int delayFrames = 0;
         int lastTriggeredFrame = -999999;
-        // Set when a delayed trigger is counting down; -1 when nothing is pending.
-        int pendingFireFrame = -1;
-        // An action's own delay, which starts once the trigger has fired and picked it.
-        // Held as the action's index and the dummy it was picked for, and resolved again
-        // when the wait is over: a move list can be re-parsed, a burst has to look at
-        // whether the dummy is airborne THEN, and a CF slot is read when it plays.
+        // A picked action waiting for its frame: whatever is left of its delay once the
+        // condition was caught. Held as the action's index and the dummy it was picked for,
+        // and resolved again when the wait is over: a move list can be re-parsed, a burst has
+        // to look at whether the dummy is airborne THEN, and a CF slot is read when it plays.
         int pendingActionFrame = -1;
         int pendingActionIndex = -1;
         const void* pendingActionOwner = nullptr;
@@ -129,10 +132,14 @@ public:
         // An animation instead forces one of the dummy's own script states, so it carries a
         // state rather than inputs and skips the CF slot entirely.
         scrState* animation = nullptr;
-        // The action's own delay, any source, and which action of the trigger it was - so
-        // a delayed one can be resolved again once the wait is over.
+        // Frames to wait before playing, and which action of the trigger it was - so a
+        // delayed one can be resolved again once the wait is over. Set by the caller from the
+        // action's delay; ResolveTriggerAction leaves it at 0.
         int delayFrames = 0;
         int actionIndex = -1;
+        // The caller already timed this against the first actionable frame (StartResolvedAction,
+        // ProcessPendingActionDelays), so ExecuteResolvedAction must not hold an animation again.
+        bool timingApplied = false;
         // A burst is not a script jump: the game consumes an action-override name instead,
         // which is how the old burst-on-hit toggle did it.
         bool viaActionOverride = false;
@@ -388,9 +395,9 @@ private:
     // playback. Stamps the trigger's cooldown and fired time either way.
     bool ExecuteResolvedAction(TriggerType trigger, ResolvedAction& resolved, int currentFrame);
     bool TriggerHasSomethingToPlay(TriggerType trigger);
-    // Starts anything whose delay has run out, and drops a pending fire whose trigger was
-    // disarmed or reconfigured while it was counting down.
-    void ProcessPendingTriggerDelays(int currentFrame);
+    // How many frames before the trigger's delay-0 moment its condition is caught: enough for
+    // the earliest of the actions it could pick. 0 on a trigger that cannot fire early.
+    int TriggerLead(TriggerType trigger) const;
     void ReassertPendingBurst(int currentFrame);
     void ProcessPendingActionDelays(int currentFrame);
     static void MarkActionFired(TriggerConfig& config, int actionIndex);
@@ -498,6 +505,13 @@ private:
     // Frames of [UP][TRACE] left to write after something fired, so the frames the inputs
     // land on are in the log too.
     int m_traceFramesLeft = 0;
+    // [UP][TRACE] without developer features logs on change only: the last line written and
+    // the identical frames since.
+    bool m_traceLogged = false;
+    std::string m_traceLastAction;
+    unsigned int m_traceLastMask = 0;
+    unsigned int m_traceLastInput = 0;
+    int m_traceSkipped = 0;
     // The earliest frame a move was seen to start out of a timed state, keyed
     // "<charIndex>:<state>", in that state's own actionTime. A cross-check only: every exit
     // into a move is compared with the engine rule and a MISMATCH is logged when it came out

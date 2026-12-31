@@ -289,6 +289,38 @@ bool FindBakeRoom(const std::string& sourcePath, float& roomDb) {
     return true;
 }
 
+bool FindBakeRoomNoWait(const std::string& sourcePath, float& roomDb, bool& known) {
+    known = false;
+    if (sourcePath.empty()) { known = true; return false; }
+    std::unique_lock<std::mutex> lock(g_bakeMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !g_bakeLoaded) return false;
+    auto it = g_bakeRooms.find(NormalizedSourcePath(sourcePath));
+    if (it == g_bakeRooms.end()) { known = true; return false; }
+    if (!it->second.checked) return false;
+    known = true;
+    roomDb = it->second.roomDb;
+    return true;
+}
+
+// What FindBakeRoom does the first time it meets an entry, with the file looked at outside the lock.
+void SettleBakeRoom(const std::string& sourcePath) {
+    if (sourcePath.empty()) return;
+    const std::string key = NormalizedSourcePath(sourcePath);
+    {
+        std::lock_guard<std::mutex> lock(g_bakeMutex);
+        LoadBakeRooms();
+        auto it = g_bakeRooms.find(key);
+        if (it == g_bakeRooms.end() || it->second.checked) return;
+    }
+    unsigned long long size = 0, time = 0;
+    const bool stat = StatSource(sourcePath, size, time);
+    std::lock_guard<std::mutex> lock(g_bakeMutex);
+    auto it = g_bakeRooms.find(key);
+    if (it == g_bakeRooms.end() || it->second.checked) return;
+    if (!stat || size != it->second.size || time != it->second.time) g_bakeRooms.erase(it);
+    else it->second.checked = true;
+}
+
 // ============================================================================
 // MP3 -> WMA transcoding via Windows Media Foundation
 // ============================================================================

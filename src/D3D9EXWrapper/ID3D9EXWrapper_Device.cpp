@@ -5,11 +5,13 @@
 #include "Game/ReplayAi/BotFarm.h"
 #include "Game/ReplayFiles/ReplayLibrary.h"
 #include "Game/ReplayFiles/ReplayLinks.h"
+#include "Core/FileImport.h"
 #include "ID3D9EXWrapper_Device.h"
 #include "Game/NetplayArenaKeeper.h"
 
 #include "Core/Automation.h"
 #include "Core/OfflineMode.h"
+#include "Network/NetSyncPump.h"
 #include "Game/ReplayAi/ReplaySim.h"
 #include "Game/ReplayAi/BotBuilder.h"
 #include "Game/ReplayAi/BotRuntime.h"
@@ -58,6 +60,37 @@ Direct3DDevice9ExWrapper::Direct3DDevice9ExWrapper(IDirect3DDevice9Ex** ppReturn
 }
 
 Direct3DDevice9ExWrapper::~Direct3DDevice9ExWrapper() {}
+
+namespace
+{
+	// Direct3D's null device has no driver behind it, and d3d9 reads through that missing driver
+	// when it makes a multisampled surface: d3d9.dll+0x93212 (CDriverSurface) in the
+	// CreateRenderTargetEx the game issues after its boot-time ResetEx, once it has read the
+	// player's anti-alias option (2x/4x) from the save. Every hidden Ghost Bots copy of a player
+	// with anti-aliasing on crashed there around its 95th frame, before it reached the main menu,
+	// and the visible copy built alone (Toby 2026-12-22 and 12-28). The null device draws
+	// nothing, so its surfaces are single-sampled; the game's option is left as it is.
+	void NoMultisampleOnNullDevice(bool nullDevice, D3DMULTISAMPLE_TYPE& type, DWORD& quality, const char* what)
+	{
+		if (!nullDevice || (type == D3DMULTISAMPLE_NONE && quality == 0))
+			return;
+		static int s_logged = 0;
+		if (s_logged < 4)
+		{
+			++s_logged;
+			LOG(1, "[BotFarm] null graphics device: %s asked for multisample %d (quality %lu), made single-sampled\n",
+				what, (int)type, (unsigned long)quality);
+		}
+		type = D3DMULTISAMPLE_NONE;
+		quality = 0;
+	}
+
+	void NoMultisampleOnNullDevice(bool nullDevice, D3DPRESENT_PARAMETERS* pp, const char* what)
+	{
+		if (pp)
+			NoMultisampleOnNullDevice(nullDevice, pp->MultiSampleType, pp->MultiSampleQuality, what);
+	}
+}
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::QueryInterface(const IID& riid, void** ppvObj)
 {
@@ -188,6 +221,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::Reset(D3DPRESENT_PARAMETERS* pPresent
 
 	LOG(7, "Reset\n");
 	Settings::applySettingsIni(pPresentationParameters);
+	NoMultisampleOnNullDevice(m_nullDevice, pPresentationParameters, "Reset");
 	const HRESULT hr = m_Direct3DDevice9Ex->Reset(pPresentationParameters);
 	ExitDiagnostics::OnDeviceReset("Reset", hr);
 	return hr;
@@ -306,12 +340,14 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateIndexBuffer(UINT Length, DWORD 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateRenderTarget(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, DWORD MultisampleQuality, BOOL Lockable, IDirect3DSurface9** ppSurface, HANDLE* pSharedHandle)
 {
 	LOG(1, "CreateRenderTarget\n");
+	NoMultisampleOnNullDevice(m_nullDevice, MultiSample, MultisampleQuality, "CreateRenderTarget");
 	return m_Direct3DDevice9Ex->CreateRenderTarget(Width, Height, Format, MultiSample, MultisampleQuality, Lockable, ppSurface, pSharedHandle);
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateDepthStencilSurface(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, DWORD MultisampleQuality, BOOL Discard, IDirect3DSurface9** ppSurface, HANDLE* pSharedHandle)
 {
 	LOG(7, "CreateDepthStencilSurface\n");
+	NoMultisampleOnNullDevice(m_nullDevice, MultiSample, MultisampleQuality, "CreateDepthStencilSurface");
 	return m_Direct3DDevice9Ex->CreateDepthStencilSurface(Width, Height, Format, MultiSample, MultisampleQuality, Discard, ppSurface, pSharedHandle);
 }
 
@@ -441,10 +477,12 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 	PerformanceMonitor::OnEndSceneBegin();
 	Automation::OnFrame();
 	OfflineMode::OnFrame();
+	NetSyncPump::OnFrame();         // online match start: GGPO pumped while it synchronizes
 	ReplaySim::OnFrame();
 	InstallSharedFileReadHook();
 	ReplayLibrary::Tick();
 	ReplayLinks::Tick();
+	FileImport::Tick();
 	GameDisplayOptions::Tick();      // display options applied / saved the way the game's menu does
 	BotBuilder::WorkerOnFrame();
 	BotBuilder::OnFrame();
@@ -1080,6 +1118,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateRenderTargetEx(UINT Width, UINT
 	LOG(3, "\t- Height: %u\n", Height);
 	LOG(3, "\t- Multisample: %d\n", MultiSample);
 	LOG(3, "\t- ppSurface: 0x%p\n", ppSurface);
+	NoMultisampleOnNullDevice(m_nullDevice, MultiSample, MultisampleQuality, "CreateRenderTargetEx");
 
 	if (Settings::settingsIni.viewport != 1)
 	{
@@ -1118,6 +1157,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateDepthStencilSurfaceEx(UINT Widt
 	LOG(3, "\t- Height: %u\n", Height);
 	LOG(3, "\t- Multisample: %d\n", MultiSample);
 	LOG(3, "\t- ppSurface: 0x%p\n", ppSurface);
+	NoMultisampleOnNullDevice(m_nullDevice, MultiSample, MultisampleQuality, "CreateDepthStencilSurfaceEx");
 
 	if (Settings::settingsIni.viewport != 1)
 	{
@@ -1143,6 +1183,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::ResetEx(D3DPRESENT_PARAMETERS* pPrese
 	LOG(3, "ResetEx\n");
 	logD3DPParams(pPresentationParameters, true);
 	Settings::applySettingsIni(pPresentationParameters);
+	NoMultisampleOnNullDevice(m_nullDevice, pPresentationParameters, "ResetEx");
 	logD3DPParams(pPresentationParameters, false);
 
 	WindowManager::GetInstance().InvalidateDeviceObjects();

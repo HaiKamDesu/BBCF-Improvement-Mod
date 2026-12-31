@@ -13,6 +13,10 @@ public:
 
 	UINT m_Stride;
 
+	// Direct3D's null device (a hidden Ghost Bots copy, BotFarm::Headless): every surface it
+	// makes is single-sampled (NoMultisampleOnNullDevice).
+	bool m_nullDevice = false;
+
 	// original interface
 	STDMETHOD(QueryInterface)(REFIID riid, void** ppvObj);
 	STDMETHOD_(ULONG, AddRef)();

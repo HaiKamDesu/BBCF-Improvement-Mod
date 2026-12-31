@@ -2,12 +2,15 @@
 #define NOMINMAX
 #endif
 
+#include "Core/BugReport.h"
 #include "crashdump.h"
 #include "Game/ReplayAi/BotFarm.h"
 
 #include "ExitDiagnostics.h"
 
 #include "Settings.h"
+#include "Core/interfaces.h"
+#include "Game/Player.h"
 #include "info.h"
 #include "logger.h"
 
@@ -29,17 +32,13 @@
 #include <tchar.h>
 #include <windows.h>
 
-#ifndef MiniDumpWithFullMemoryInfo
-#define MiniDumpWithFullMemoryInfo (0x00000800)
-#endif
-
-#ifndef MiniDumpWithThreadInfo
-#define MiniDumpWithThreadInfo (0x00001000)
-#endif
-
-#ifndef MiniDumpWithUnloadedModules
-#define MiniDumpWithUnloadedModules (0x00002000)
-#endif
+// The enumerators below are enum constants in dbghelp.h, never macros, so an #ifndef guard
+// cannot see them and a #define silently replaces the real value. This one used to say
+// 0x2000, which is MiniDumpWithCodeSegs: every dump carried the code of all ~170 loaded
+// modules (280 of a 300 MB dump, 2026-12-27) and no unloaded-module list at all.
+static_assert(MiniDumpWithUnloadedModules == 0x00000020, "dbghelp MiniDumpWithUnloadedModules");
+static_assert(MiniDumpWithThreadInfo == 0x00001000, "dbghelp MiniDumpWithThreadInfo");
+static_assert(MiniDumpWithFullMemoryInfo == 0x00000800, "dbghelp MiniDumpWithFullMemoryInfo");
 
 #ifndef STATUS_HEAP_CORRUPTION
 #define STATUS_HEAP_CORRUPTION static_cast<DWORD>(0xC0000374L)
@@ -1073,7 +1072,7 @@ namespace
         {
                 std::ostringstream oss;
                 oss << context << "\n";
-                oss << "================== Recent Logs (in-memory ring) ==================\n";
+                oss << "================== Recent Logs ==================\n";
                 if (logs.empty())
                 {
                         oss << "<no log entries captured>\n";
@@ -1250,6 +1249,468 @@ namespace
                 return TRUE;
         }
 
+        // -------------------------------------------------------------------------------
+        // crash_report.dmp: the dump that goes into a bug report.
+        //
+        // crash.dmp follows CrashDumpDetail and stays the local copy; this second one has a
+        // fixed recipe sized for an e-mail (Report a bug zips stay under 15 MB with the logs).
+        // It keeps what a crash is read from: every thread's stack and registers, the module
+        // list, the exception, the address-space map, handles, our DLL's and BBCF.exe's
+        // globals, both players' CharData, and the heap memory the faulting thread points at
+        // two levels deep. It drops other modules' large data sections (driver and Steam
+        // state, tens of MB) and our Debug build's empty .textbss.
+        //
+        // Everything here runs in a crashed process: static arrays only, no heap, and every
+        // read of memory that could be gone goes through ReadProcessMemory, which fails
+        // instead of faulting.
+        // -------------------------------------------------------------------------------
+        constexpr int kReportRangeMax = 24576;
+        constexpr int kReportPendingMax = 4096;
+        constexpr int kReportRegionMax = 16384;
+        // Raw bytes of chased memory. Heap packs ~3.5:1 with LZMA, so this is ~3.5 MB of the
+        // report at worst; the whole dump then stays near 6 MB packed.
+        constexpr SIZE_T kReportChaseBudget = 12u << 20;
+        // Other modules' data sections are kept up to this each. What it drops is the GPU
+        // driver's state (nvd3dum: 13.7 MB) and codec tables; ntdll, kernelbase, d3d9, the
+        // CRT and Steam's client stay in.
+        constexpr SIZE_T kReportForeignDataSegMax = 4u << 20;
+
+        // 32-bit process: 8 bytes a range, since these arrays are themselves in the dump.
+        struct ReportRange
+        {
+                uint32_t base;
+                uint32_t size;
+        };
+        ReportRange g_reportRanges[kReportRangeMax] = {};  // sorted by base, merged, no overlaps
+        int g_reportRangeCount = 0;
+        ReportRange g_reportPending[kReportPendingMax] = {}; // chosen, not merged in yet
+        int g_reportPendingCount = 0;
+        ReportRange g_reportMerge[kReportRangeMax] = {};
+        ReportRange g_reportSnapshot[kReportRangeMax] = {};
+        uint32_t g_reportRecent[4096] = {};                 // repeats of one pointer, cheaply
+        int g_reportRangeCursor = 0;
+        SIZE_T g_reportChaseBytes = 0;
+        SIZE_T g_reportUnbudgetedBytes = 0;
+        DumpRange g_reportRegions[kReportRegionMax] = {}; // chaseable memory, sorted, coalesced
+        int g_reportRegionCount = 0;
+        DumpRange g_reportOwnData[16] = {};               // our DLL's data sections, minus .textbss
+        int g_reportOwnDataCount = 0;
+        int g_reportOwnCursor = 0;
+        DumpRange g_reportExeData[16] = {};               // BBCF.exe's data sections (chased only)
+        int g_reportExeDataCount = 0;
+        int g_reportExtraCursor = 0;
+        uintptr_t g_reportSelfBase = 0;
+        uintptr_t g_reportExeBase = 0;
+
+        bool ReadOwn(uintptr_t address, void* out, SIZE_T size)
+        {
+                SIZE_T got = 0;
+                return address != 0 &&
+                       ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), out, size, &got) &&
+                       got == size;
+        }
+
+        // Committed, readable heap or mapped memory: what a pointer worth following lands in.
+        // Image memory is left out on purpose - code is never needed and module data comes in
+        // through the data sections. One walk of the address space up front, so testing a
+        // value is a binary search and not a VirtualQuery per candidate.
+        void SnapshotChaseableRegions()
+        {
+                g_reportRegionCount = 0;
+                uintptr_t address = 0x10000;
+                MEMORY_BASIC_INFORMATION mbi{};
+                while (address < 0xFFFF0000u &&
+                       VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi)) == sizeof(mbi))
+                {
+                        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                        const SIZE_T size = mbi.RegionSize;
+                        if (size == 0 || base + size <= address)
+                        {
+                                break;
+                        }
+                        const DWORD p = mbi.Protect & 0xFF;
+                        const bool chaseable = mbi.State == MEM_COMMIT && mbi.Type != MEM_IMAGE &&
+                                               (mbi.Protect & PAGE_GUARD) == 0 && p != PAGE_NOACCESS && p != 0 &&
+                                               p != PAGE_EXECUTE;
+                        if (chaseable)
+                        {
+                                DumpRange* last = g_reportRegionCount > 0 ? &g_reportRegions[g_reportRegionCount - 1] : nullptr;
+                                if (last != nullptr && last->base + last->size == base)
+                                {
+                                        last->size += static_cast<ULONG>(size);
+                                }
+                                else if (g_reportRegionCount < kReportRegionMax)
+                                {
+                                        g_reportRegions[g_reportRegionCount].base = base;
+                                        g_reportRegions[g_reportRegionCount].size = static_cast<ULONG>(size);
+                                        ++g_reportRegionCount;
+                                }
+                        }
+                        address = base + size;
+                }
+        }
+
+        // Index of the last entry with base <= address, or -1.
+        template <typename Range>
+        int FindAtOrBelow(const Range* ranges, int count, uintptr_t address)
+        {
+                int lo = 0;
+                int hi = count - 1;
+                int found = -1;
+                while (lo <= hi)
+                {
+                        const int mid = (lo + hi) / 2;
+                        if (ranges[mid].base <= address)
+                        {
+                                found = mid;
+                                lo = mid + 1;
+                        }
+                        else
+                        {
+                                hi = mid - 1;
+                        }
+                }
+                return found;
+        }
+
+        template <typename Range>
+        bool Inside(const Range* ranges, int count, uintptr_t address, Range* hit)
+        {
+                const int i = FindAtOrBelow(ranges, count, address);
+                if (i < 0 || address - static_cast<uintptr_t>(ranges[i].base) >= ranges[i].size)
+                {
+                        return false;
+                }
+                if (hit != nullptr)
+                {
+                        *hit = ranges[i];
+                }
+                return true;
+        }
+
+        int CompareReportRange(const void* a, const void* b)
+        {
+                const uint32_t x = static_cast<const ReportRange*>(a)->base;
+                const uint32_t y = static_cast<const ReportRange*>(b)->base;
+                return x < y ? -1 : (x > y ? 1 : 0);
+        }
+
+        // Merges the pending ranges into the sorted list (overlapping and touching ranges become
+        // one). qsort and two static arrays: nothing allocates.
+        void FlushReportRanges()
+        {
+                if (g_reportPendingCount == 0)
+                {
+                        return;
+                }
+                qsort(g_reportPending, g_reportPendingCount, sizeof(ReportRange), CompareReportRange);
+                int i = 0;
+                int j = 0;
+                int n = 0;
+                while ((i < g_reportRangeCount || j < g_reportPendingCount) && n < kReportRangeMax)
+                {
+                        const bool takeMain = j >= g_reportPendingCount ||
+                                              (i < g_reportRangeCount && g_reportRanges[i].base <= g_reportPending[j].base);
+                        const ReportRange next = takeMain ? g_reportRanges[i++] : g_reportPending[j++];
+                        ReportRange* last = n > 0 ? &g_reportMerge[n - 1] : nullptr;
+                        if (last != nullptr && next.base <= last->base + last->size)
+                        {
+                                const uint32_t end = next.base + next.size;
+                                if (end > last->base + last->size)
+                                {
+                                        last->size = end - last->base;
+                                }
+                        }
+                        else
+                        {
+                                g_reportMerge[n++] = next;
+                        }
+                }
+                memcpy(g_reportRanges, g_reportMerge, n * sizeof(ReportRange));
+                g_reportRangeCount = n;
+                g_reportPendingCount = 0;
+                // Re-count the budget from what is really in the list: the same object is often
+                // chosen many times over before a merge folds the copies together.
+                SIZE_T total = 0;
+                for (int k = 0; k < n; ++k)
+                {
+                        total += g_reportRanges[k].size;
+                }
+                g_reportChaseBytes = total > g_reportUnbudgetedBytes ? total - g_reportUnbudgetedBytes : 0;
+        }
+
+        // Chooses [address - before, address + after) clipped to its region. Returns the range
+        // (size 0 when nothing was chosen).
+        ReportRange AddReportRange(uintptr_t address, SIZE_T before, SIZE_T after, bool budgeted)
+        {
+                ReportRange added{};
+                DumpRange region{};
+                if (address < 0x10000 || g_reportRangeCount + g_reportPendingCount >= kReportRangeMax ||
+                    !Inside(g_reportRegions, g_reportRegionCount, address, &region) ||
+                    Inside(g_reportRanges, g_reportRangeCount, address, static_cast<ReportRange*>(nullptr)))
+                {
+                        return added;
+                }
+                uint32_t& recent = g_reportRecent[(address >> 4) & (_countof(g_reportRecent) - 1)];
+                if (recent == (address >> 4))
+                {
+                        return added;
+                }
+                recent = static_cast<uint32_t>(address >> 4);
+                const uintptr_t regionBase = static_cast<uintptr_t>(region.base);
+                const uintptr_t regionEnd = regionBase + region.size;
+                const uintptr_t start = (address - regionBase > before) ? address - before : regionBase;
+                const uintptr_t end = (regionEnd - address > after) ? address + after : regionEnd;
+                const SIZE_T size = end - start;
+                if (budgeted)
+                {
+                        if (g_reportChaseBytes + size > kReportChaseBudget && g_reportPendingCount > 0)
+                        {
+                                FlushReportRanges(); // the count may be inflated by repeats
+                        }
+                        if (g_reportChaseBytes + size > kReportChaseBudget)
+                        {
+                                return added;
+                        }
+                        g_reportChaseBytes += size;
+                }
+                else
+                {
+                        g_reportUnbudgetedBytes += size;
+                }
+                added.base = static_cast<uint32_t>(start);
+                added.size = static_cast<uint32_t>(size);
+                g_reportPending[g_reportPendingCount++] = added;
+                if (g_reportPendingCount == kReportPendingMax)
+                {
+                        FlushReportRanges();
+                }
+                return added;
+        }
+
+        bool ReportBudgetLeft()
+        {
+                if (g_reportChaseBytes >= kReportChaseBudget && g_reportPendingCount > 0)
+                {
+                        FlushReportRanges();
+                }
+                return g_reportRangeCount + g_reportPendingCount < kReportRangeMax && g_reportChaseBytes < kReportChaseBudget;
+        }
+
+        // Follows every aligned pointer-sized value in [base, base + size). Unreadable pages are
+        // skipped, not fatal.
+        void ChaseFrom(uintptr_t base, SIZE_T size, SIZE_T before, SIZE_T after)
+        {
+                uint32_t chunk[1024];
+                for (SIZE_T done = 0; done < size && ReportBudgetLeft(); done += sizeof(chunk))
+                {
+                        const SIZE_T n = ((size - done < sizeof(chunk)) ? size - done : sizeof(chunk)) & ~static_cast<SIZE_T>(3);
+                        if (n == 0 || !ReadOwn(base + done, chunk, n))
+                        {
+                                continue;
+                        }
+                        for (SIZE_T i = 0; i < n / 4 && ReportBudgetLeft(); ++i)
+                        {
+                                if (chunk[i] >= 0x10000)
+                                {
+                                        AddReportRange(chunk[i], before, after, true);
+                                }
+                        }
+                }
+        }
+
+        // One level further from every small range chosen so far.
+        void ChaseAdded(SIZE_T before, SIZE_T after)
+        {
+                // The list changes while this runs, so walk a copy.
+                FlushReportRanges();
+                const int count = g_reportRangeCount;
+                memcpy(g_reportSnapshot, g_reportRanges, count * sizeof(ReportRange));
+                for (int i = 0; i < count && ReportBudgetLeft(); ++i)
+                {
+                        if (g_reportSnapshot[i].size <= 0x2000)
+                        {
+                                ChaseFrom(g_reportSnapshot[i].base, g_reportSnapshot[i].size, before, after);
+                        }
+                }
+                FlushReportRanges();
+        }
+
+        // Writable sections of the image at base: their total size, and optionally the list
+        // (minus write+execute sections with no file data: the Debug build's .textbss, reserved
+        // for edit-and-continue and always empty).
+        SIZE_T WritableSections(uintptr_t base, DumpRange* list, int* listCount, int listMax)
+        {
+                IMAGE_DOS_HEADER dos{};
+                IMAGE_NT_HEADERS32 nt{};
+                if (listCount != nullptr)
+                {
+                        *listCount = 0;
+                }
+                if (!ReadOwn(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+                    !ReadOwn(base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE)
+                {
+                        return 0;
+                }
+                const uintptr_t first = base + dos.e_lfanew + offsetof(IMAGE_NT_HEADERS32, OptionalHeader) +
+                                        nt.FileHeader.SizeOfOptionalHeader;
+                SIZE_T total = 0;
+                for (WORD i = 0; i < nt.FileHeader.NumberOfSections && i < 96; ++i)
+                {
+                        IMAGE_SECTION_HEADER section{};
+                        if (!ReadOwn(first + i * sizeof(section), &section, sizeof(section)))
+                        {
+                                break;
+                        }
+                        const DWORD c = section.Characteristics;
+                        if ((c & IMAGE_SCN_MEM_WRITE) == 0 ||
+                            ((c & IMAGE_SCN_MEM_EXECUTE) != 0 && section.SizeOfRawData == 0))
+                        {
+                                continue;
+                        }
+                        total += section.Misc.VirtualSize;
+                        if (list != nullptr && listCount != nullptr && *listCount < listMax)
+                        {
+                                list[*listCount].base = base + section.VirtualAddress;
+                                list[*listCount].size = section.Misc.VirtualSize;
+                                ++*listCount;
+                        }
+                }
+                return total;
+        }
+
+        void AddPlayerData(const Player& player)
+        {
+                uintptr_t data = 0;
+                if (ReadOwn(reinterpret_cast<uintptr_t>(player.CharDataSlot()), &data, sizeof(data)) && data != 0)
+                {
+                        AddReportRange(data, 0, sizeof(CharData), false);
+                }
+        }
+
+        // Call after PrepareExtraDumpRanges (the named ranges are shared). In priority order,
+        // because the budget ends the list wherever it runs out.
+        void PrepareReportDumpRanges(PEXCEPTION_POINTERS ExPtr)
+        {
+                g_reportRangeCount = 0;
+                g_reportPendingCount = 0;
+                memset(g_reportRecent, 0, sizeof(g_reportRecent));
+                g_reportRangeCursor = 0;
+                g_reportChaseBytes = 0;
+                g_reportUnbudgetedBytes = 0;
+                g_reportOwnCursor = 0;
+                g_reportExtraCursor = 0;
+
+                SnapshotChaseableRegions();
+
+                HMODULE self = nullptr;
+                GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(&PrepareReportDumpRanges), &self);
+                g_reportSelfBase = reinterpret_cast<uintptr_t>(self);
+                g_reportExeBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+                WritableSections(g_reportSelfBase, g_reportOwnData, &g_reportOwnDataCount, _countof(g_reportOwnData));
+                WritableSections(g_reportExeBase, g_reportExeData, &g_reportExeDataCount, _countof(g_reportExeData));
+
+                // 1. Both players' CharData whole: what most game-side crashes are about.
+                AddPlayerData(g_interfaces.player1);
+                AddPlayerData(g_interfaces.player2);
+
+                // 2. The faulting context: what the registers point at, every pointer on the
+                //    faulting thread's stack (locals and arguments of every frame), then one
+                //    level further from all of those.
+                if (ExPtr != nullptr && ExPtr->ContextRecord != nullptr)
+                {
+                        const CONTEXT& c = *ExPtr->ContextRecord;
+                        const uintptr_t regs[] = { c.Eax, c.Ebx, c.Ecx, c.Edx, c.Esi, c.Edi, c.Ebp };
+                        for (uintptr_t reg : regs)
+                        {
+                                AddReportRange(reg, 0x400, 0x1000, true);
+                        }
+                        MEMORY_BASIC_INFORMATION stack{};
+                        if (VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(c.Esp)), &stack, sizeof(stack)) == sizeof(stack) &&
+                            stack.State == MEM_COMMIT)
+                        {
+                                const uintptr_t top = reinterpret_cast<uintptr_t>(stack.BaseAddress) + stack.RegionSize;
+                                const SIZE_T used = top - c.Esp;
+                                ChaseFrom(c.Esp, used < (256u << 10) ? used : (256u << 10), 0x40, 0x400);
+                        }
+                        ChaseAdded(0x20, 0x200);
+                }
+
+                // 3. Our managers and the game-value pointers, two levels.
+                ChaseFrom(reinterpret_cast<uintptr_t>(&g_interfaces), sizeof(g_interfaces), 0x20, 0x800);
+                ChaseFrom(reinterpret_cast<uintptr_t>(&g_gameVals), sizeof(g_gameVals), 0x20, 0x400);
+
+                // 4. Everything our globals point at, then the game's globals, one level each;
+                //    then a second level from all of it while budget remains.
+                for (int i = 0; i < g_reportOwnDataCount && ReportBudgetLeft(); ++i)
+                {
+                        ChaseFrom(static_cast<uintptr_t>(g_reportOwnData[i].base), g_reportOwnData[i].size, 0x20, 0x400);
+                }
+                for (int i = 0; i < g_reportExeDataCount && ReportBudgetLeft(); ++i)
+                {
+                        ChaseFrom(static_cast<uintptr_t>(g_reportExeData[i].base), g_reportExeData[i].size, 0x20, 0x200);
+                }
+                ChaseAdded(0x20, 0x100);
+                FlushReportRanges();
+        }
+
+        BOOL CALLBACK ReportDumpCallback(PVOID, const PMINIDUMP_CALLBACK_INPUT input, PMINIDUMP_CALLBACK_OUTPUT output)
+        {
+                if (input == nullptr || output == nullptr)
+                {
+                        return TRUE;
+                }
+                switch (input->CallbackType)
+                {
+                case ModuleCallback:
+                {
+                        output->ModuleWriteFlags &= ~static_cast<ULONG>(ModuleWriteCodeSegs);
+                        const uintptr_t base = static_cast<uintptr_t>(input->Module.BaseOfImage);
+                        // Ours comes in through MemoryCallback, without .textbss.
+                        if (base == g_reportSelfBase ||
+                            (base != g_reportExeBase && WritableSections(base, nullptr, nullptr, 0) > kReportForeignDataSegMax))
+                        {
+                                output->ModuleWriteFlags &= ~static_cast<ULONG>(ModuleWriteDataSeg);
+                        }
+                        return TRUE;
+                }
+                case MemoryCallback:
+                {
+                        DumpRange next{};
+                        if (g_reportExtraCursor < g_extraRangeCount)
+                        {
+                                next = g_extraRanges[g_reportExtraCursor++];
+                        }
+                        else if (g_reportOwnCursor < g_reportOwnDataCount)
+                        {
+                                next = g_reportOwnData[g_reportOwnCursor++];
+                        }
+                        else if (g_reportRangeCursor < g_reportRangeCount)
+                        {
+                                next.base = g_reportRanges[g_reportRangeCursor].base;
+                                next.size = g_reportRanges[g_reportRangeCursor].size;
+                                ++g_reportRangeCursor;
+                        }
+                        output->MemoryBase = next.base;
+                        output->MemorySize = next.size;
+                        return TRUE;
+                }
+                default:
+                        return TRUE;
+                }
+        }
+
+        constexpr MINIDUMP_TYPE kReportDumpFlags = static_cast<MINIDUMP_TYPE>(
+                MiniDumpWithIndirectlyReferencedMemory |
+                MiniDumpWithDataSegs |
+                MiniDumpWithHandleData |
+                MiniDumpWithThreadInfo |
+                MiniDumpWithProcessThreadData |
+                MiniDumpWithUnloadedModules |
+                MiniDumpWithFullMemoryInfo |
+                MiniDumpIgnoreInaccessibleMemory);
+
         // enum: 0 = small, 1 = medium, 2 = full. Same order as CrashDumpDetail in
         // settings.def and kCrashDumpDetailOptions in SettingsIniWindow.cpp.
         MINIDUMP_TYPE DumpFlagsForDetail(int detail)
@@ -1262,7 +1723,8 @@ namespace
                         return static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo |
                                                           MiniDumpWithUnloadedModules |
                                                           MiniDumpWithFullMemoryInfo |
-                                                          MiniDumpScanMemory);
+                                                          MiniDumpScanMemory |
+                                                          MiniDumpIgnoreInaccessibleMemory);
 
                 case 2:
                         // The old unconditional behaviour: the entire committed address
@@ -1274,19 +1736,19 @@ namespace
                                                           MiniDumpWithHandleData |
                                                           MiniDumpWithThreadInfo |
                                                           MiniDumpWithUnloadedModules |
-                                                          MiniDumpWithDataSegs);
+                                                          MiniDumpWithDataSegs |
+                                                          MiniDumpIgnoreInaccessibleMemory);
 
                 case 1:
                 default:
                         // Measured on a process holding 300 MB of committed private
                         // memory: this set produced a 29 MB dump and full memory produced
                         // 362 MB, i.e. the game's own bulk allocations are excluded
-                        // entirely, which is what made dumps ~500 MB. The ~29 MB that
-                        // remains is the code sections of loaded system modules; if that
-                        // still needs to come down, the lever is a
-                        // MINIDUMP_CALLBACK_INFORMATION that clears ModuleWriteModule for
-                        // third-party modules, not a different flag - flag combinations
-                        // were measured and none of them move it.
+                        // entirely, which is what made dumps ~500 MB. Most of those 29 MB
+                        // (and 280 MB of a 300 MB dump in the 4 GB game, 2026-12-27) were
+                        // module code pulled in by a wrong MiniDumpWithUnloadedModules
+                        // value (see the static_asserts at the top); what remains is the
+                        // data sections of every module, ours and BBCF.exe's included.
                         //
                         // MiniDumpWithFullMemoryInfo is the address-space map (the VAD
                         // list), not memory: a few hundred KB that make !address, !vprot
@@ -1298,6 +1760,12 @@ namespace
                         // object is inspectable), module data segments, handles and thread
                         // state. Excludes the bulk texture and audio memory that made up
                         // almost all of a full dump.
+                        //
+                        // MiniDumpIgnoreInaccessibleMemory (all three sets): without it one
+                        // range that cannot be read ends the whole dump with
+                        // HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY), as in Toby's out-of-memory
+                        // crash of 2026-12-28 (err=0x8007012B, no crash.dmp). The report dump
+                        // already had it.
                         return static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory |
                                                           MiniDumpWithDataSegs |
                                                           MiniDumpWithHandleData |
@@ -1305,7 +1773,8 @@ namespace
                                                           MiniDumpWithProcessThreadData |
                                                           MiniDumpWithUnloadedModules |
                                                           MiniDumpWithFullMemoryInfo |
-                                                          MiniDumpScanMemory);
+                                                          MiniDumpScanMemory |
+                                                          MiniDumpIgnoreInaccessibleMemory);
                 }
         }
 
@@ -1356,7 +1825,7 @@ namespace
                         // this runs unattended against a directory under the user's game
                         // install, so it deletes exactly what WriteCrashBundle created and
                         // leaves anything else (and the directory) alone if it cannot.
-                        static const wchar_t* const kBundleFiles[] = { L"crash.dmp", L"logs.txt", L"crash_context.txt" };
+                        static const wchar_t* const kBundleFiles[] = { L"crash.dmp", L"crash_report.dmp", L"logs.txt", L"crash_context.txt", L"report_send.txt" };
                         for (const wchar_t* name : kBundleFiles)
                         {
                                 DeleteFileW(JoinPath(dir, name).c_str());
@@ -1553,8 +2022,65 @@ void WriteCrashBundle(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDi
         }
 }
 
+// The crash popup: the plain OK box naming the crash and where its files went. Sending a crash
+// report is offered on the next start instead (report_offer.txt, BugReport::PendingCrashOffer),
+// where the in-game dialog can hold a note and the player's name; nothing is started from this
+// dying process.
+static void ShowCrashDialog(const wchar_t* crashText)
+{
+#ifdef BBCF_DEV_TOOLS
+        // Developer builds: BBCF_IM_CRASH_POPUP set (any value) means no box, so an automated
+        // test or a hidden test copy never gets a window that waits for a click.
+        if (GetEnvironmentVariableW(L"BBCF_IM_CRASH_POPUP", nullptr, 0) > 0)
+        {
+                CrashProgress("[Crash] crash popup skipped (BBCF_IM_CRASH_POPUP set)\n");
+                return;
+        }
+#endif
+        MessageBoxW(NULL, crashText, L"BBCF Improvement Mod - crash", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+}
+
+// Address space held back for the dump itself. dbghelp needs one free block of several MB
+// (measured 2026-12-28 in a 32-bit test process: free space in 4 MB holes -> 0x8007001F,
+// 1 MB holes -> 0x80070008 not enough memory; 8 MB holes and up -> dump written), so a
+// crash for want of address space - the very crash a dump is most wanted for - could not
+// write one. 16 MB, reserved only (no commit, no RAM), and only in the 4 GB game, taken
+// top-down before HighMemoryReserve holds the rest of the upper half: it never comes out
+// of the low 2 GB the stock game lives in. Released when a bundle is written.
+static void* g_dumpHeadroom = nullptr;
+static constexpr SIZE_T kDumpHeadroomBytes = 16u << 20;
+
+void ReserveCrashDumpHeadroom()
+{
+        if (g_dumpHeadroom != nullptr)
+        {
+                return;
+        }
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        if (reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress) <= 0x80000000u)
+        {
+                return;   // 2 GB process: every MB there is the game's
+        }
+        g_dumpHeadroom = VirtualAlloc(nullptr, kDumpHeadroomBytes, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+}
+
+static void ReleaseCrashDumpHeadroom()
+{
+        if (void* headroom = g_dumpHeadroom)
+        {
+                g_dumpHeadroom = nullptr;
+                VirtualFree(headroom, 0, MEM_RELEASE);
+                CrashProgress("[Crash] Released the %u MB held back for the dump at %p.\n",
+                              static_cast<unsigned>(kDumpHeadroomBytes >> 20), headroom);
+        }
+}
+
 static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDialog)
 {
+        // First, before dbghelp loads and the symbol walk maps images: all of it needs room.
+        ReleaseCrashDumpHeadroom();
+
         MiniDumpWriteDump_t pMiniDumpWriteDump = nullptr;
 
         HMODULE hLib = LoadLibrary(_T("dbghelp"));
@@ -1571,6 +2097,7 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
         const std::wstring crashRoot = GetCrashRootDirectory();
         const std::wstring crashDir = JoinPath(crashRoot, L"Crash_" + timestamp);
         const std::wstring dumpPath = JoinPath(crashDir, L"crash.dmp");
+        const std::wstring reportDumpPath = JoinPath(crashDir, L"crash_report.dmp");
         const std::wstring logsPath = JoinPath(crashDir, L"logs.txt");
         const std::wstring contextPath = JoinPath(crashDir, L"crash_context.txt");
 
@@ -1613,6 +2140,11 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
         CrashProgress("[Crash] Wrote crash context (%zu bytes) to %s\n",
                       context.size(), ToUtf8(contextPath).c_str());
 
+        // The next start offers to send this bundle (BugReport.cpp). Not for Ghost Bots worker
+        // copies: nobody sits in front of those.
+        if (Settings::settingsIni.offerBugReportAfterCrash && GetEnvironmentVariableW(L"BBCF_IM_WORKER", nullptr, 0) == 0)
+                BugReport::WriteCrashOfferMarker(crashRoot, L"Crash_" + timestamp);
+
         std::string recentLogs;
         if (TryGetRecentLogs(&recentLogs))
         {
@@ -1622,7 +2154,7 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
         }
         else
         {
-                CrashProgress("[Crash] Could not read the in-memory log ring; continuing "
+                CrashProgress("[Crash] Could not read the recent log; continuing "
                               "without logs.txt.\n");
         }
 
@@ -1655,7 +2187,12 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                         callbackInfo.CallbackParam = nullptr;
                         CrashProgress("[Crash] Naming %d extra memory range(s) for the dump.\n", g_extraRangeCount);
 
+                        const ULONGLONG dumpStart = GetTickCount64();
                         const BOOL win = pMiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hFile, DumpFlagsForDetail(Settings::settingsIni.crashDumpDetail), &md, &userStreams, &callbackInfo);
+                        LARGE_INTEGER dumpBytes{};
+                        GetFileSizeEx(hFile, &dumpBytes);
+                        CrashProgress("[Crash] crash.dmp: %lld bytes in %llu ms (detail %d)\n", dumpBytes.QuadPart,
+                                      GetTickCount64() - dumpStart, Settings::settingsIni.crashDumpDetail);
 
                         if (!win)
                         {
@@ -1671,6 +2208,34 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                                 _snwprintf_s(messageBuffer, _TRUNCATE, L"Crash bundle created:\n%ls", crashDir.c_str());
                         }
                         CloseHandle(hFile);
+
+                        // The report-sized dump, for Report a bug (see PrepareReportDumpRanges).
+                        HANDLE hReport = CreateFileW(reportDumpPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                        if (hReport != INVALID_HANDLE_VALUE)
+                        {
+                                const ULONGLONG reportStart = GetTickCount64();
+                                PrepareReportDumpRanges(ExPtr);
+                                const ULONGLONG reportChosen = GetTickCount64();
+                                MINIDUMP_CALLBACK_INFORMATION reportCallback{};
+                                reportCallback.CallbackRoutine = ReportDumpCallback;
+                                const BOOL reportOk = pMiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hReport, kReportDumpFlags, &md, &userStreams, &reportCallback);
+                                const DWORD reportErr = reportOk ? 0 : GetLastError();
+                                LARGE_INTEGER reportBytes{};
+                                GetFileSizeEx(hReport, &reportBytes);
+                                CloseHandle(hReport);
+                                CrashProgress("[Crash] crash_report.dmp: %s, %lld bytes in %llu ms (%llu ms choosing; %d regions, %d chased ranges, %zu KB chased, err=%lu)\n",
+                                              reportOk ? "ok" : "FAILED", reportBytes.QuadPart, GetTickCount64() - reportStart,
+                                              reportChosen - reportStart, g_reportRegionCount, g_reportRangeCount,
+                                              g_reportChaseBytes >> 10, reportErr);
+                                if (!reportOk)
+                                {
+                                        DeleteFileW(reportDumpPath.c_str());
+                                }
+                                else if (!win)
+                                {
+                                        g_crashBundleOk.store(true);
+                                }
+                        }
                 }
                 else
                 {
@@ -1719,7 +2284,7 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                 // crash report is written all the same. A window here only sat on top of the
                 // user's screen for a crash that cost nothing (2026-11-15).
                 if (!BotFarm::IsWorker())
-                        MessageBoxW(NULL, dialogText, L"BBCF Improvement Mod - crash", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+                        ShowCrashDialog(dialogText);
         }
 }
 
@@ -1773,6 +2338,7 @@ namespace
         CrashReportRequest g_reportRequest;
         HANDLE g_reportRequested = nullptr;
         HANDLE g_reportFinished = nullptr;
+        HANDLE g_reporterThread = nullptr;   // kept open: is it still alive when a crash comes
 
         DWORD WINAPI CrashReporterThread(LPVOID)
         {
@@ -1803,6 +2369,20 @@ namespace
                         return;
                 }
 
+                // ExitProcess ends every other thread before it runs the DLLs' detach code and
+                // the static destructors, so a fault in there finds the reporter (and the hang
+                // watchdog) gone. Waiting for it then never returned: the game sat in its exit
+                // forever with one thread left, still "running" to Steam (TestLink copy after a
+                // test crash, 2026-12-28: a static map's destructor faulted after BBCF's own
+                // filter had called exit(-1)). Write inline then, as before the reporter thread.
+                if (g_reporterThread == nullptr || WaitForSingleObject(g_reporterThread, 0) == WAIT_OBJECT_0)
+                {
+                        CrashProgress("[Crash] The reporter thread is gone (process exit?); writing "
+                                      "the bundle on the faulting thread instead.\n");
+                        WriteCrashBundle(reason, ExPtr, showDialog);
+                        return;
+                }
+
                 g_reportRequest.reason = reason;
                 g_reportRequest.pointers = ExPtr;
                 g_reportRequest.showDialog = showDialog;
@@ -1810,8 +2390,15 @@ namespace
                 SetEvent(g_reportRequested);
 
                 // No timeout here on purpose: the hang watchdog owns that decision, and it
-                // force-fails the whole process after a minute if this never comes back.
-                WaitForSingleObject(g_reportFinished, INFINITE);
+                // force-fails the whole process after a minute if this never comes back. The
+                // reporter thread's handle as well, in case it is ended before it finishes.
+                const HANDLE waitFor[2] = { g_reportFinished, g_reporterThread };
+                if (WaitForMultipleObjects(2, waitFor, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+                {
+                        CrashProgress("[Crash] The reporter thread ended before it finished; "
+                                      "writing the bundle on the faulting thread.\n");
+                        WriteCrashBundle(reason, ExPtr, showDialog);
+                }
         }
 }
 
@@ -2172,6 +2759,40 @@ namespace
         }
 }
 
+void DescribeAddressSpaceForLog(char* out, size_t size)
+{
+        DescribeAddressSpace(out, size);
+}
+
+void DescribeHeapsForLog(char* out, size_t size)
+{
+        // HeapSummary is Windows 10 and up: looked up, so the mod still loads on Windows 7.
+        struct Summary { DWORD cb; SIZE_T allocated, committed, reserved, maxReserve; };
+        using HeapSummaryFn = BOOL(WINAPI*)(HANDLE, DWORD, Summary*);
+        static const HeapSummaryFn heapSummary = reinterpret_cast<HeapSummaryFn>(
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "HeapSummary"));
+        out[0] = 0;
+        if (!heapSummary)
+                return;
+        HANDLE heaps[64];
+        const DWORD count = GetProcessHeaps(64, heaps);
+        const HANDLE own = GetProcessHeap();
+        size_t used = 0;
+        for (DWORD i = 0; i < count && i < 64; ++i)
+        {
+                Summary s{ sizeof(Summary) };
+                if (!heapSummary(heaps[i], 0, &s) || s.reserved < (16u << 20))
+                        continue;   // the big ones only
+                const int n = sprintf_s(out + used, size - used, "%sheap %p%s: %u MB in use, %u MB committed, %u MB reserved",
+                        used ? "; " : "", heaps[i], heaps[i] == own ? " (process)" : "",
+                        static_cast<unsigned>(s.allocated >> 20), static_cast<unsigned>(s.committed >> 20),
+                        static_cast<unsigned>(s.reserved >> 20));
+                if (n <= 0)
+                        break;
+                used += static_cast<size_t>(n);
+        }
+}
+
 static void ReportCxxExceptionSwallowedByGameImpl(const char* where, const char* outcome);
 
 // Called from inside the game's catch funclet. If the report itself throws (the likely
@@ -2341,12 +2962,8 @@ void InstallCrashHandlers()
         g_reportFinished = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (g_reportRequested != nullptr && g_reportFinished != nullptr)
         {
-                const HANDLE reporter = CreateThread(nullptr, 0, CrashReporterThread, nullptr, 0, nullptr);
-                if (reporter != nullptr)
-                {
-                        CloseHandle(reporter);
-                }
-                else
+                g_reporterThread = CreateThread(nullptr, 0, CrashReporterThread, nullptr, 0, nullptr);
+                if (g_reporterThread == nullptr)
                 {
                         CrashProgress("[Crash] Could not start the crash reporter thread "
                                       "(err=%lu); stack-overflow crashes will not be "

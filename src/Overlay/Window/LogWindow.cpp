@@ -209,8 +209,8 @@ void LogWindow::DrawSaveAsButton()
 	{
 		NativeFileDialog::Request request;
 		request.save = true;
-		request.title = "Save debug log";
-		request.filters.push_back({ "Text File (*.txt)", "*.txt" });
+		request.title = L("Save debug log");
+		request.filters.push_back({ L("Text file") + " (*.txt)", "*.txt" });
 		request.defaultExtension = "txt";
 		request.initialPath = "DEBUG.txt";
 		NativeFileDialog::Open(kFileDialogOwner, request);

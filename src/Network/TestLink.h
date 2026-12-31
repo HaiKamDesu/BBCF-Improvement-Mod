@@ -27,6 +27,11 @@
 namespace TestLink
 {
 	bool Active();
+	// A test copy: BBCF_IM\testlink.ini exists (developer builds), whether or not its link is on.
+	// With Enabled=0 the copy plays real online through Steam but still takes testlink_cmd.txt
+	// commands (dev.menupress, ui.*), so it can be driven without focus, and still keeps away
+	// from the PC-wide things a test copy must not take (bbcfim:// links, file types).
+	bool TestCopy();
 
 	struct Player
 	{

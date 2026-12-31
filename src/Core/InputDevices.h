@@ -50,8 +50,12 @@ namespace InputDevices
 	};
 
 	// Polls every connected device. Only call it when something actually needs device input
-	// (a binding uses one, or a rebind prompt is listening): enumeration and polling are
-	// cheap but not free, and this runs on the render thread of a 60fps fighting game.
+	// (a binding uses one, or a rebind prompt is listening): this runs on the render thread
+	// of a 60fps fighting game. It only reads devices that are already open and working;
+	// enumerating, opening, closing and re-acquiring devices happen on a worker thread,
+	// because those calls wait for DirectInput's process-wide device-list lock (held for
+	// every EnumDevices walk, the mod's pad worker's included: 75 ms frames every 4 s on
+	// yori's PC, 2026-12-25).
 	// needDirectInputDevices: whether any live binding actually targets a
 	// DirectInput device. XInput bindings ("XI*") are served entirely from the
 	// XInput poll and never consult the DirectInput device list, so enumerating
@@ -66,7 +70,7 @@ namespace InputDevices
 	bool IsXInputDeviceId(const std::string& deviceId);
 
 	// Call on WM_DEVICECHANGE. Marks the DirectInput device list stale so the
-	// next Update() refreshes it, which is how hot-plug is noticed - rather than
+	// next Update() has the worker refresh it, which is how hot-plug is noticed - rather than
 	// re-walking the device tree on a timer and hoping to catch it.
 	void NotifyDeviceChange();
 	void Shutdown();

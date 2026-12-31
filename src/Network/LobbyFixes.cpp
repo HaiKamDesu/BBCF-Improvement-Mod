@@ -2,6 +2,7 @@
 
 #include "LobbyTrace.h"
 #include "RankedListConnectionFilter.h"
+#include "StuckRoomRules.h"
 
 #include "Core/Localization.h"
 #include "Core/Settings.h"
@@ -12,7 +13,9 @@
 #include "Game/gamestates.h"
 #include "Overlay/NotificationBar/NotificationBar.h"
 #include "SteamApiWrapper/SteamMatchmakingWrapper.h"
+#include "SteamApiWrapper/SteamNetworkingWrapper.h"
 #include "SteamApiWrapper/SteamUserWrapper.h"
+#include "Network/TestLink.h"
 
 #include <isteammatchmaking.h>
 
@@ -379,6 +382,309 @@ namespace LobbyFixes
 			default: return nullptr;
 			}
 		}
+
+		// ------------------------------------------------------------------ stuck own lobby
+
+		// While browsing the ranked list the game hosts its own lobby too (task 4 state 0x27 runs
+		// Server_CreateRoom after 300 frames). Our game keeps hosting it (host state 3, the Steam
+		// lobby listed) while its single room table holds something else, and then every player
+		// who picks our row is refused as "room full" (0x34 reason 2) or seated behind strangers
+		// until the game is restarted. Room_Leave (0x0049DF90) would close the lobby only while our
+		// entry has the host bit, so nothing in the game ever does. Ways in:
+		//  - a click 17 ms before LobbyCreated came back (2026-12-25, Kam, 9.0.1): the close at
+		//    state 0x2B does nothing while CreateLobby is in flight, the task goes on to the join
+		//    and the join replaces the table with the other host's room. Once that guest role
+		//    ends the table is reset (capacity 0): 31 minutes and 30 refused joins from 8 players;
+		//  - a room snapshot (msg 2) from a room we had left replaced the table (dropped since
+		//    9.0.1, kHostOnly).
+		// StuckRoom::ClassifyHostRoom has the rule and its guards; a fault has to hold for 0.5 s.
+		// The repair is the game's own close without the parts that would touch a room we joined:
+		// leave our Steam lobby, forget it, host state 0 (what Server_PollCloseRoom ends with),
+		// and when the table holds a room that is not ours, the game's local reset (Room_ResetLocal,
+		// no network traffic). Back on the list the game then hosts a fresh lobby the normal way.
+		constexpr uintptr_t kCreateObjBusy = 0xBC4;    // AASTEAM_CSessionCreateObj at +0xBC0: +4 busy
+		constexpr uintptr_t kCreateObjDone = 0xBC8;    // +8 done, +0xC result
+		constexpr uintptr_t kCreateObjLobby = 0xBFC;   // +0x3C created lobby id
+		constexpr uintptr_t kCurrentLobby = 0x25D0;    // Server_SetCurrentLobby 0x0046FCA0
+		constexpr uintptr_t kJoinOwner = 0xC78;        // JoinObj +0x28: owner of the lobby being joined, at LobbyEnter
+		constexpr ULONGLONG kRepairSettleMs = 500;
+
+		constexpr uintptr_t kRoomResetLocalRva = 0x0009EF20;   // cdecl, no args: Room_Reset + clear the packet channels
+		const uint8_t kRoomResetLocalEntry[] = { 0x56, 0xE8, 0xBA, 0x20, 0x00, 0x00, 0x8D, 0x88 };
+		constexpr uintptr_t kNetTaskClearRequestsRva = 0x000A9D20;   // fastcall(task)
+		const uint8_t kNetTaskClearRequestsEntry[] = { 0x33, 0xC0, 0x89, 0x41, 0x24, 0x89, 0x41, 0x28 };
+		typedef void (__cdecl* RoomResetLocal_t)();
+		typedef void (__fastcall* NetTaskClearRequests_t)(void* task);
+		RoomResetLocal_t g_roomResetLocal = nullptr;
+		NetTaskClearRequests_t g_netTaskClearRequests = nullptr;
+
+		StuckRoom::HostRepairTimer g_repairTimer;
+
+		uint32_t ReadTaskField(uintptr_t offset)
+		{
+			const uintptr_t address = reinterpret_cast<uintptr_t>(GetBbcfBaseAdress()) + kNetTaskRva + offset;
+			if (IsBadReadPtr(reinterpret_cast<const void*>(address), 4))
+				return 0xFFFFFFFF;
+			return *reinterpret_cast<const uint32_t*>(address);
+		}
+
+		StuckRoom::RoomView ReadRoom()
+		{
+			StuckRoom::RoomView view{};
+			Room* room = g_gameVals.pRoom;
+			if (!room || IsBadReadPtr(room, sizeof(Room)))
+				return view;
+			view.readable = true;
+			view.type = static_cast<uint8_t>(room->roomType);
+			view.status = static_cast<uint32_t>(room->roomStatus);
+			view.count = room->memberCount;
+			view.capacity = room->capacity;
+			const RoomMemberEntry* entries = &room->member1;
+			for (int i = 0; i < 8; ++i)
+			{
+				view.members[i].steamId = entries[i].steamId;
+				view.members[i].flags = entries[i].seatFlags;
+				view.members[i].matchPlayer = entries[i].matchPlayerIndex;
+			}
+			return view;
+		}
+
+		void RepairStuckOwnLobby()
+		{
+			uint8_t* server = ServerBase();
+			if (IsBadWritePtr(server + kCreateObjBusy, kCreateObjLobby + 8 - kCreateObjBusy) || IsBadWritePtr(server + 0x25D0, 0x14))
+				return;
+			StuckRoom::HostView h{};
+			h.hostState = server[0x25DD];
+			h.joinState = server[0x25E0];
+			h.createBusy = *reinterpret_cast<uint32_t*>(server + kCreateObjBusy) != 0;
+			h.ownLobby = *reinterpret_cast<uint64_t*>(server + kCreateObjLobby);
+			h.currentLobby = *reinterpret_cast<uint64_t*>(server + kCurrentLobby);
+			h.task = ReadTaskField(0);
+			h.taskState = ReadTaskField(4);
+			h.onMenus = OnMenus();
+			const StuckRoom::RoomView room = ReadRoom();
+			const uint64_t self = SelfId();
+			const StuckRoom::HostFault fault = StuckRoom::ClassifyHostRoom(h, room, self);
+			const bool armedBefore = g_repairTimer.armed;
+			if (!g_repairTimer.Update(fault, h.ownLobby, GetTickCount64(), kRepairSettleMs))
+			{
+				if (!armedBefore && g_repairTimer.armed)
+				{
+					LOG(1, "[LobbyFixes] our hosted lobby %llu looks stuck (%s): task %u state 0x%X, host %u join %u, current lobby %llu, room type 0x%02X status %u count %u cap %u\n",
+						static_cast<unsigned long long>(h.ownLobby), StuckRoom::HostFaultName(fault), h.task, h.taskState, h.hostState, h.joinState,
+						static_cast<unsigned long long>(h.currentLobby), room.type, room.status, room.count, room.capacity);
+				}
+				return;
+			}
+			// The orphan rule is judged on the ranked match task too; it waits for the menus. A
+			// match there is GGPO's, and a removal mid-match would race it.
+			if (!h.onMenus)
+				return;
+			g_repairTimer.armed = false;
+
+			// Leaving our own lobby and forgetting it; a lobby we joined (current) stays as it is.
+			if (g_interfaces.pSteamMatchmakingWrapper)
+				g_interfaces.pSteamMatchmakingWrapper->LeaveLobby(CSteamID(h.ownLobby));
+			*reinterpret_cast<uint64_t*>(server + kCreateObjLobby) = 0;
+			*reinterpret_cast<uint32_t*>(server + kCreateObjDone) = 1;
+			*reinterpret_cast<uint32_t*>(server + kCreateObjDone + 4) = 0;
+			server[0x25DD] = 0;
+
+			// A table holding a room that is not ours keeps the game "in a room", and the list
+			// creates a new lobby only when it is not.
+			bool reset = false;
+			const bool foreignTable = fault == StuckRoom::HostFault::OwnEntryMissing || fault == StuckRoom::HostFault::HostBitLost ||
+				fault == StuckRoom::HostFault::NotRanked;
+			if (foreignTable && room.status != 0 && g_roomResetLocal)
+			{
+				g_roomResetLocal();
+				reset = true;
+			}
+			LOG(1, "[LobbyFixes] closed our stuck lobby %llu (%s)%s: players who pick our row are no longer refused as \"room full\"\n",
+				static_cast<unsigned long long>(h.ownLobby), StuckRoom::HostFaultName(fault), reset ? ", room table reset" : "");
+		}
+
+		// ------------------------------------------------------------------ leaving the ranked popup
+
+		// Task 4 state 0x2E is the "match found" popup of a ranked-list join. The game's own cancel
+		// there (the RankAskMatchingCancel dialog answered yes) runs Room_Leave, goes to state 0x30
+		// (Room_Leave every frame until out of the room, which sends our leave 0x36 and leaves the
+		// Steam lobby), then back to the ranked top (0x1E). Setting state 0x30 the way that branch
+		// does hands the leave to the game, so it runs exactly as a manual cancel does.
+		constexpr uint32_t kStateRankedLeaveMyself = 0x30;
+		constexpr ULONGLONG kPopupLeaveGiveUpMs = 10000;
+		constexpr ULONGLONG kPopupLimitMs = 30000;   // RankAutoCancel's default, 1800 frames
+
+		uint64_t g_popupLeaveLobby = 0;
+		ULONGLONG g_popupLeaveSinceMs = 0;
+		std::string g_popupLeaveWhy;
+		StuckRoom::PopupWatchdog g_popupWatchdog;
+
+		const RoomMemberEntry* OwnEntry()
+		{
+			Room* room = g_gameVals.pRoom;
+			const uint64_t self = SelfId();
+			if (!room || !self || IsBadReadPtr(room, sizeof(Room)))
+				return nullptr;
+			const RoomMemberEntry* entries = &room->member1;
+			for (int i = 0; i < 8; ++i)
+			{
+				if (entries[i].steamId == self)
+					return &entries[i];
+			}
+			return nullptr;
+		}
+
+		// true when the leave was started.
+		bool TryLeaveRankedPopup(uint64_t expectedLobby, const char* why)
+		{
+			if (!g_netTaskClearRequests || !OnMenus())
+				return false;
+			uint8_t* task = reinterpret_cast<uint8_t*>(GetBbcfBaseAdress()) + kNetTaskRva;
+			if (IsBadWritePtr(task, 0x370))
+				return false;
+			const uint32_t taskId = *reinterpret_cast<uint32_t*>(task);
+			const uint32_t taskState = *reinterpret_cast<uint32_t*>(task + 4);
+			const RoomMemberEntry* me = OwnEntry();
+			StuckRoom::Member meView{};
+			if (me)
+				meView = StuckRoom::Member{ me->steamId, me->seatFlags, me->matchPlayerIndex };
+			const StuckRoom::TaskDialogView dialog{ *reinterpret_cast<uint32_t*>(task + 0xAC), *reinterpret_cast<uint32_t*>(task + 0xB8),
+				*reinterpret_cast<uint32_t*>(task + 0x36C) };
+			if (!StuckRoom::CanAutoLeave(taskId, taskState, me ? &meView : nullptr, dialog))
+				return false;
+			uint64_t current = 0;
+			ReadServer(kCurrentLobby, current);
+			if (expectedLobby && current != expectedLobby)
+				return false;
+			*reinterpret_cast<uint32_t*>(task + 4) = kStateRankedLeaveMyself;
+			*reinterpret_cast<uint32_t*>(task + 0xC) = 1;
+			g_netTaskClearRequests(task);
+			LOG(1, "[LobbyFixes] leaving the ranked room in lobby %llu through the game's cancel: %s\n",
+				static_cast<unsigned long long>(current), why);
+			return true;
+		}
+
+		void PollPopupLeave()
+		{
+			if (!g_popupLeaveLobby)
+				return;
+			if (TryLeaveRankedPopup(g_popupLeaveLobby, g_popupLeaveWhy.c_str()))
+			{
+				g_popupLeaveLobby = 0;
+				return;
+			}
+			if (GetTickCount64() - g_popupLeaveSinceMs > kPopupLeaveGiveUpMs)
+			{
+				LOG(1, "[LobbyFixes] did not leave lobby %llu (%s): the popup was not open with no dialog for 10 s (task %u state 0x%X)\n",
+					static_cast<unsigned long long>(g_popupLeaveLobby), g_popupLeaveWhy.c_str(), ReadTaskField(0), ReadTaskField(4));
+				g_popupLeaveLobby = 0;
+			}
+		}
+
+		void PollPopupWatchdog()
+		{
+			const uint32_t task = ReadTaskField(0);
+			const uint32_t state = ReadTaskField(4);
+			if (!g_popupWatchdog.Update(task, state, GetTickCount64(), kPopupLimitMs))
+				return;
+			// Retried every frame while a dialog is up; the state change ends the watchdog.
+			if (TryLeaveRankedPopup(0, "the match found popup has been open for 30 s and the match never started (the automatch popup gives up at the same point)") &&
+				g_notificationBar)
+			{
+				g_notificationBar->AddNotification(L("Ranked: the match did not start within 30 seconds, so you left the room. Pick someone else.").c_str());
+			}
+		}
+
+#ifdef BBCF_DEV_TOOLS
+		// ------------------------------------------------------------------ dev test commands
+
+		// Testing the stuck-lobby repair needs our own hosted ranked lobby with a broken room
+		// table, which only a real Steam login gives, so a test copy hosts a real lobby. While
+		// "stuckroom.isolate 1" holds, that copy keeps strangers out: every lobby it creates is
+		// set not joinable (so it is not listed), any join request that still arrives is refused
+		// as full (0x34 reason 2, what the game answers for a full room), and it joins nobody.
+		//   stuckroom.isolate 1|0
+		//   stuckroom.corrupt hostbit   our entry loses the host bit (the msg-2 snapshot case)
+		//   stuckroom.corrupt reset     the room table is reset (the guest role ended)
+		bool g_devIsolate = false;
+		uint64_t g_devUnjoinableLobby = 0;
+
+		void DevIsolateTick()
+		{
+			if (!g_devIsolate)
+				return;
+			uint64_t own = 0;
+			uint8_t hostState = 0;
+			ReadServer(kCreateObjLobby, own);
+			ReadServer(0x25DD, hostState);
+			ISteamMatchmaking* mm = RealMatchmaking();
+			if (own && hostState == kHostStateHosting && own != g_devUnjoinableLobby && mm)
+			{
+				mm->SetLobbyJoinable(CSteamID(own), false);
+				g_devUnjoinableLobby = own;
+				LOG(1, "[LobbyFixes] [dev] isolate: lobby %llu set not joinable\n", static_cast<unsigned long long>(own));
+			}
+		}
+
+		void RegisterDevCommands()
+		{
+			static bool done = false;
+			if (done || !TestLink::TestCopy())
+				return;
+			done = true;
+			TestLink::RegisterCommand("stuckroom.isolate", [](const std::string& a) {
+				g_devIsolate = a != "0";
+				LOG(1, "[LobbyFixes] [dev] isolate %d\n", g_devIsolate ? 1 : 0);
+			});
+			TestLink::RegisterCommand("stuckroom.corrupt", [](const std::string& a) {
+				uint8_t hostState = 0;
+				ReadServer(0x25DD, hostState);
+				const uint32_t task = ReadTaskField(0);
+				if (!g_devIsolate || hostState != kHostStateHosting || task != StuckRoom::kTaskRankedMenu)
+				{
+					LOG(1, "[LobbyFixes] [dev] corrupt refused: isolate %d host %u task %u\n", g_devIsolate ? 1 : 0, hostState, task);
+					return;
+				}
+				if (a == "reset" && g_roomResetLocal)
+				{
+					g_roomResetLocal();
+					LOG(1, "[LobbyFixes] [dev] corrupt: room table reset while hosting\n");
+				}
+				else if (a == "hostbit")
+				{
+					RoomMemberEntry* me = const_cast<RoomMemberEntry*>(OwnEntry());
+					if (me)
+					{
+						me->seatFlags &= ~StuckRoom::kFlagHost;
+						LOG(1, "[LobbyFixes] [dev] corrupt: our entry flags now 0x%X\n", me->seatFlags);
+					}
+				}
+			});
+		}
+
+		// 0x33 from anyone while isolated: refused as full, never reaches the game.
+		bool DevRefuseJoin(uint64_t remote, uint16_t type)
+		{
+			if (!g_devIsolate || type != 0x33)
+				return false;
+			const uint8_t reject[8] = { 0x06, 0x00, 0x06, 0x00, 0x34, 0x00, 0x02, 0x00 };   // wire len, len, type, reason 2
+			if (g_interfaces.pSteamNetworkingWrapper && g_interfaces.pSteamNetworkingWrapper->m_SteamNetworking)
+				g_interfaces.pSteamNetworkingWrapper->m_SteamNetworking->SendP2PPacket(CSteamID(remote), reject, sizeof(reject), k_EP2PSendUnreliable, 0);
+			LOG(1, "[LobbyFixes] [dev] isolate: refused a join request from %llu\n", static_cast<unsigned long long>(remote));
+			return true;
+		}
+#endif
+	}
+
+	bool DevBlocksJoin()
+	{
+#ifdef BBCF_DEV_TOOLS
+		return g_devIsolate;
+#else
+		return false;
+#endif
 	}
 
 	bool Enabled()
@@ -418,6 +724,15 @@ namespace LobbyFixes
 		{
 			LOG(1, "[LobbyFixes] QoS functions did not match; results past the 20th stay unrated\n");
 		}
+
+		if (std::memcmp(reinterpret_cast<const void*>(gameBase + kRoomResetLocalRva), kRoomResetLocalEntry, sizeof(kRoomResetLocalEntry)) == 0)
+			g_roomResetLocal = reinterpret_cast<RoomResetLocal_t>(gameBase + kRoomResetLocalRva);
+		else
+			LOG(1, "[LobbyFixes] Room_ResetLocal did not match; a stuck lobby is closed without resetting the room table\n");
+		if (std::memcmp(reinterpret_cast<const void*>(gameBase + kNetTaskClearRequestsRva), kNetTaskClearRequestsEntry, sizeof(kNetTaskClearRequestsEntry)) == 0)
+			g_netTaskClearRequests = reinterpret_cast<NetTaskClearRequests_t>(gameBase + kNetTaskClearRequestsRva);
+		else
+			LOG(1, "[LobbyFixes] NetTaskClearRequests did not match; stale or timed-out ranked rooms are not left automatically\n");
 
 		const uintptr_t spin = reinterpret_cast<uintptr_t>(GetBbcfBaseAdress()) + kQueueFullSpinRva;
 		if (!IsBadReadPtr(reinterpret_cast<const void*>(spin), sizeof(kQueueFullSpin)) &&
@@ -487,6 +802,10 @@ namespace LobbyFixes
 		const uint8_t* b = static_cast<const uint8_t*>(data);
 		const uint16_t length = *reinterpret_cast<const uint16_t*>(b + 2);
 		const uint16_t type = *reinterpret_cast<const uint16_t*>(b + 4);
+#ifdef BBCF_DEV_TOOLS
+		if (DevRefuseJoin(remote, type))
+			return true;
+#endif
 
 		const HostOnlyMessage* message = nullptr;
 		for (const HostOnlyMessage& m : kHostOnly)
@@ -496,7 +815,21 @@ namespace LobbyFixes
 		}
 		if (!message)
 			return false;
-		const bool fromHost = LobbyTrace::IsOwnerOfJoinedLobby(remote);
+		bool fromHost = LobbyTrace::IsOwnerOfJoinedLobby(remote);
+		if (!fromHost && type == 0x34)
+		{
+			uint64_t joinOwner = 0;
+			uint8_t joinState = 0;
+			ReadServer(kJoinOwner, joinOwner);
+			ReadServer(0x25E0, joinState);
+			if (StuckRoom::AcceptJoinReject(false, remote, joinOwner, joinState))
+			{
+				fromHost = true;
+				if (Enabled())
+					LOG(1, "[LobbyFixes] accepted \"join rejected\" (reason %u) from %llu, the player we are joining: they no longer own that lobby\n",
+						size >= 8 ? *reinterpret_cast<const uint16_t*>(b + 6) : 0u, static_cast<unsigned long long>(remote));
+			}
+		}
 		// The ranked list filter hides a host whose room is stuck (refused as full while its
 		// lobby had a free slot); it needs the refusal whether or not the fixes are on.
 		if (fromHost && type == 0x34 && size >= 8)
@@ -609,12 +942,27 @@ namespace LobbyFixes
 			g_notificationBar->AddNotification("Could not join: %s.", why);
 	}
 
+	void LeaveRankedRoom(uint64_t lobby, const char* why)
+	{
+		g_popupLeaveLobby = lobby;
+		g_popupLeaveSinceMs = GetTickCount64();
+		g_popupLeaveWhy = why ? why : "";
+	}
+
 	void Tick()
 	{
+#ifdef BBCF_DEV_TOOLS
+		RegisterDevCommands();
+		DevIsolateTick();
+#endif
+		// A requested leave (RankedStaleRoomAutoLeave) has its own setting.
+		PollPopupLeave();
 		if (!Enabled())
 			return;
 		RetryLostPings();
 		RateResultsPastTwenty();
+		RepairStuckOwnLobby();
+		PollPopupWatchdog();
 		if (g_missedLeaves.empty())
 			return;
 		const ULONGLONG now = GetTickCount64();

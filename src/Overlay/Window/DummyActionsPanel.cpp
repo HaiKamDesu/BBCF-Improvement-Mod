@@ -9,6 +9,7 @@
 #include "Core/Settings.h"
 #include "Core/interfaces.h"
 #include "Core/utils.h"
+#include "Game/Playbacks/ActionDelay.h"
 #include "Game/Playbacks/DummyActionManager.h"
 #include "Game/Playbacks/PlaybackManager.h"
 #include "Game/Playbacks/UnlimitedPlaybackManager.h"
@@ -79,8 +80,9 @@ namespace
 	int g_notationFrameCount = 0;
 	int g_animSelected = -1;
 	int g_animCategory = 3;   // 0 normals, 1 specials, 2 common, 3 all
-	// The action's own delay, for every source with a modal. File and Burst have none, so
-	// theirs is set from the row's right-click menu ("Set delay...").
+	// The action's delay override, for every source with a modal. File and Burst have none,
+	// so theirs is set from the row's right-click menu ("Set delay...").
+	bool g_actionDelayOverride = false;
 	int g_actionDelay = 0;
 	// Set when the modal opens on an existing action: the first frame that has the move list
 	// highlights that action's move, so Done without touching the list keeps it.
@@ -342,6 +344,52 @@ namespace
 		return 130.0f * LabUi::Em();
 	}
 
+	// How a delay reads next to its stepper: "3f early" in gold, or what a late or zero delay does.
+	void DelayNote(int frames, bool canFireEarly)
+	{
+		ImGui::SameLine(0.0f, 8.0f * LabUi::Em());
+		ImGui::AlignTextToFramePadding();
+		if (frames < 0)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Gold()));
+			ImGui::TextUnformatted(FormatText(L("%df early").c_str(), -frames).c_str());
+			ImGui::PopStyleColor();
+		}
+		else
+		{
+			ImGui::TextDisabled("%s", frames == 0 ? L("right away").c_str()
+				: canFireEarly ? L("late on purpose; below 0 fires early").c_str() : L("late on purpose").c_str());
+		}
+	}
+
+	// "Override action delay" and, when it is on, the action's own delay. Off, the action plays
+	// with its trigger's delay, which is stated so the choice is not made blind. Shared by the
+	// source modals and the row's "Set delay...".
+	void DrawDelayOverrideControls(TriggerType trigger, const char* id, bool* overrideOn, int* frames)
+	{
+		const bool canFireEarly = Manager::CanFireEarly(trigger);
+		const int triggerDelay = ActionDelay::Clamp(UnlimitedPlaybackManager::Instance().GetTrigger(trigger).delayFrames, canFireEarly);
+		ImGui::PushID(id);
+		const bool wasOn = *overrideOn;
+		LabUi::OptionSwitch("##override", overrideOn, L("Override action delay").c_str(),
+			FormatText(L("the trigger's is %df").c_str(), triggerDelay).c_str(),
+			canFireEarly
+				? L("Off: this action plays with the trigger's delay, like every action without its own. On: it uses the delay below instead, so one action can come out earlier or later than the rest - for example a 2A at 0 and a super at -6 on a wakeup set to -2. Negative fires early, as the trigger's own delay does.").c_str()
+				: L("Off: this action plays with the trigger's delay, like every action without its own. On: it uses the delay below instead, so one action can come out later than the rest.").c_str());
+		// Switched on: start from what it plays with now, so nothing moves until the value does.
+		if (*overrideOn && !wasOn) { *frames = triggerDelay; }
+		if (*overrideOn)
+		{
+			FieldLabel(L("Delay").c_str(), FieldColumn(), canFireEarly
+				? L("This action's own delay, in place of the trigger's. Same scale: 0 starts it so it comes out on the dummy's first actionable frame, positive is that many frames late, negative that many early.").c_str()
+				: L("This action's own delay, in place of the trigger's: frames to wait after the condition before it starts.").c_str());
+			*frames = ActionDelay::Clamp(*frames, canFireEarly);
+			LabUi::Stepper("##frames", frames, canFireEarly ? ActionDelay::kMinEarly : 0, ActionDelay::kMax, "%df");
+			DelayNote(*frames, canFireEarly);
+		}
+		ImGui::PopID();
+	}
+
 	// A plain centred confirmation, which does not need the fit-and-remember machinery the
 	// configuration modals use.
 	void CenterModalOnAppearing()
@@ -557,7 +605,14 @@ namespace
 
 		// Seed the scratch from the draft, so the form shows what is set rather than blank.
 		const Manager::Action& action = g_draft;
+		g_actionDelayOverride = action.delayOverride;
 		g_actionDelay = action.delayFrames;
+		// A new override starts from what the action plays with now, so switching it on
+		// changes nothing until the value is.
+		if (!g_actionDelayOverride)
+		{
+			g_actionDelay = Manager::Instance().EffectiveDelay(trigger, action);
+		}
 		switch (source)
 		{
 		case Manager::Source_Notation:
@@ -602,10 +657,15 @@ namespace
 	// one being edited. The only path by which the trigger list changes from a modal.
 	void CommitModal()
 	{
-		g_draft.delayFrames = (std::max)(0, g_actionDelay);
 		if (g_modalTrigger < UnlimitedPlaybackManager::Trigger_Count)
 		{
 			const TriggerType trigger = static_cast<TriggerType>(g_modalTrigger);
+			// Off keeps whatever own value the action had, so switching it back on restores it.
+			g_draft.delayOverride = g_actionDelayOverride;
+			if (g_actionDelayOverride)
+			{
+				g_draft.delayFrames = ActionDelay::Clamp(g_actionDelay, Manager::CanFireEarly(trigger));
+			}
 			if (g_modalActionIndex >= 0)
 			{
 				Manager::Instance().Replace(trigger, static_cast<size_t>(g_modalActionIndex), g_draft);
@@ -861,10 +921,7 @@ namespace
 			// The conditions the game counts toward, so the only ones that can be
 			// anticipated: blockstun and hitstun count down, and wakeup and tech count up to
 			// the frame the dummy becomes actionable.
-			const bool canFireEarly = (trigger == UnlimitedPlaybackManager::Trigger_Gap
-				|| trigger == UnlimitedPlaybackManager::Trigger_ThrowTech
-				|| trigger == UnlimitedPlaybackManager::Trigger_Wakeup
-				|| trigger == UnlimitedPlaybackManager::Trigger_OnHitRecovery);
+			const bool canFireEarly = Manager::CanFireEarly(trigger);
 
 			SectionCaption(L("Timing").c_str());
 			BeginSection("##timing");
@@ -889,6 +946,20 @@ namespace
 			{
 				ImGui::TextDisabled("%s", config.delayFrames == 0 ? L("right away").c_str()
 					: canFireEarly ? L("late on purpose; below 0 fires early").c_str() : L("late on purpose").c_str());
+			}
+			// Which actions this is the delay of: the ones that do not set their own.
+			{
+				const Manager::Trigger& slot = Manager::Instance().Get(trigger);
+				int overriding = 0;
+				for (const Manager::Action& one : slot.actions)
+				{
+					if (one.delayOverride) { ++overriding; }
+				}
+				if (overriding > 0)
+				{
+					LabUi::Hint(FormatText(L("Used by every action without its own delay. %d of %d set their own (Override action delay).").c_str(),
+						overriding, static_cast<int>(slot.actions.size())).c_str());
+				}
 			}
 
 			FieldLabel(L("Cooldown").c_str(), column,
@@ -1253,6 +1324,7 @@ namespace
 	int g_rowModalSlot = 1;
 	int g_rowModalNewIndex = 1;
 	int g_rowModalDelay = 0;
+	bool g_rowModalDelayOverride = false;
 	std::vector<size_t> g_rowModalDelayGroup;
 	char g_rowModalName[128] = "";
 	std::vector<size_t> g_rowModalRemove;
@@ -1597,7 +1669,34 @@ namespace
 				if (strncmp(rest, "  -  ", 5) == 0) { rest += 5; }
 				textX += ImGui::CalcTextSize("  ").x;
 			}
-			LabUi::TextEllipsis(ImGui::GetWindowDrawList(), ImVec2(textX, textPos.y), rowMax.x - 2.0f, rest);
+			// The delay it plays with, at the row's right end, whenever there is one to speak of:
+			// its own ("Override action delay") in the accent colour, the trigger's in the faint one.
+			float textEnd = rowMax.x - 2.0f;
+			if (trigger != UnlimitedPlaybackManager::Trigger_OnLoop)
+			{
+				const int delay = manager.EffectiveDelay(trigger, action);
+				if (action.delayOverride || delay != 0)
+				{
+					const std::string tag = action.delayOverride
+						? FormatText(L("%df (own)").c_str(), delay)
+						: FormatText(L("%df (trigger)").c_str(), delay);
+					const float tagWidth = ImGui::CalcTextSize(tag.c_str()).x;
+					const float tagX = rowMax.x - 4.0f - tagWidth;
+					if (tagX > textX + 40.0f * LabUi::Em())
+					{
+						ImGui::GetWindowDrawList()->AddText(ImVec2(tagX, textPos.y),
+							action.delayOverride ? LabUi::Accent() : LabUi::Faint(), tag.c_str());
+						textEnd = tagX - 8.0f * LabUi::Em();
+						if (ImGui::IsMouseHoveringRect(ImVec2(tagX, rowMin.y), rowMax) && !ImGui::IsDragDropActive())
+						{
+							ImGui::SetTooltip("%s", action.delayOverride
+								? L("This action's own delay (Override action delay). Change it with Edit or right-click > Set delay...").c_str()
+								: L("The trigger's delay, which every action without its own plays with. Give this one its own with Edit or right-click > Set delay...").c_str());
+						}
+					}
+				}
+			}
+			LabUi::TextEllipsis(ImGui::GetWindowDrawList(), ImVec2(textX, textPos.y), textEnd, rest);
 			ImGui::PopStyleColor();
 		}
 
@@ -1718,7 +1817,9 @@ namespace
 		{
 			strncpy_s(g_rowModalName, Manager::ActionName(slot.actions[index]).c_str(), sizeof(g_rowModalName) - 1);
 			g_rowModalNewIndex = index + 1;
-			g_rowModalDelay = slot.actions[index].delayFrames;
+			const Manager::Action& action = slot.actions[index];
+			g_rowModalDelayOverride = action.delayOverride;
+			g_rowModalDelay = action.delayOverride ? action.delayFrames : Manager::Instance().EffectiveDelay(trigger, action);
 		}
 	}
 
@@ -1838,15 +1939,12 @@ namespace
 				g_rowModalDelayGroup.size() > 1
 					? FormatText(L("For these %d actions").c_str(), static_cast<int>(g_rowModalDelayGroup.size())).c_str()
 					: about.c_str());
-			FieldLabel(L("Frames").c_str(), 70.0f * em, nullptr);
-			g_rowModalDelay = (std::max)(0, g_rowModalDelay);
-			LabUi::Stepper("##set_delay", &g_rowModalDelay, 0, 999, "%df");
-			LabUi::Hint(L("Frames to wait, once the trigger has fired and picked this action, before the action plays. Comes on top of the trigger's own delay, and each action on a trigger has its own.").c_str());
+			DrawDelayOverrideControls(trigger, "##set_delay", &g_rowModalDelayOverride, &g_rowModalDelay);
 			ImGui::Dummy(ImVec2(0.0f, 4.0f * em));
 			const int answer = DialogFooter(L("Done").c_str());
 			if (answer > 0)
 			{
-				manager.SetActionsDelay(trigger, g_rowModalDelayGroup, g_rowModalDelay);
+				manager.SetActionsDelay(trigger, g_rowModalDelayGroup, g_rowModalDelayOverride, g_rowModalDelay);
 			}
 			close = answer != 0;
 			break;
@@ -2191,16 +2289,11 @@ namespace
 
 	// ---- the source modals ----
 
-	// The action's own delay. The same field in every source's modal.
-	void DrawActionDelayField()
+	// The action's delay. The same field in every source's modal. The loop has no delay.
+	void DrawActionDelayField(TriggerType trigger)
 	{
-		FieldLabel(L("Delay").c_str(), FieldColumn(),
-			L("Frames to wait, once the trigger has fired and picked this action, before the action plays. Comes on top of the trigger's own delay, and each action on a trigger has its own.").c_str());
-		g_actionDelay = (std::max)(0, g_actionDelay);
-		LabUi::Stepper("##action_delay", &g_actionDelay, 0, 999, "%df");
-		ImGui::SameLine(0.0f, 8.0f * LabUi::Em());
-		ImGui::AlignTextToFramePadding();
-		ImGui::TextDisabled("%s", g_actionDelay == 0 ? L("plays as the trigger fires").c_str() : L("after the trigger fires").c_str());
+		if (trigger == UnlimitedPlaybackManager::Trigger_OnLoop) { return; }
+		DrawDelayOverrideControls(trigger, "##action_delay", &g_actionDelayOverride, &g_actionDelay);
 	}
 
 	// One line of status under a field: a dot and the text, both in the colour given.
@@ -2268,7 +2361,7 @@ namespace
 			StatusLine(LabUi::Faint(), L("Nothing typed yet.").c_str());
 		}
 		ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
-		DrawActionDelayField();
+		DrawActionDelayField(trigger);
 		EndSection();
 
 		EndModalBodyAndSeparate();
@@ -2356,7 +2449,7 @@ namespace
 				g_pendingCfSlotKeepCopy ? L("stays as it is now").c_str() : L("follows the slot").c_str(),
 				L("Off: plays whatever the slot holds when the trigger fires, so re-recording the slot changes what the dummy does. On: copies the slot's recording into this action now, so it stays the same however the slot changes - and it travels with the training file.").c_str());
 		}
-		DrawActionDelayField();
+		DrawActionDelayField(trigger);
 		if (!g_cfSlotError.empty())
 		{
 			StatusLine(LabUi::Bad(), g_cfSlotError.c_str());
@@ -2563,7 +2656,7 @@ namespace
 
 		ImGui::Dummy(ImVec2(0.0f, 2.0f * em));
 		BeginSection("##anim_options");
-		DrawActionDelayField();
+		DrawActionDelayField(trigger);
 		// Lives here because it is what makes some of Naoto's own script states reachable at
 		// all, so it is part of choosing an animation rather than a setting of its own.
 		LabUi::OptionSwitch("##naoto_en", &action.naotoEnSpecials, L("Naoto: enable EN specials").c_str(),
@@ -2720,6 +2813,7 @@ namespace
 			const Manager::Trigger& slot = Manager::Instance().Get(trigger);
 			if (static_cast<size_t>(index) < slot.actions.size())
 			{
+				action.delayOverride = slot.actions[index].delayOverride;
 				action.delayFrames = slot.actions[index].delayFrames;
 			}
 			Manager::Instance().Replace(trigger, static_cast<size_t>(index), action);
@@ -2828,6 +2922,9 @@ namespace
 void DummyActionsPanel::OnDummyScriptReloaded()
 {
 	Manager::Instance().InvalidateAnimations();
+	// The open dialog's copy too: the parsed states it may point at are freed when the new
+	// character's script replaces them. The names stay, as they do in the table.
+	g_draft.animations.clear();
 }
 
 namespace
@@ -2836,7 +2933,7 @@ namespace
 	{
 #ifdef BBCF_DEV_TOOLS
 		static bool s_registered = false;
-		if (s_registered || !TestLink::Active())
+		if (s_registered || !TestLink::TestCopy())
 			return;
 		s_registered = true;
 		TestLink::RegisterCommand("dummy.ui", [](const std::string& args) {

@@ -1,6 +1,7 @@
 #include "InterfaceSettingsPage.h"
 #include "Overlay/Seasonal.h"
 
+#include "Core/Localization.h"
 #include "Core/Settings.h"
 #include "Core/interfaces.h"
 #include "D3D9EXWrapper/ScreenScaling.h"
@@ -42,10 +43,12 @@ namespace
 	}
 	const float kComboWidth = 260.0f;
 
+	// Every text on this page is a key in resource/localization/Localization.csv; the helpers
+	// below look up what they are given, so call them with the English text.
 	void Blurb(const char* text)
 	{
 		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-		ImGui::TextWrapped("%s", text);
+		ImGui::TextWrapped("%s", L(text).c_str());
 		ImGui::PopStyleColor();
 	}
 
@@ -53,49 +56,56 @@ namespace
 	void WarnText(const char* fmt, Args... args)
 	{
 		ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-		ImGui::TextWrapped(fmt, args...);
+		ImGui::TextWrapped(L(fmt).c_str(), args...);
 		ImGui::PopStyleColor();
 	}
 
-	void RowLabel(const char* label, const char* help)
+	void RowLabel(const char* englishLabel, const char* help)
 	{
+		const char* label = L(englishLabel).c_str();
 		SetLabelColumnFor(label, help != nullptr);
 		ImGui::AlignTextToFramePadding();
 		ImGui::TextUnformatted(label);
 		if (help)
 		{
 			ImGui::SameLine();
-			ImGui::ShowHelpMarker(help);
+			ImGui::ShowHelpMarker(L(help).c_str());
 		}
 		ImGui::SameLine(g_labelColumn);
 	}
 
 	// One setting: its name (with a (?) when there is more to say) and a dropdown. Each option's
 	// own explanation shows when hovering it in the open list. Returns the index picked, or -1.
-	int Dropdown(const char* label, const char* help, const char* const* options, int count, int selected,
-		const char* const* optionTips = nullptr, float comboWidth = kComboWidth)
+	// The options are looked up too, unless the caller built them already translated
+	// (translateOptions false: a label with a number formatted into it is not a key).
+	int Dropdown(const char* englishLabel, const char* help, const char* const* options, int count, int selected,
+		const char* const* optionTips = nullptr, bool translateOptions = true, float comboWidth = kComboWidth)
 	{
-		ImGui::PushID(label);
+		const auto option = [&](int i) { return translateOptions ? L(options[i]).c_str() : options[i]; };
+		ImGui::PushID(englishLabel);
+		const char* label = L(englishLabel).c_str();
 		SetLabelColumnFor(label, help != nullptr);
 		ImGui::AlignTextToFramePadding();
 		ImGui::TextUnformatted(label);
 		if (help)
 		{
 			ImGui::SameLine();
-			ImGui::ShowHelpMarker(help);
+			ImGui::ShowHelpMarker(L(help).c_str());
 		}
 		ImGui::SameLine(g_labelColumn);
 		ImGui::SetNextItemWidth(comboWidth);
 		int picked = -1;
-		const char* preview = (selected >= 0 && selected < count) ? options[selected] : "Custom";
+		const char* preview = (selected >= 0 && selected < count) ? option(selected) : L("Custom").c_str();
 		if (ImGui::BeginCombo("##combo", preview))
 		{
 			for (int i = 0; i < count; ++i)
 			{
-				if (ImGui::Selectable(options[i], i == selected))
+				ImGui::PushID(i);
+				if (ImGui::Selectable(option(i), i == selected))
 					picked = i;
+				ImGui::PopID();
 				if (optionTips && optionTips[i] && ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s", optionTips[i]);
+					ImGui::SetTooltip("%s", L(optionTips[i]).c_str());
 				if (i == selected)
 					ImGui::SetItemDefaultFocus();
 			}
@@ -178,7 +188,7 @@ namespace
 		if (GameDisplayOptions::Mode(g_game.resolutionIndex, w, h))
 		{
 			const int shape = ShapeOf(w, h);
-			snprintf(preview, sizeof(preview), "%d x %d   (%s)", w, h, shape >= 0 ? kShapes[shape].name : "other");
+			snprintf(preview, sizeof(preview), "%d x %d   (%s)", w, h, shape >= 0 ? kShapes[shape].name : L("other").c_str());
 		}
 		ImGui::SetNextItemWidth(kComboWidth);
 		if (!ImGui::BeginCombo("##resolution", preview, ImGuiComboFlags_HeightLarge))
@@ -198,7 +208,7 @@ namespace
 				if (!header)
 				{
 					header = true;
-					ImGui::SeparatorText(group < (int)_countof(kShapes) ? kShapes[group].name : "Other");
+					ImGui::SeparatorText(group < (int)_countof(kShapes) ? kShapes[group].name : L("Other").c_str());
 				}
 				char label[32];
 				snprintf(label, sizeof(label), "%d x %d##mode%d", mw, mh, i);
@@ -318,14 +328,14 @@ namespace
 			dl->PushClipRect(origin, ImVec2(origin.x + width, origin.y + height), true);
 			dl->AddRectFilled(m0, m1, IM_COL32(20, 24, 34, 200), 3.0f);
 			dl->AddRectFilled(m0, ImVec2(m1.x, m0.y + (std::max)(3.0f, 18.0f * draft.modGuiScale * toScreen * k)), Seasonal::Accent(IM_COL32(60, 90, 150, 230)), 3.0f);
-			dl->AddText(ImVec2(m0.x + 4, m0.y + 2), IM_COL32(230, 230, 240, 255), "Mod menu");
+			dl->AddText(ImVec2(m0.x + 4, m0.y + 2), IM_COL32(230, 230, 240, 255), L("Mod menu").c_str());
 			dl->PopClipRect();
 		}
 		ImGui::Dummy(ImVec2(width, height + 10));
 
 		// What it means.
 		const LONG shownW = picture.right - picture.left, shownH = picture.bottom - picture.top;
-		ImGui::TextDisabled("Your screen %dx%d.  Game at %dx%d, shown at %ldx%ld.", monW, monH, resW, resH, shownW, shownH);
+		ImGui::TextDisabled(L("Your screen %dx%d.  Game at %dx%d, shown at %ldx%ld.").c_str(), monW, monH, resW, resH, shownW, shownH);
 		if (g_game.screenMode == 2 && (resW != monW || resH != monH))
 			Blurb("Fullscreen switches your monitor to the resolution: the monitor decides how it fills the screen. Borderless lets the mod place it.");
 		else if (g_game.screenMode == 1 && !fitApplies)
@@ -339,7 +349,7 @@ namespace
 	void DrawAdvanced(settingsIni_t& draft, bool& restart)
 	{
 		ImGui::Spacing();
-		if (!ImGui::CollapsingHeader("Advanced"))
+		if (!ImGui::CollapsingHeader((L("Advanced") + "###interface_advanced").c_str()))
 			return;
 		ImGui::Indent();
 		{
@@ -382,11 +392,11 @@ namespace
 		}
 		{
 			static const char* const names[] = { "Small", "Medium", "Large", "Very large" };
-			char autoLabel[48];
-			snprintf(autoLabel, sizeof(autoLabel), "Automatic (%s here)", names[AutoMenuSize(draft) - 1]);
-			const char* options[] = { autoLabel, "Small", "Medium", "Large", "Very large" };
+			char autoLabel[96];
+			snprintf(autoLabel, sizeof(autoLabel), L("Automatic (%s here)").c_str(), L(names[AutoMenuSize(draft) - 1]).c_str());
+			const char* options[] = { autoLabel, L(names[0]).c_str(), L(names[1]).c_str(), L(names[2]).c_str(), L(names[3]).c_str() };
 			const int cur = (draft.menusize >= 0 && draft.menusize <= 4) ? draft.menusize : 0;
-			const int pick = Dropdown("Base menu size", "The size the mod's font is made at, before the GUI scale. Restart to apply.", options, 5, cur);
+			const int pick = Dropdown("Base menu size", "The size the mod's font is made at, before the GUI scale. Restart to apply.", options, 5, cur, nullptr, false);
 			if (pick >= 0)
 			{
 				draft.menusize = pick;   // enum: 0 = automatic, 1..4
@@ -454,7 +464,7 @@ bool Draw(settingsIni_t& draft)
 	if (g_gameValid)
 		DrawResolution();
 	else
-		ImGui::TextDisabled("The game's options are not loaded yet.");
+		ImGui::TextDisabled("%s", L("The game's options are not loaded yet.").c_str());
 	DrawFit(draft);
 	DrawGuiScale(draft);
 	ImGui::Spacing();

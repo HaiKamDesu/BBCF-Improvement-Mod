@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "Core/BugReport.h"
+#include "Overlay/Window/BugReportWindow.h"
 
 #include <memory>
 
@@ -77,7 +79,27 @@ void MainWindow::BeforeDraw()
 		defaultSize = ImVec2(680, 500);
 	}
 
-	ImGui::SetNextWindowSize(defaultSize, ImGuiCond_FirstUseEver);
+	// The Mod GUI scale sizes the menu with its text: the first size is scaled, and a change of
+	// scale while the game runs grows or shrinks the menu by the same factor (up to the screen),
+	// so the pages keep their room instead of crowding (at 1.0 nothing changes).
+	const float guiScale = ImGui::GetStyle().FontScaleMain > 0.0f ? ImGui::GetStyle().FontScaleMain : 1.0f;
+	static float s_sizedFor = 0.0f;
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowSize(ImVec2(defaultSize.x * guiScale, defaultSize.y * guiScale), ImGuiCond_FirstUseEver);
+	if (s_sizedFor <= 0.0f)
+		s_sizedFor = guiScale;
+	else if (s_sizedFor != guiScale)
+	{
+		if (ImGuiWindow* w = ImGui::FindWindowByName(m_windowTitle.c_str()))
+		{
+			const float k = guiScale / s_sizedFor;
+			ImVec2 size(w->SizeFull.x * k, w->SizeFull.y * k);
+			size.x = (std::min)(size.x, (std::max)(480.0f, display.x - w->Pos.x - 8));
+			size.y = (std::min)(size.y, (std::max)(320.0f, display.y - w->Pos.y - 8));
+			ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+		}
+		s_sizedFor = guiScale;
+	}
 	ImGui::SetNextWindowSizeConstraints(ImVec2(480, 320), ImVec2(1600, 1200));
 
 	// ImGui fixes the title bar's height inside Begin(), from FramePadding.y as it stands at
@@ -122,7 +144,8 @@ void MainWindow::Draw()
 	const bool pinned = JukeboxLibrary::IsInitialized() && JukeboxLibrary::Ui().pinned;
 	const float footerHeight = m_lastFooterHeight + (pinned ? m_lastPinnedHeight : 0.0f);
 
-	DrawNav(kNavWidth, -footerHeight);
+	// sized with the Mod GUI scale like the text in it (at 1.0 the plain width)
+	DrawNav(kNavWidth * ImGui::GetStyle().FontScaleMain, -footerHeight);
 	ImGui::SameLine();
 
 	ImGui::BeginChild("##mainmenu_content", ImVec2(0, -footerHeight), false);
@@ -338,6 +361,7 @@ void MainWindow::DrawNavHotkeyHints() const
 		{ HotkeyManager::Hotkey_ToggleOnlineWindow, "in-game window" },
 		{ HotkeyManager::Hotkey_ToggleOnlinePerformance, "PC & connection stats" },
 		{ HotkeyManager::Hotkey_ToggleHud,          "hide the HUD" },
+		{ HotkeyManager::Hotkey_MuteGame,           "mute the game" },
 	};
 
 	ImGui::SeparatorText(L("Keys").c_str());
@@ -450,6 +474,10 @@ void MainWindow::DrawFooter()
 				m_pWindowContainer->GetWindow(WindowType_Debug)->ToggleOpen();
 		}
 		divider();
+		// Next to Discord, where people already go to report one.
+		if (LabUi::IconButton("##ft_bugreport", LabUi::Icon_Bug, side, LabUi::Gold(), BugReportUi::ButtonTooltip(), true))
+			BugReportUi::RequestOpen(BugReportUi::Host::Window);
+		ImGui::SameLine(0.0f, gap);
 		if (LabUi::BrandButton("##ft_discord", LabUi::Brand_Discord, side, (L("Discord") + "\n" + L("The mod's Discord server: news, help, bug reports.")).c_str()))
 			ShellExecuteW(nullptr, L"open", MOD_LINK_DISCORD, nullptr, nullptr, SW_SHOWNORMAL);
 		ImGui::SameLine(0.0f, gap);

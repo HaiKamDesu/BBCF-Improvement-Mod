@@ -133,7 +133,27 @@ namespace BotEval
 	bool RealBot();
 
 	void BeginReplay(int jobIndex, int side);
-	void EndReplay();
+	// complete = false: the replay was cut short (the test stopped in it), its rows are not a whole replay's.
+	void EndReplay(bool complete = true);
+
+	// A test that was cut short (the game crashed or was closed) goes on where it stopped instead of from its first
+	// replay (2026-12-28: Toby's builds died hours into Combo edges' 2,918 replays, and each start played them all
+	// again). Every log (<plan>.out.csv, <plan>.copy<pid>.out.csv) has a <base>.commit beside it: one line
+	// "<job> <bytes>" written after each replay played to its end, the log's length with that replay's rows in it.
+	// <plan>.resume holds what the test is: the plan file's contents, the bot files it plays with and this build of the
+	// mod. Only a test that is all three the same goes on; anything else starts clean.
+	//
+	// The record matches the plan file and the bot as they are now (the plan need not be written again).
+	bool ResumeMatches(const std::wstring& planPath);
+	// At the start of a test that may go on (BotBuilder::StartEval, resume): when the record matches, the logs of the
+	// runs that stopped are kept, each cut after its last finished replay (<plan>.kept<k>.out.csv/.commit), and done
+	// says which of the plan's jobs they hold (returns how many). Otherwise everything of an earlier run goes, the
+	// record is written for this one, and it returns -1.
+	int PrepareResume(const std::wstring& planPath, int jobs, std::vector<bool>& done);
+	// The kept logs of earlier runs (put together with this run's into <plan>.out.csv).
+	std::vector<std::wstring> KeptLogs(const std::wstring& planPath);
+	// The test's results were used (its out.csv is about to go): the record, the kept logs and the copies' logs go.
+	void ForgetResume(const std::wstring& planPath);
 	// The plan rewinds (save states): the builder goes through the theater for every replay,
 	// where the game's save-state machinery is known to be up.
 	bool Rewinds();

@@ -1,3 +1,4 @@
+#include "Hooks/hooks_detours.h"
 #include "Automation.h"
 #include "Network/TestLink.h"
 #include "Core/utils.h"
@@ -1256,6 +1257,7 @@ void OnFrame()
 #ifndef BBCF_DEV_TOOLS
 	return;
 #endif
+	TestCopyHiddenTick();      // TestLink copy: stays hidden (the game shows its window again by itself)
 	if (!g_shared && (g_bootInto < 2 || g_bootIntoMenuDone))
 		return;
 	if (!g_rebase)

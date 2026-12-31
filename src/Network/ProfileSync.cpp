@@ -1461,7 +1461,7 @@ namespace
 	{
 #ifdef BBCF_DEV_TOOLS
 		static bool s_done = false;
-		if (s_done || !TestLink::Active())
+		if (s_done || !TestLink::TestCopy())
 		{
 			return;
 		}

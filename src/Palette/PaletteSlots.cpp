@@ -158,7 +158,7 @@ namespace
 		int p6, int p7, int p8, int p9, int p10, int p11);
 	void RegisterDevCommands()
 	{
-		if (!TestLink::Active())
+		if (!TestLink::TestCopy())
 			return;
 		TestLink::RegisterCommand("pal.sendcs", [](const std::string& a) {
 			int side = 0, colour = 0;

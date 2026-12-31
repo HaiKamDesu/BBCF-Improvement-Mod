@@ -2,6 +2,7 @@
 
 #include "Core/Localization.h"
 #include "Overlay/Seasonal.h"
+#include "Overlay/Widget/LabUi.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -153,7 +154,7 @@ void Heading(LabUi::Icon icon, ImU32 colour, const char* title, const char* pill
 {
 	const float em = LabUi::Em();
 	LineIcon(icon, colour, 22.0f * em);
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.35f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.35f);
 	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted(title);
 	ImGui::PopFont();

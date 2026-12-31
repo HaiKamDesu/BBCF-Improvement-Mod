@@ -891,7 +891,7 @@ namespace
     {
 #ifdef BBCF_DEV_TOOLS
         static bool s_registered = false;
-        if (s_registered || !TestLink::Active())
+        if (s_registered || !TestLink::TestCopy())
             return;
         s_registered = true;
         TestLink::RegisterCommand("scr.ui", [](const std::string& what) {
@@ -1418,8 +1418,8 @@ bool ScrWindow::EnsureDummyScriptFresh(bool allowReparse)
     }
 
     std::vector<scrState*> states = parse_scr_guarded(GetBbcfBaseAdress(), TrainingSide::DummyPlayerNum());
+    // Frees the previous character's states; everything above has let go of them.
     TrainingSide::Dummy().SetScrStates(states);
-    TrainingSide::Dummy().states = states;
     p2_old_char_data = (void*)TrainingSide::Dummy().GetData();
     for (auto& state : states) {
         if (state->name == "CmnActBurstBegin") {

@@ -2820,7 +2820,7 @@ void PaletteEditorModal::DrawDetailsPreview()
 
 	const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
 	const float captionTop = areaMax.y - captionHeight;
-	ImGui::PushFont(NULL, ImGui::GetFontSize() * 1.3f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.3f);
 	const ImVec2 titleSize = ImGui::CalcTextSize(title.c_str());
 	draw->AddText(ImVec2(origin.x + (area.x - titleSize.x) * 0.5f, captionTop),
 		ImGui::GetColorU32(name.empty() ? ImGuiCol_TextDisabled : ImGuiCol_Text), title.c_str());
@@ -2835,7 +2835,7 @@ void PaletteEditorModal::DrawDetailsPreview()
 void PaletteEditorModal::DrawDetailsForm()
 {
 	const float em = LabUi::Em();
-	ImGui::PushFont(NULL, ImGui::GetFontSize() * 1.2f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.2f);
 	ImGui::TextUnformatted(L("Name and save").c_str());
 	ImGui::PopFont();
 

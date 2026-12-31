@@ -1129,7 +1129,7 @@ void PaletteEditorWindow::ShowOnlinePaletteResetButton(Player& playerHandle, uin
 	CharIndex charIndex = (CharIndex)playerHandle.GetData()->charIndex;
 
 	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-	ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.85f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 0.85f);
 	CenteredText(btnText);
 	ImGui::PopFont();
 	ImGui::PopStyleColor();
@@ -1366,7 +1366,7 @@ void PaletteEditorWindow::ShowPaletteSelectButton(Player& playerHandle, const ch
 	// The player label is small and grey on purpose: it is a heading, and it should not
 	// compete with the thing it is labelling.
 	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-	ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.85f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 0.85f);
 	CenteredText(btnText);
 	ImGui::PopFont();
 	ImGui::PopStyleColor();

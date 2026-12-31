@@ -156,7 +156,7 @@ namespace Updater
 		// install that far along, "error" = a failed install, "off" = back to no update.
 		// Inert: m_hasUpdate stays false, so Update and Skip do nothing.
 		static bool s_devCommands = false;
-		if (!s_devCommands && TestLink::Active())
+		if (!s_devCommands && TestLink::TestCopy())
 		{
 			s_devCommands = true;
 			TestLink::RegisterCommand("update.fake", [this](const std::string& args) {

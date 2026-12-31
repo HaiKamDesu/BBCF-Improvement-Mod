@@ -441,6 +441,11 @@ SteamAPICall_t SteamMatchmakingWrapper::JoinLobby(CSteamID steamIDLobby)
 		static_cast<unsigned long long>(ownerSteamId));
 	RankedListConnectionFilter::GetInstance().OnJoinLobbyAttempt(steamIDLobby.ConvertToUint64(), ownerSteamId);
 
+	if (LobbyFixes::DevBlocksJoin())
+	{
+		LOG(1, "[LobbyFixes] [dev] isolate: JoinLobby(%llu) blocked\n", static_cast<unsigned long long>(steamIDLobby.ConvertToUint64()));
+		return k_uAPICallInvalid;
+	}
 	const SteamAPICall_t call = m_SteamMatchmaking->JoinLobby(steamIDLobby);
 	LobbyTrace::OnJoinLobby(steamIDLobby.ConvertToUint64(), ownerSteamId, static_cast<uint64_t>(call), _ReturnAddress());
 	return call;

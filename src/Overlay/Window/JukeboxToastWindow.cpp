@@ -39,7 +39,7 @@ void JukeboxToastWindow::Update()
 	const double now = ImGui::GetTime();
 	MusicShare::Notice n;
 	while (MusicShare::PopNotice(n))
-		m_notices.push_back({ n.text, n.good, now + kNotice });
+		m_notices.push_back({ n.text, n.good, now + (std::max)(kNotice, n.text.size() / 15.0) });   // long ones stay longer to be read
 	m_notices.erase(std::remove_if(m_notices.begin(), m_notices.end(), [&](const Shown& s) { return s.until < now; }), m_notices.end());
 	while (m_notices.size() > 3) m_notices.erase(m_notices.begin());
 
@@ -156,7 +156,7 @@ void JukeboxToastWindow::Update()
 			for (const Shown& s : m_notices)
 			{
 				if (!requests.empty() || !waiting.empty()) ImGui::Spacing();
-				header(s.text, s.good ? LabUi::Text() : LabUi::Soft());
+				GameToast::Header(LabUi::Icon_Note, s.text, s.good ? LabUi::Text() : LabUi::Soft(), true);   // long ones wrap (the slow-link notice)
 			}
 		}
 		if (hovered) m_expandedAt = now;

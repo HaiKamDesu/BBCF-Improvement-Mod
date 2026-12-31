@@ -463,9 +463,56 @@ const char* CheckWhat(Check check)
 	}
 }
 
-std::string ReasonText(const Row& row, bool localized)
+bool IsReplayServer(Check check)
+{
+	return check == Check_Search || check == Check_Downloads || check == Check_Uploads || check == Check_Website;
+}
+
+bool IsDownStatus(int httpStatus)
+{
+	return httpStatus == 502 || httpStatus == 503 || httpStatus == 504 || (httpStatus >= 520 && httpStatus <= 524);
+}
+
+Verdict Judge(const Snapshot& s)
+{
+	if (!s.done)
+		return Verdict_Running;
+	bool allOk = true;
+	for (const Row& row : s.rows)
+		allOk = allOk && row.state == State_Ok;
+	if (allOk)
+		return Verdict_AllGood;
+	// Down for everyone: something else answered from here (so the connection works), and the
+	// replay server's failures are a server saying it is down - an HTTP 5xx "down" from it or
+	// the Cloudflare in front of it (its answer came back, so nothing blocked the way), or
+	// every failure being a refused connection (a server that is not running). 2026-12-29:
+	// Apache answered 503, Cloudflare 521, ports 5000/2000 refused, for ten hours.
+	const bool otherOk = s.rows[Check_Update].state == State_Ok || s.rows[Check_Backup].state == State_Ok;
+	bool httpDown = false, anyFailed = false, allRefusedOrDown = true;
+	for (int c = 0; c < Check_Count; ++c)
+	{
+		const Row& row = s.rows[c];
+		if (!IsReplayServer((Check)c) || row.state != State_Failed)
+			continue;
+		anyFailed = true;
+		const bool down = row.reason == Reason_Http && IsDownStatus(row.code);
+		httpDown = httpDown || down;
+		allRefusedOrDown = allRefusedOrDown && (down || row.reason == Reason_Refused);
+	}
+	// Refused alone is only "down" while the backup search (another server, another host)
+	// answered: both refusing at once is this connection (a firewall, a block, a hosts file),
+	// not two servers going down together. A 5xx came from the server itself either way.
+	const bool backupFailed = s.rows[Check_Backup].state == State_Failed;
+	if (otherOk && anyFailed && (httpDown || (allRefusedOrDown && !backupFailed)))
+		return Verdict_ServerDown;
+	return Verdict_CantReach;
+}
+
+std::string ReasonText(const Row& row, bool localized, Check check)
 {
 	auto T = [localized](const char* key) { return localized ? L(key) : std::string(key); };
+	if (row.reason == Reason_Http && IsDownStatus(row.code))
+		return FormatText(T(IsReplayServer(check) ? "The replay server is down (HTTP %d)" : "The server is down (HTTP %d)").c_str(), row.code);
 	switch (row.reason)
 	{
 	case Reason_Dns: return T("The server's name could not be found (DNS)");
@@ -487,11 +534,10 @@ std::string ResultsText()
 	const Snapshot s = Get();
 	if (!s.started)
 		return std::string();
-	bool allOk = s.done;
-	for (const Row& row : s.rows)
-		allOk = allOk && row.state == State_Ok;
+	const Verdict verdict = Judge(s);
 	std::string text = FormatText("[ConnectionTest] BBCF Improvement Mod %s, test of %s%s: %s\n", MOD_VERSION, s.when.c_str(),
-		s.simulated ? " (SIMULATED FAILURES)" : "", !s.done ? "still running" : allOk ? "all good" : "some services can't be reached");
+		s.simulated ? " (SIMULATED FAILURES)" : "", verdict == Verdict_Running ? "still running" : verdict == Verdict_AllGood ? "all good"
+		: verdict == Verdict_ServerDown ? "the replay server is down for everyone (not this connection)" : "some services can't be reached");
 	for (int c = 0; c < Check_Count; ++c)
 	{
 		const Row& row = s.rows[c];
@@ -499,7 +545,7 @@ std::string ResultsText()
 		if (row.state == State_Ok || row.state == State_Failed)
 			text += FormatText(" %5d ms", row.ms);
 		if (row.state != State_Ok && row.reason != Reason_None)
-			text += "  " + ReasonText(row, false);
+			text += "  " + ReasonText(row, false, (Check)c);
 		text += "\n";
 	}
 	return text;

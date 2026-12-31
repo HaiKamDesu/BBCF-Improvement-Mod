@@ -83,7 +83,7 @@ namespace ControllerSettings
                 static std::string s_devOpen;
 #ifdef BBCF_DEV_TOOLS
                 static bool s_registered = false;
-                if (!s_registered && TestLink::Active())
+                if (!s_registered && TestLink::TestCopy())
                 {
                         s_registered = true;
                         TestLink::RegisterCommand("ctllegacy.ui", [](const std::string& what) { s_devOpen = what; });

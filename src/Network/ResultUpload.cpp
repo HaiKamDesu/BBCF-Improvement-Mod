@@ -837,7 +837,7 @@ void ResultUpload::Tick()
 
 #ifdef BBCF_DEV_TOOLS
 	static bool testRegistered = false;
-	if (!testRegistered && TestLink::Active())
+	if (!testRegistered && TestLink::TestCopy())
 	{
 		testRegistered = true;
 		TestLink::RegisterCommand("result.quittest", [](const std::string&) {
@@ -977,7 +977,7 @@ void ResultUpload::DrawQuitPrompt()
 	if (ImGui::Begin("##resultuploadquit", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
 		ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse))
 	{
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.25f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.25f);
 		ImGui::TextUnformatted(L("Saving your last results...").c_str());
 		ImGui::PopFont();
 		ImGui::PushTextWrapPos(0.0f);

@@ -14,6 +14,7 @@ namespace GameToast
 	enum Slot
 	{
 		Slot_Freeze,    // "paused by the mod": nearest the timer, it is about the match itself
+		Slot_Mute,      // "game muted by the mod"
 		Slot_Jukebox,
 		Slot_Count
 	};
@@ -24,5 +25,6 @@ namespace GameToast
 	void End(Slot slot);
 
 	// A row: an icon in the accent colour and a line of text beside it.
-	void Header(LabUi::Icon icon, const std::string& text, ImU32 colour);
+	// wrap: the text breaks at the window's width (only in a fixed-width toast).
+	void Header(LabUi::Icon icon, const std::string& text, ImU32 colour, bool wrap = false);
 }

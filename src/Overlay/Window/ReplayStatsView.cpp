@@ -34,6 +34,7 @@
 #include <thread>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using ReplayDb::JsonValue;
@@ -176,7 +177,7 @@ namespace
 
 	void TextSized(float scale, const ImVec4& c, const std::string& text)
 	{
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
+		LabUi::PushFontPx(ImGui::GetFontSize() * scale);
 		TextColoured(c, text);
 		ImGui::PopFont();
 	}
@@ -208,7 +209,7 @@ namespace
 	void DrawFitted(ImDrawList* draw, ImVec2 at, float width, const ImVec4& colour, const std::string& text, float scale = 1.0f,
 		const std::string& tooltip = std::string())
 	{
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
+		LabUi::PushFontPx(ImGui::GetFontSize() * scale);
 		bool cut = false;
 		const std::string shown = Fit(text, width, &cut);
 		draw->AddText(at, Col(colour), shown.c_str());
@@ -231,7 +232,13 @@ namespace
 		{
 			TextSized(1.15f, Pal().text, title);
 			if (!subtitle.empty())
-				TextColoured(Pal().textFaint, subtitle);
+			{
+				// cut to the card (a big Mod GUI scale), all of it on hover
+				bool cut = false;
+				TextColoured(Pal().textFaint, Fit(subtitle, ImGui::GetContentRegionAvail().x, &cut));
+				if (cut && ImGui::IsItemHovered())
+					ImGui::SetTooltip("%s", subtitle.c_str());
+			}
 			ImGui::Dummy(ImVec2(0, 4));
 		}
 		return open;
@@ -242,7 +249,7 @@ namespace
 	void RankBadge(long long rank, float scale = 0.9f)
 	{
 		const std::string text = RankText(rank);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
+		LabUi::PushFontPx(ImGui::GetFontSize() * scale);
 		const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
 		const ImVec2 p = ImGui::GetCursorScreenPos();
 		const ImVec2 size(ts.x + 16, ts.y + 6);
@@ -259,7 +266,7 @@ namespace
 	void RankBadgeAt(ImDrawList* draw, float x, float midY, long long rank)
 	{
 		const std::string t = RankText(rank);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.9f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.9f);
 		const ImVec2 ts = ImGui::CalcTextSize(t.c_str());
 		const ImVec4 c = RankColour(rank);
 		const ImVec2 a(x, midY - ts.y * 0.5f - 3), z(x + ts.x + 16, midY + ts.y * 0.5f + 3);
@@ -358,6 +365,14 @@ namespace
 	{
 		bool changed = false;
 		const std::string shown = character >= 0 ? CharName(character) : anyText;
+		// Never narrower than its widest choice (the "any" text in a long translation, or the
+		// longest name behind its icon): the same width whatever is picked, so nothing moves.
+		{
+			float widest = ImGui::CalcTextSize(anyText.c_str()).x;
+			for (int c = 0; c < kCharacters; ++c)
+				widest = (std::max)(widest, ImGui::CalcTextSize(("      " + CharName(c)).c_str()).x);
+			width = (std::max)(width, widest + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetFrameHeight());
+		}
 		ImGui::SetNextItemWidth(width);
 		const float icon = Em() * 1.4f;
 		const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -396,13 +411,28 @@ namespace
 	}
 
 	// A row of labelled filters, every label at the same height: Field("Rank"); control; EndField().
+	// A field that would run past the window's edge starts a new row (a big Mod GUI scale or a long
+	// translation): its width is the one it had last frame.
 	struct Filters
 	{
 		float y = ImGui::GetCursorPosY();
 		bool first = true;
-		void Field(const std::string& label)
+		ImGuiID field = 0;
+		int index = 0;
+		static std::unordered_map<ImGuiID, float>& Widths() { static std::unordered_map<ImGuiID, float> w; return w; }
+		// need > 0: the field's width, when known up front
+		void Field(const std::string& label, float need = 0.0f)
 		{
-			if (!first)
+			field = ImGui::GetID(("##filterfield" + std::to_string(index++) + label).c_str());   // two " " fields stay apart
+			if (need <= 0.0f)
+			{
+				const auto it = Widths().find(field);
+				need = it != Widths().end() ? it->second : 0.0f;
+			}
+			if (!first && need > 0.0f &&
+				ImGui::GetItemRectMax().x + Em() * 1.2f + need > ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x)
+				y = ImGui::GetCursorPosY();
+			else if (!first)
 				ImGui::SameLine(0, Em() * 1.2f);
 			first = false;
 			ImGui::SetCursorPosY(y);
@@ -411,13 +441,19 @@ namespace
 			ImGui::BeginGroup();
 			TextColoured(Pal().textFaint, label);
 		}
-		void EndField() { ImGui::EndGroup(); }
+		void EndField()
+		{
+			ImGui::EndGroup();
+			Widths()[field] = ImGui::GetItemRectSize().x;
+		}
 	};
 
 	template <size_t N, typename T>
 	bool Choice(const char* id, int& value, const T(&choices)[N], float width)
 	{
 		bool changed = false;
+		for (int i = 0; i < (int)N; ++i)   // fits its longest choice in any language
+			width = (std::max)(width, ImGui::CalcTextSize(L(choices[i].label).c_str()).x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetFrameHeight());
 		ImGui::SetNextItemWidth(width);
 		if (ImGui::BeginCombo(id, L(choices[value].label).c_str()))
 		{
@@ -438,7 +474,7 @@ namespace
 		const std::string& tip = std::string())
 	{
 		ImDrawList* draw = ImGui::GetWindowDrawList();
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 		const float arrow = current ? ImGui::GetFontSize() * 0.9f : 0.0f;
 		bool cut = false;
 		const std::string shown = Fit(title, width - arrow, &cut);
@@ -719,15 +755,18 @@ namespace
 		bool clicked = false;
 		if (BeginCard(id, "", "", ImVec2(width, h)))
 		{
-			TextColoured(Pal().textSoft, label);
-			TextSized(2.0f, Pal().text, value);
-			TextColoured(Pal().textFaint, note);
+			const float textW = ImGui::GetContentRegionAvail().x;
+			TextColoured(Pal().textSoft, Fit(label, textW));
+			TextSized(2.0f, Pal().text, Fit(value, textW / 2.0f));
+			TextColoured(Pal().textFaint, Fit(note, textW));
 			bool sparkTip = false;
-			if (spark && spark->size() > 1)
+			// the bars start right of the words (a big Mod GUI scale makes them wider)
+			const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+			const float wordsEnd = 20 + (std::max)(ImGui::CalcTextSize(label.c_str()).x, ImGui::CalcTextSize(note.c_str()).x) + Em() * 0.8f;
+			if (spark && spark->size() > 1 && ws.x - 18 - (std::max)(ws.x * 0.52f, wordsEnd) >= Em() * 3)
 			{
 				// the last 30 days as a small area under the numbers
-				const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-				const float x0 = wp.x + ws.x * 0.52f, x1 = wp.x + ws.x - 18, y0 = wp.y + 18, y1 = wp.y + ws.y - 18;
+				const float x0 = wp.x + (std::max)(ws.x * 0.52f, wordsEnd), x1 = wp.x + ws.x - 18, y0 = wp.y + 18, y1 = wp.y + ws.y - 18;
 				const size_t n = (std::min)((size_t)30, spark->size());
 				const size_t first = spark->size() - n;
 				int top = 1;
@@ -801,7 +840,10 @@ namespace
 			for (const auto& c : g_over.chars) { total += c.games; top = (std::max)(top, c.games); }
 			ImGui::BeginChild("list", ImVec2(0, 0), ImGuiChildFlags_None);
 			const float icon = Em() * 1.9f;
-			const float nameW = Em() * 7.5f, barW = (std::max)(60.0f, ImGui::GetContentRegionAvail().x - icon - nameW - Em() * 9.5f);
+			// right of the bar: "6%  51% wins", room measured so a long translation isn't cut
+			const float figuresW = ImGui::CalcTextSize("100%").x + Em() + ImGui::CalcTextSize(FormatText(L("%s wins").c_str(), "100%").c_str()).x
+				+ ImGui::GetStyle().ItemSpacing.x * 2 + Em() * 0.5f;
+			const float nameW = Em() * 7.5f, barW = (std::max)(60.0f, ImGui::GetContentRegionAvail().x - icon - nameW - (std::max)(Em() * 9.5f, figuresW));
 			ImDrawList* draw = ImGui::GetWindowDrawList();
 			for (const auto& c : g_over.chars)
 			{
@@ -884,7 +926,7 @@ namespace
 			ImGui::InputInt("##mug", &g.muMinGames, 100, 1000);
 			g.muMinGames = (std::max)(0, g.muMinGames);
 			f.EndField();
-			f.Field(" ");
+			f.Field(" ", ImGui::CalcTextSize(L("Ignore LV1 / AUTH players").c_str()).x + ImGui::GetFrameHeight() + 12);
 			ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4);
 			RankedSwitch("mu");
 			f.EndField();
@@ -955,13 +997,15 @@ namespace
 					x += icon + 8;
 					const std::string a = CharName(r.a), vs = L("vs"), b = CharName(r.b);
 					const float textY = mid - Em() * 0.5f;
-					draw->AddText(ImVec2(x, textY), Col(Pal().text), a.c_str());
-					x = p.x + (std::max)(icon + 8 + Em() * 6.5f, (nameW - icon * 2) * 0.42f);
+					// the names cut to their columns (a big Mod GUI scale), never under the bar
+					const float vsX = p.x + (std::max)(icon + 8 + Em() * 6.5f, (nameW - icon * 2) * 0.42f);
+					draw->AddText(ImVec2(x, textY), Col(Pal().text), Fit(a, vsX - x - 6).c_str());
+					x = vsX;
 					draw->AddText(ImVec2(x, textY), Col(Pal().textFaint), vs.c_str());
 					x += ImGui::CalcTextSize(vs.c_str()).x + 10;
 					CharacterIcon::Draw(draw, r.b, ImVec2(x, mid - icon * 0.5f), ImVec2(x + icon, mid + icon * 0.5f));
 					x += icon + 8;
-					draw->AddText(ImVec2(x, textY), Col(Pal().textSoft), b.c_str());
+					draw->AddText(ImVec2(x, textY), Col(Pal().textSoft), Fit(b, xRate - x - 8).c_str());
 					const float barW = rateW - Em() * 4;
 					const ImVec4 rc = DbTheme::RateColour(0.5 + (r.rate - 0.5) * 2.5);
 					RateBarAt(draw, xRate, mid, barW, r.rate);
@@ -970,7 +1014,7 @@ namespace
 					if (hovered)
 					{
 						Hand();
-						ImGui::SetTooltip("%s %s %s %s %s\n%s\n\n%s", a.c_str(), L("wins").c_str(), Percent(r.rate).c_str(), L("against").c_str(), b.c_str(),
+						ImGui::SetTooltip("%s\n%s\n\n%s", FormatText(L("%s wins %s against %s").c_str(), a.c_str(), Percent(r.rate).c_str(), b.c_str()).c_str(),
 							FormatText(L("%s wins out of %s games").c_str(), Num(r.wins).c_str(), Num(r.games).c_str()).c_str(),
 							L("Click: the replays of this matchup").c_str());
 					}
@@ -1025,7 +1069,7 @@ namespace
 				const std::string n = Short(b[i].n);
 				const ImVec2 ns = ImGui::CalcTextSize(n.c_str());
 				draw->AddText(ImVec2(o.x + i * bw + (bw - ns.x) * 0.5f, a.y - ns.y - 2), Col(hover ? Pal().text : Pal().textSoft), n.c_str());
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 				const ImVec2 ls = ImGui::CalcTextSize(b[i].label.c_str());
 				draw->AddText(ImVec2(o.x + i * bw + (bw - ls.x) * 0.5f, o.y + chartH + 6), Col(b[i].colour), b[i].label.c_str());
 				ImGui::PopFont();
@@ -1122,7 +1166,7 @@ namespace
 				}
 				if (i % every == 0 || i == n - 1)
 				{
-					ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+					LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 					const ImVec2 ls = ImGui::CalcTextSize(bars[i].label.c_str());
 					const float lx = o.x + i * bw + (bw - ls.x) * 0.5f;
 					if (lx > lastLabelEnd + 8)   // the last one only when it does not run into the one before
@@ -1325,20 +1369,28 @@ namespace
 	struct PlayerColumns
 	{
 		float pos, avatar, name, chars, rank, rate, games, uploads, last, right;
+		bool showUploads = true;
 		PlayerColumns(float x, float width)
 		{
 			const float em = Em();
-			right = x + width;
-			last = right - em * 7.5f;
-			uploads = last - em * 6.5f;
-			games = uploads - em * 6.5f;
-			rate = games - em * 9.5f;
-			rank = rate - em * 7.0f;
-			const float charsW = (std::max)(em * 7.0f, (std::min)(em * 15.0f, width * 0.17f));
-			chars = rank - charsW;
 			pos = x + 12;
 			avatar = x + em * 3.0f;
 			name = avatar + em * 2.4f + 12;
+			// Too narrow for the names (a big Mod GUI scale): the uploads column goes first, then
+			// the characters column narrows to its first icons.
+			float charsW = (std::max)(em * 7.0f, (std::min)(em * 15.0f, width * 0.17f));
+			const float fixedW = em * (7.5f + 6.5f + 6.5f + 9.5f + 7.0f);
+			if (x + width - fixedW - charsW - name < em * 10.0f)
+				showUploads = false;
+			if (x + width - fixedW + em * 6.5f - charsW - name < em * 10.0f)
+				charsW = em * 4.5f;
+			right = x + width;
+			last = right - em * 7.5f;
+			uploads = showUploads ? last - em * 6.5f : last;
+			games = uploads - em * 6.5f;
+			rate = games - em * 9.5f;
+			rank = rate - em * 7.0f;
+			chars = rank - charsW;
 		}
 	};
 
@@ -1431,7 +1483,8 @@ namespace
 		RateBarAt(draw, col.rate, mid, barW, rate);
 		text(col.rate + barW + 10, DbTheme::RateColour(rate), Percent(rate));
 		text(col.games, Pal().textSoft, Num(games));
-		text(col.uploads, Pal().textFaint, Num(v.Int("uploads")));
+		if (col.showUploads)
+			text(col.uploads, Pal().textFaint, Num(v.Int("uploads")));
 		text(col.last, Pal().textFaint, Ago(v.Str("last_played")));
 		if (hovered)
 		{
@@ -1549,11 +1602,11 @@ namespace
 		{
 			std::string sub;
 			if (friends)
-				sub = FormatText(L("%s players").c_str(), Num((long long)merged.size()).c_str());
+				sub = FormatText(L("%s players (count)").c_str(), Num((long long)merged.size()).c_str());
 			else if (first.json)
 			{
 				const long long total = first.json->Int("total");
-				sub = FormatText(L("%s players").c_str(), Num(total).c_str());
+				sub = FormatText(L("%s players (count)").c_str(), Num(total).c_str());
 			}
 			if (g.character >= 0 && g.opponent >= 0)
 			{
@@ -1623,8 +1676,9 @@ namespace
 		title("##h4", col.rate, col.games - col.rate - 4, L("WIN RATE"), Sort_WinRate,
 			L("Sorted by win rate adjusted for how many games it comes from: 30 wins out of 40 ranks above 3 out of 3."));
 		title("##h5", col.games, col.uploads - col.games - 4, L("GAMES"), Sort_Games);
-		title("##h7", col.uploads, col.last - col.uploads - 4, L("UPLOADED"), Sort_Uploads,
-			L("Replays they uploaded themselves: they were the one who recorded the match"));
+		if (col.showUploads)
+			title("##h7", col.uploads, col.last - col.uploads - 4, L("UPLOADED"), Sort_Uploads,
+				L("Replays they uploaded themselves: they were the one who recorded the match"));
 		title("##h6", col.last, col.right - col.last, L("LAST PLAYED"), Sort_Recent);
 		ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + Em() * 1.2f));
 		ImGui::Dummy(ImVec2(width, 0));
@@ -1739,7 +1793,7 @@ namespace
 		{
 			ImGui::Dummy(ImVec2(0, 1));
 			ImGui::Separator();
-			ImGui::PushFont(nullptr, Em() * 0.85f);
+			LabUi::PushFontPx(Em() * 0.85f);
 			for (const std::string& h : hints)
 				TextColoured(Pal().textFaint, h);
 			ImGui::PopFont();
@@ -1782,7 +1836,7 @@ namespace
 					continue;
 				lastLabelY = y;
 				const std::string t = RankText(r);
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 				draw->AddText(ImVec2(o.x, y - Em() * 0.4f), Col(RankColour(r)), t.c_str());
 				ImGui::PopFont();
 			}
@@ -1810,7 +1864,7 @@ namespace
 				const float y = yOf(peakRank);
 				draw->AddCircleFilled(ImVec2(x, y), 5.0f, Col(RankColour(peakRank)));
 				const std::string t = L("Peak:") + " " + RankText(peakRank);
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.85f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.85f);
 				const ImVec2 ts = ImGui::CalcTextSize(t.c_str());
 				const float tx = (std::min)(x1 - ts.x, (std::max)(x0, x - ts.x * 0.5f));
 				draw->AddText(ImVec2(tx, (std::max)(o.y, y - ts.y - 6)), Col(RankColour(peakRank)), t.c_str());
@@ -1845,7 +1899,7 @@ namespace
 				  { L("Highest in the stretch"), RankText(bk), bk > 0 ? RankColour(bk) : Pal().textFaint },
 				  PlainRow(L("Games"), Num(gm)), RateRow(L("Win rate"), gm ? (double)w / gm : 0) }, {});
 		}
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 		draw->AddText(ImVec2(x0, y1 + 4), Col(Pal().textFaint), Day(history.Str("first")).c_str());
 		const std::string last = Day(pts->items.back().Str("until"));
 		draw->AddText(ImVec2(x1 - ImGui::CalcTextSize(last.c_str()).x, y1 + 4), Col(Pal().textFaint), last.c_str());
@@ -2012,7 +2066,7 @@ namespace
 			Z = RankZoom(), Z.source = &json;
 		const ImU32 look = Col(Pal().accent) ^ (Col(Pal().panel) * 31u) ^ (Col(Pal().line) * 131u);
 		const float emFull = Em();   // the card's own size (the chart's text is smaller)
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.78f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.78f);
 
 		// the layout that does not depend on the zoom
 		const float legendH = emFull * 1.4f, brushH = emFull * 0.85f;
@@ -2529,7 +2583,7 @@ namespace
 			const std::string name = CharName(ch);
 			const std::string sub = Short(gm) + " " + (gm == 1 ? L("game") : L("games")) + "  ";
 			const std::string pct = Percent(rate);
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.85f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 0.85f);
 			const float subW = ImGui::CalcTextSize((sub + pct).c_str()).x;
 			ImGui::PopFont();
 			const float cw = 12 + icon + 10 + (std::max)(ImGui::CalcTextSize(name.c_str()).x, subW) + 14;
@@ -2550,7 +2604,7 @@ namespace
 			CharacterIcon::Draw(draw, ch, ImVec2(at.x + 10, at.y + 8), ImVec2(at.x + 10 + icon, at.y + 8 + icon));
 			const float tx = at.x + 12 + icon + 10;
 			draw->AddText(ImVec2(tx, at.y + 7), Col(Pal().text), name.c_str());
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.85f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 0.85f);
 			const float sy = at.y + 9 + Em() / 0.85f;
 			draw->AddText(ImVec2(tx, sy), Col(Pal().textFaint), sub.c_str());
 			draw->AddText(ImVec2(tx + ImGui::CalcTextSize(sub.c_str()).x, sy), Col(DbTheme::RateColour(rate)), pct.c_str());
@@ -2695,7 +2749,7 @@ namespace
 			float x = o.x + c.x;
 			if (c.align)
 			{
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 				const float tw = (std::min)(c.w, ImGui::CalcTextSize(c.title.c_str()).x + (cur ? ImGui::GetFontSize() * 0.9f : 0.0f));
 				ImGui::PopFont();
 				x += c.align == 1 ? c.w - tw : (c.w - tw) * 0.5f;
@@ -2778,7 +2832,7 @@ namespace
 		const ImVec2 a = ImGui::GetWindowPos(), z(a.x + ImGui::GetWindowWidth(), a.y + ImGui::GetWindowHeight());
 		draw->AddRectFilledMultiColor(ImVec2(a.x + 2, a.y + 2), ImVec2(a.x + (z.x - a.x) * 0.6f, z.y - 2), Col(tone, 0.12f), Col(tone, 0.0f), Col(tone, 0.0f), Col(tone, 0.12f));
 		draw->AddRectFilled(ImVec2(a.x + 1, a.y + 8), ImVec2(a.x + 5, z.y - 8), Col(tone), 2.0f);
-		ImGui::PushFont(nullptr, Em() * 0.78f);
+		LabUi::PushFontPx(Em() * 0.78f);
 		TextColoured(Pal().textFaint, best ? L("BEST MATCHUP") : L("WORST MATCHUP"));
 		ImGui::PopFont();
 		if (!r)
@@ -2878,7 +2932,7 @@ namespace
 					draw->AddRectFilled(ImVec2(x + 2, y1 - (std::max)(3.0f, (y1 - y0) * v)), ImVec2(x + bw - 2, y1), Col(Pal().accent, 0.35f + 0.65f * v), 4.0f);
 				if (i % 3 == 0)
 				{
-					ImGui::PushFont(nullptr, Em() * 0.75f);
+					LabUi::PushFontPx(Em() * 0.75f);
 					draw->AddText(ImVec2(x + 2, y1 + 4), Col(Pal().textFaint), std::to_string(i).c_str());
 					ImGui::PopFont();
 				}
@@ -2936,7 +2990,7 @@ namespace
 				CharacterIcon::Draw(draw, ch, ImVec2(at.x, mid - icon * 0.5f), ImVec2(at.x + icon, mid + icon * 0.5f));
 				draw->AddText(ImVec2(at.x + icon + 8, ty), Col(Pal().text), CharName(ch).c_str());
 				const long long l = lv(c);
-				ImGui::PushFont(nullptr, Em() * 0.9f);
+				LabUi::PushFontPx(Em() * 0.9f);
 				draw->AddText(ImVec2(at.x + xRank, mid - Em() * 0.45f), Col(l > 0 ? RankColour(l) : Pal().textFaint), l > 0 ? RankText(l).c_str() : "-");
 				ImGui::PopFont();
 				draw->AddText(ImVec2(at.x + xGames, ty), Col(Pal().textSoft), Num(c->Int("games")).c_str());
@@ -3245,7 +3299,7 @@ namespace
 						const ImVec4 tone = won ? Pal().good : Pal().bad;
 						const float pw = Em() * 3.4f;
 						draw->AddRectFilled(ImVec2(at.x + 2, at.y + 4), ImVec2(at.x + 2 + pw, at.y + inner - 4), Col(tone, 0.16f), 5.0f);
-						ImGui::PushFont(nullptr, Em() * 0.8f);
+						LabUi::PushFontPx(Em() * 0.8f);
 						{
 							const std::string res = won ? L("WIN") : L("LOSS");
 							const ImVec2 rs = ImGui::CalcTextSize(res.c_str());
@@ -3292,7 +3346,7 @@ namespace
 						const float xMus = showMus ? xDate - musW - 6 : xDate;
 						// the opponent: name, then character - rank (and Stylish)
 						draw->AddText(ImVec2(x, mid - Em() * 1.02f), Col(Pal().text), Fit(oname, xMus - x - 10).c_str());
-						ImGui::PushFont(nullptr, Em() * 0.85f);
+						LabUi::PushFontPx(Em() * 0.85f);
 						{
 							float sx = x;
 							const std::string sub = CharName(oc);
@@ -3344,7 +3398,7 @@ namespace
 							const JsonValue* tz = m.Get("recorder_tz");
 							if ((!tz || tz->IsNull()) && !time.empty())
 								time += " " + L("(their clock)");
-							ImGui::PushFont(nullptr, Em() * 0.9f);
+							LabUi::PushFontPx(Em() * 0.9f);
 							draw->AddText(ImVec2(xDate, mid - Em() * 1.0f), Col(Pal().text), day.c_str());
 							draw->AddText(ImVec2(xDate, mid + 1), Col(Pal().textFaint), Fit(time, dateW).c_str());
 							ImGui::PopFont();
@@ -3491,7 +3545,7 @@ namespace
 					? FormatText(L("%s of %s pairs").c_str(), Num(matched).c_str(), Num(pairs).c_str())
 					: FormatText(L("%s pairs with %s+ games").c_str(), Num(pairs).c_str(), Num(j->Int("min_games", 50)).c_str());
 				ImGuiWindow* card = ImGui::GetCurrentWindow();
-				ImGui::PushFont(nullptr, Em() * 1.15f);
+				LabUi::PushFontPx(Em() * 1.15f);
 				const float tw = ImGui::CalcTextSize(title.c_str()).x;
 				ImGui::PopFont();
 				ImGui::GetWindowDrawList()->AddText(nullptr, Em() * 0.85f, ImVec2(card->Pos.x + 20 + tw + Em() * 0.6f, card->Pos.y + 16 + Em() * 0.3f),
@@ -3555,7 +3609,7 @@ namespace
 							SteamAvatars::Draw(draw, sid, ImVec2(ax, mid - av * 0.5f), ImVec2(ax + av, mid + av * 0.5f));
 							const float tw = w - icon - av - 18;
 							const std::string nm = Fit(name, tw), cn = c >= 0 ? Fit(CharName(c), tw) : std::string();
-							ImGui::PushFont(nullptr, Em() * 0.85f);
+							LabUi::PushFontPx(Em() * 0.85f);
 							const float cnW = ImGui::CalcTextSize(cn.c_str()).x;
 							ImGui::PopFont();
 							const float nmW = ImGui::CalcTextSize(nm.c_str()).x;
@@ -3642,7 +3696,7 @@ namespace
 				const ImVec2 at = ImGui::GetCursorScreenPos();
 				char lp[16];
 				_snprintf_s(lp, _TRUNCATE, "%.1f%%", 100.0 * g_over.local / tot);
-				ImGui::PushFont(nullptr, Em() * 1.6f);
+				LabUi::PushFontPx(Em() * 1.6f);
 				const std::string big = Percent(on), big2 = lp;
 				const float bw = ImGui::CalcTextSize(big.c_str()).x, b2w = ImGui::CalcTextSize(big2.c_str()).x;
 				draw->AddText(at, Col(Pal().text), big.c_str());
@@ -3651,7 +3705,7 @@ namespace
 				draw->AddText(ImVec2(at.x + bw + 6, at.y + Em() * 0.55f), Col(Pal().text), onl.c_str());
 				const float lw = ImGui::CalcTextSize(loc.c_str()).x;
 				draw->AddText(ImVec2(at.x + cw - lw, at.y + Em() * 0.55f), Col(Pal().textSoft), loc.c_str());
-				ImGui::PushFont(nullptr, Em() * 1.6f);
+				LabUi::PushFontPx(Em() * 1.6f);
 				draw->AddText(ImVec2(at.x + cw - lw - 6 - b2w, at.y), Col(Pal().textSoft), big2.c_str());
 				ImGui::PopFont();
 				SplitBar(draw, ImVec2(at.x, at.y + Em() * 2.2f), ImVec2(at.x + cw, at.y + Em() * 2.2f + 10), { { on, Pal().accent }, { 1 - on, Pal().textFaint } });
@@ -3691,7 +3745,7 @@ namespace
 				{
 					const ImVec2 at = ImGui::GetCursorScreenPos();
 					const float sw = Em() * 11;
-					ImGui::PushFont(nullptr, Em() * 0.8f);
+					LabUi::PushFontPx(Em() * 0.8f);
 					draw->AddText(ImVec2(at.x, at.y + Em() * 0.35f), Col(Pal().textFaint), L("STYLISH BY CHARACTER").c_str());
 					ImGui::PopFont();
 					ImGui::SetCursorScreenPos(ImVec2(at.x + cw - sw, at.y));
@@ -3857,7 +3911,7 @@ namespace
 				const float nw = ImGui::CalcTextSize(nm.c_str()).x;
 				draw->AddText(ImVec2(a.x + (cellW - nw) * 0.5f, z.y - Em() * 2.4f), Col(Pal().text), nm.c_str());
 				const std::string note = ColourNameOf(best) + "  " + Percent((double)g_over.colours[c][best] / tot);
-				ImGui::PushFont(nullptr, Em() * 0.85f);
+				LabUi::PushFontPx(Em() * 0.85f);
 				const float tw = ImGui::CalcTextSize(note.c_str()).x;
 				draw->AddText(ImVec2(a.x + (cellW - tw) * 0.5f, z.y - Em() * 1.15f), Col(Pal().textFaint), note.c_str());
 				ImGui::PopFont();
@@ -3956,7 +4010,10 @@ namespace
 	// The row of favourites under the profile's tiles: stage, music, signature colour, how they play.
 	void DrawFavourites(const Tastes& t, int sel, int mostChar, float W, float gap)
 	{
-		const float fw = (W - gap * 3) / 4, fh = Em() * 5.4f;
+		// four in a row; two rows of two when they would be too narrow for their text (a big Mod GUI scale)
+		const int cols = (W - gap * 3) / 4 < Em() * 15 ? 2 : 4;
+		const float fw = (W - gap * (cols - 1)) / cols, fh = Em() * 5.4f;
+		auto next = [&](int i) { if (i % cols) ImGui::SameLine(0, gap); else ImGui::Dummy(ImVec2(0, gap * 0.25f)); };
 		long long stTot = 0, muTot = 0;
 		const Tastes::T* stage = t.Top(1, -1, &stTot);
 		const Tastes::T* song = t.Top(2, -1, &muTot);
@@ -3993,7 +4050,7 @@ namespace
 				x0 = aw - 4;
 				ImGui::SetCursorPosX(ImGui::GetCursorPosX() + x0);
 			}
-			TextColoured(Pal().textSoft, label);
+			TextColoured(Pal().textSoft, Fit(label, fw - 36 - x0));
 			if (x0 > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + x0);
 			TextSized(1.35f, vc, Fit(value, (fw - 36 - x0) / 1.35f));
 			if (x0 > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + x0);
@@ -4004,12 +4061,12 @@ namespace
 			stage ? FormatText(L("%s of their matches").c_str(), Percent((double)stage->games / stTot).c_str()) : L("not known yet"), stage ? stage->k1 : -1, -1, -1);
 		if (stage && ImGui::IsItemHovered())
 			ImGui::SetTooltip("%s", StageNameOf(stage->k1).c_str());
-		ImGui::SameLine(0, gap);
+		next(1);
 		card("fav1", L("Favourite music"), song ? MusicNameOf(song->k1) : "-", Pal().text,
 			song ? FormatText(L("%s of their matches").c_str(), Percent((double)song->games / muTot).c_str()) : L("not known yet"), -1, -1, -1);
 		if (song && ImGui::IsItemHovered())
 			ImGui::SetTooltip("%s", MusicNameOf(song->k1).c_str());
-		ImGui::SameLine(0, gap);
+		next(2);
 		card("fav2", L("Signature colour"), colour ? ColourNameOf(colour->k2) : "-", Pal().accentHover,
 			colour ? FormatText(L("on %s, %s of the time").c_str(), CharName(sigChar).c_str(), Percent((double)colour->games / colTot).c_str()) : L("not known yet"),
 			-1, colour ? sigChar : -1, colour ? colour->k2 : -1);
@@ -4025,7 +4082,7 @@ namespace
 				rows.push_back(PlainRow(ColourNameOf(order[i].second), Percent((double)order[i].first / colTot)));
 			RichTip(FormatText(L("%s's colours they pick most").c_str(), CharName(sigChar).c_str()), sigChar, "", rows, {});
 		}
-		ImGui::SameLine(0, gap);
+		next(3);
 		std::string note = styAll ? FormatText(L("%s with Stylish controls").c_str(), Percent((double)sty / styAll).c_str()) : std::string();
 		if (local)
 			note += (note.empty() ? "" : "  -  ") + FormatText(L("%s on one PC").c_str(), Num(local).c_str());
@@ -4060,7 +4117,7 @@ namespace
 			// as large as fits on one line (up to 1.3x), wrapped only when even 1x does not fit
 			const float titleW = ImGui::CalcTextSize(title.c_str()).x;
 			const float scale = titleW > 0 ? (std::max)(1.0f, (std::min)(1.3f, inner / titleW)) : 1.3f;
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
+			LabUi::PushFontPx(ImGui::GetFontSize() * scale);
 			centre((std::min)(inner, ImGui::CalcTextSize(title.c_str()).x));
 			ImGui::PushTextWrapPos(0.0f);
 			TextColoured(Pal().text, title);
@@ -4131,7 +4188,65 @@ namespace
 			level = best->Int("level"); rankChar = (int)best->Int("character"); reached = best->Str("reached"); standing = best;
 		}
 		const ImVec4 rc = level > 0 ? RankColour(level) : Pal().textFaint;
-		const float heroH = Em() * 8.6f, rankW = Em() * 23;
+		// The rank column's lines (drawn further down), measured first: the column is as wide as
+		// its longest line needs (a long translation), within a share of the header.
+		std::string upper = CharName(sel);
+		for (char& ch : upper)
+			ch = (char)toupper((unsigned char)ch);
+		struct RankLine { std::string text; float scale; ImVec4 colour; };
+		std::vector<RankLine> rankLines;
+		rankLines.push_back({ sel >= 0 ? FormatText(L("HIGHEST RANK ON %s").c_str(), upper.c_str()) : L("HIGHEST RANK"), 0.78f, Pal().textFaint });
+		if (level > 0)
+		{
+			rankLines.push_back({ RankText(level), 2.6f, rc });
+			std::string on = sel >= 0 ? std::string() : FormatText(L("on %s").c_str(), CharName(rankChar).c_str());
+			if (!reached.empty())
+				on += (on.empty() ? "" : "  -  ") + FormatText(L("first reached %s").c_str(), Day(reached).c_str());
+			rankLines.push_back({ on, 0.95f, Pal().textSoft });
+			rankLines.push_back({ StandingText(standing), 0.9f, Pal().textFaint });
+		}
+		else
+		{
+			rankLines.push_back({ L("Unranked"), 2.0f, Pal().textFaint });
+			rankLines.push_back({ sel >= 0 ? FormatText(L("Never ranked up %s").c_str(), CharName(sel).c_str()) : L("No ranked level in their replays"), 0.9f, Pal().textFaint });
+		}
+		float rankNeed = 0.0f;
+		for (const RankLine& line : rankLines)
+		{
+			LabUi::PushFontPx(Em() * line.scale);
+			rankNeed = (std::max)(rankNeed, ImGui::CalcTextSize(line.text.c_str()).x);
+			ImGui::PopFont();
+		}
+		const float rankW = (std::max)(Em() * 23, (std::min)(rankNeed + Em() * 2.5f + 2, W * 0.45f));
+		const float av = Em() * 6.0f;
+		// the highest-ranked character, whole, left of the rank
+		const float artW = level > 0 && rankChar >= 0 ? Em() * 5.2f : 0.0f;
+		const float tx0 = Em() * 1.5f + av + Em() * 1.3f, textW = W - rankW - artW - tx0 - Em();
+		// The buttons under the name, in rows that fit left of the rank (a big Mod GUI scale or a
+		// long translation wraps them instead of running under the rank and the art).
+		const ImVec2 btnPad(10, 5);
+		std::vector<std::string> btns = { L("Steam ID") + "  " + id, L("Steam page"), L("Add friend"), L("See their replays") };
+		if (links.makeBot)
+			btns.push_back(L("Make a bot of this player"));
+		std::vector<bool> btnBreak(btns.size(), false);
+		int btnRows = 1;
+		{
+			float x = 0.0f;
+			for (size_t i = 0; i < btns.size(); ++i)
+			{
+				const float w = ImGui::CalcTextSize(btns[i].c_str()).x + btnPad.x * 2;
+				if (i > 0 && x + 6 + w > textW)
+				{
+					btnBreak[i] = true;
+					++btnRows;
+					x = w;
+				}
+				else
+					x += (i > 0 ? 6 : 0) + w;
+			}
+		}
+		const float btnRowH = ImGui::GetFontSize() + btnPad.y * 2 + 6;
+		const float heroH = Em() * 8.6f + (btnRows - 1) * btnRowH;
 		const ImVec2 h0 = ImGui::GetCursorScreenPos(), h1(h0.x + W, h0.y + heroH);
 		draw->AddRectFilled(h0, h1, Col(Pal().panel), 14.0f);
 		// Their favourites (servers with "tastes"): their most played stage behind the header,
@@ -4146,15 +4261,12 @@ namespace
 		draw->AddRectFilledMultiColor(ImVec2(h0.x + W * 0.4f, h0.y + 1), ImVec2(h1.x - 1, h1.y - 1), Col(rc, 0.0f), Col(rc, 0.17f), Col(rc, 0.04f), Col(rc, 0.0f));
 		draw->AddRect(h0, h1, Col(Pal().line), 14.0f);
 		draw->AddRectFilled(ImVec2(h0.x + 1, h0.y + 14), ImVec2(h0.x + 5, h1.y - 14), Col(rc, 0.85f), 2.0f);
-		const float av = Em() * 6.0f;
 		ImGui::SetCursorScreenPos(ImVec2(h0.x + Em() * 1.5f, h0.y + (heroH - av) * 0.5f));
 		Avatar(g.profile, av);
 		{
 			const ImVec2 a = ImGui::GetItemRectMin(), z = ImGui::GetItemRectMax();
 			draw->AddRect(ImVec2(a.x - 1, a.y - 1), ImVec2(z.x + 1, z.y + 1), Col(rc, 0.7f), av * 0.2f, 0, 2.0f);
 		}
-		// the highest-ranked character, whole, left of the rank
-		const float artW = level > 0 && rankChar >= 0 ? Em() * 5.2f : 0.0f;
 		if (artW > 0)
 		{
 			const Tastes::T* sig = tastes.Top(3, rankChar);
@@ -4163,7 +4275,7 @@ namespace
 			else
 				CharacterIcon::Draw(draw, rankChar, ImVec2(h1.x - rankW - artW - Em() * 0.6f, h0.y + 8), ImVec2(h1.x - rankW - Em() * 0.6f, h1.y - 6));
 		}
-		const float tx = h0.x + Em() * 1.5f + av + Em() * 1.3f, textW = h1.x - rankW - artW - tx - Em();
+		const float tx = h0.x + tx0;
 		float ty = h0.y + Em() * 1.0f;
 		DrawFitted(draw, ImVec2(tx, ty), textW, Pal().text, name, 2.2f);
 		ty += Em() * 2.4f;
@@ -4178,32 +4290,45 @@ namespace
 			if (!aka.empty())
 				DrawFitted(draw, ImVec2(tx, ty), textW, Pal().textFaint, L("aka") + " " + aka, 1.0f, L("Also played as:") + "\n" + akaTip);
 		}
-		ImGui::SetCursorScreenPos(ImVec2(tx, h1.y - Em() * 2.9f));
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 5));
-		if (ImGui::Button((L("Steam ID") + "  " + id).c_str()))
-			ImGui::SetClipboardText(id.c_str());
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("%s", L("Click: copy their Steam ID").c_str());
-		ImGui::SameLine(0, 6);
-		if (ImGui::Button(L("Steam page").c_str()) && g_interfaces.pSteamFriendsWrapper)
-			g_interfaces.pSteamFriendsWrapper->ActivateGameOverlayToUser("steamid", CSteamID(g.profile));
-		ImGui::SameLine(0, 6);
-		if (ImGui::Button(L("Add friend").c_str()) && g_interfaces.pSteamFriendsWrapper)
-			g_interfaces.pSteamFriendsWrapper->ActivateGameOverlayToUser("friendadd", CSteamID(g.profile));
-		ImGui::SameLine(0, 6);
-		if (PrimaryButton(L("See their replays")))
+		ImGui::SetCursorScreenPos(ImVec2(tx, h1.y - Em() * 2.9f - (btnRows - 1) * btnRowH));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, btnPad);
+		for (size_t i = 0; i < btns.size(); ++i)
 		{
-			ReplayQuery q;
-			q.steam = g.profile;
-			q.name = name;
-			q.character = sel;
-			ShowReplays(q);
-		}
-		if (links.makeBot)
-		{
-			ImGui::SameLine(0, 6);
-			if (ImGui::Button(L("Make a bot of this player").c_str()))
-				links.makeBot(g.profile, sel);
+			if (i > 0 && !btnBreak[i])
+				ImGui::SameLine(0, 6);
+			else if (i > 0)
+				ImGui::SetCursorScreenPos(ImVec2(tx, ImGui::GetItemRectMax().y + 6));
+			switch (i)
+			{
+			case 0:
+				if (ImGui::Button(btns[i].c_str()))
+					ImGui::SetClipboardText(id.c_str());
+				if (ImGui::IsItemHovered())
+					ImGui::SetTooltip("%s", L("Click: copy their Steam ID").c_str());
+				break;
+			case 1:
+				if (ImGui::Button(btns[i].c_str()) && g_interfaces.pSteamFriendsWrapper)
+					g_interfaces.pSteamFriendsWrapper->ActivateGameOverlayToUser("steamid", CSteamID(g.profile));
+				break;
+			case 2:
+				if (ImGui::Button(btns[i].c_str()) && g_interfaces.pSteamFriendsWrapper)
+					g_interfaces.pSteamFriendsWrapper->ActivateGameOverlayToUser("friendadd", CSteamID(g.profile));
+				break;
+			case 3:
+				if (PrimaryButton(btns[i]))
+				{
+					ReplayQuery q;
+					q.steam = g.profile;
+					q.name = name;
+					q.character = sel;
+					ShowReplays(q);
+				}
+				break;
+			default:
+				if (ImGui::Button(btns[i].c_str()))
+					links.makeBot(g.profile, sel);
+				break;
+			}
 		}
 		ImGui::PopStyleVar();
 		{
@@ -4211,31 +4336,16 @@ namespace
 			const float rx = h1.x - Em() * 1.5f;
 			float ry = h0.y + Em() * 1.1f;
 			draw->AddLine(ImVec2(h1.x - rankW, h0.y + Em()), ImVec2(h1.x - rankW, h1.y - Em()), Col(rc, 0.25f));
-			auto right = [&](const std::string& t, float scale, const ImVec4& c) {
-				ImGui::PushFont(nullptr, Em() * scale);
+			auto right = [&](const std::string& text, float scale, const ImVec4& c) {
+				LabUi::PushFontPx(Em() * scale);
+				const std::string t = Fit(text, rankW - Em() * 2.5f);   // kept right of the divider
 				const ImVec2 ts = ImGui::CalcTextSize(t.c_str());
 				draw->AddText(ImVec2(rx - ts.x, ry), Col(c), t.c_str());
 				ry += ts.y + 2;
 				ImGui::PopFont();
 			};
-			std::string upper = CharName(sel);
-			for (char& ch : upper)
-				ch = (char)toupper((unsigned char)ch);
-			right(sel >= 0 ? FormatText(L("HIGHEST RANK ON %s").c_str(), upper.c_str()) : L("HIGHEST RANK"), 0.78f, Pal().textFaint);
-			if (level > 0)
-			{
-				right(RankText(level), 2.6f, rc);
-				std::string on = sel >= 0 ? std::string() : FormatText(L("on %s").c_str(), CharName(rankChar).c_str());
-				if (!reached.empty())
-					on += (on.empty() ? "" : "  -  ") + FormatText(L("first reached %s").c_str(), Day(reached).c_str());
-				right(on, 0.95f, Pal().textSoft);
-				right(StandingText(standing), 0.9f, Pal().textFaint);
-			}
-			else
-			{
-				right(L("Unranked"), 2.0f, Pal().textFaint);
-				right(sel >= 0 ? FormatText(L("Never ranked up %s").c_str(), CharName(sel).c_str()) : L("No ranked level in their replays"), 0.9f, Pal().textFaint);
-			}
+			for (const RankLine& line : rankLines)
+				right(line.text, line.scale, line.colour);
 			if (standing && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(ImVec2(h1.x - rankW - artW, h0.y), h1))
 			{
 				std::string top = StandingText(standing);
@@ -4267,12 +4377,15 @@ namespace
 					allGames += c.Int("games");
 			const long long games = p.Int("games"), wins = p.Int("wins");
 			const double rate = games ? (double)wins / games : 0;
-			const float tw = (W - gap * 4) / 5, th = Em() * 6.6f;
+			// five in a row; 3 + 2 when they would be too narrow for their text (a big Mod GUI scale)
+			const int cols = (W - gap * 4) / 5 < Em() * 12 ? 3 : 5;
+			const float tw = (W - gap * (cols - 1)) / cols, th = Em() * 6.6f;
+			auto next = [&](int i) { if (i % cols) ImGui::SameLine(0, gap); else ImGui::Dummy(ImVec2(0, gap * 0.25f)); };
 			auto tile = [&](const char* tid, const std::string& label, const std::string& value, const ImVec4& vc, const std::string& note, int icons) {
 				if (BeginCard(tid, "", "", ImVec2(tw, th)))
 				{
-					TextColoured(Pal().textSoft, label);
-					TextSized(1.8f, vc, value);
+					TextColoured(Pal().textSoft, Fit(label, tw - 40));
+					TextSized(1.8f, vc, Fit(value, (tw - 40) / 1.8f));
 					if (icons > 0 && chars)
 					{
 						const float s = Em() * 1.5f;
@@ -4290,7 +4403,7 @@ namespace
 						ImGui::Dummy(ImVec2(s, s));
 					}
 					else
-						TextColoured(Pal().textFaint, note);
+						TextColoured(Pal().textFaint, Fit(note, tw - 40));
 				}
 				EndCard();
 			};
@@ -4298,13 +4411,13 @@ namespace
 			_snprintf_s(pct, _TRUNCATE, "%.1f%%", rate * 100);
 			tile("t0", sel >= 0 ? FormatText(L("Games as %s").c_str(), CharName(sel).c_str()) : L("Games"), Num(games), Pal().text,
 				sel >= 0 ? FormatText(L("%s of all %s").c_str(), Percent(allGames ? (double)games / allGames : 0).c_str(), Num(allGames).c_str()) : L("in the database"), 0);
-			ImGui::SameLine(0, gap);
+			next(1);
 			tile("t1", L("Win rate"), pct, DbTheme::RateColour(rate), Num(wins) + " W  -  " + Num(games - wins) + " L", 0);
-			ImGui::SameLine(0, gap);
+			next(2);
 			tile("t2", L("Characters"), std::to_string(chars ? chars->items.size() : 0), Pal().text, "", 6);
-			ImGui::SameLine(0, gap);
+			next(3);
 			tile("t3", L("Last played"), Ago(p.Str("last_played")), Pal().text, Day(p.Str("last_played")), 0);
-			ImGui::SameLine(0, gap);
+			next(4);
 			tile("t4", L("Uploaded by them"), Num(p.Int("uploads")), Pal().text,
 				FormatText(L("%s of their replays").c_str(), Percent(p.Int("replays") ? (double)p.Int("uploads") / p.Int("replays") : 0).c_str()), 0);
 			if (ImGui::IsItemHovered())
@@ -4323,7 +4436,7 @@ namespace
 		// ---- character filter: everything under it is for the chosen character -------------------
 		{
 			ImGui::AlignTextToFramePadding();
-			ImGui::PushFont(nullptr, Em() * 0.8f);
+			LabUi::PushFontPx(Em() * 0.8f);
 			TextColoured(Pal().textFaint, L("VIEW WITH"));
 			ImGui::PopFont();
 			ImGui::SameLine(0, Em() * 0.6f);
@@ -4332,7 +4445,7 @@ namespace
 			const float right = ImGui::GetContentRegionMax().x;
 			auto chip = [&](int c, const std::string& label, long long games, long long lv) {
 				const std::string n = Num(games);
-				ImGui::PushFont(nullptr, Em() * 0.85f);
+				LabUi::PushFontPx(Em() * 0.85f);
 				const float nw = ImGui::CalcTextSize(n.c_str()).x;
 				ImGui::PopFont();
 				const float cw = 8 + (c >= 0 ? icon + 6 : 4) + ImGui::CalcTextSize(label.c_str()).x + 8 + nw + 12;
@@ -4360,7 +4473,7 @@ namespace
 					cx += 4;
 				draw->AddText(ImVec2(cx, at.y + (h - Em()) * 0.5f), Col(Pal().text), label.c_str());
 				cx += ImGui::CalcTextSize(label.c_str()).x + 8;
-				ImGui::PushFont(nullptr, Em() * 0.85f);
+				LabUi::PushFontPx(Em() * 0.85f);
 				draw->AddText(ImVec2(cx, at.y + (h - Em() * 0.85f) * 0.5f), Col(Pal().textFaint), n.c_str());
 				ImGui::PopFont();
 				if (lv > 0)
@@ -4700,8 +4813,8 @@ namespace
 					if (hovered)
 					{
 						Hand();
-						ImGui::SetTooltip("%s %s %s %s %s\n%s\n\n%s", CharName(g.profileCharacter).c_str(), L("wins").c_str(), Percent(row.rate).c_str(),
-							L("against").c_str(), CharName(row.opp).c_str(),
+						ImGui::SetTooltip("%s\n%s\n\n%s", FormatText(L("%s wins %s against %s").c_str(), CharName(g.profileCharacter).c_str(),
+								Percent(row.rate).c_str(), CharName(row.opp).c_str()).c_str(),
 							FormatText(L("%s wins out of %s games").c_str(), Num(row.wins).c_str(), Num(row.games).c_str()).c_str(),
 							L("Click: these replays").c_str());
 					}

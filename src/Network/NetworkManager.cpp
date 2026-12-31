@@ -28,19 +28,14 @@ NetworkManager::~NetworkManager()
 
 bool NetworkManager::SendPacket(CSteamID* steamID, Packet* packet)
 {
-	LOG(2, "NetworkManager::SendPacket\n");
-
 	packet->steamID = m_steamID.ConvertToUint64();
 
-	LOG(2, "\tSending packet:\n");
-	LOG(2, "\tversion: %s\n", RawMemoryArrayToString((unsigned char*)&packet->version, sizeof(packet->version)));
-	LOG(2, "\tpacketType: %s\n", RawMemoryArrayToString((unsigned char*)&packet->packetType, sizeof(packet->packetType)));
-	LOG(2, "\tpart: %s\n", RawMemoryArrayToString((unsigned char*)&packet->part, sizeof(packet->part)));
-	LOG(2, "\tpacketSize: %s\n", RawMemoryArrayToString((unsigned char*)&packet->packetSize, sizeof(packet->packetSize)));
-	LOG(2, "\troomPlayerIndex: %s\n", RawMemoryArrayToString((unsigned char*)&packet->roomMemberIndex, sizeof(packet->roomMemberIndex)));
-	LOG(2, "\tsteamID: %s\n", RawMemoryArrayToString((unsigned char*)&packet->steamID, sizeof(packet->steamID)));
-	LOG(2, "\tdataSize: %s\n", RawMemoryArrayToString((unsigned char*)&packet->dataSize, sizeof(packet->dataSize)));
-	//LOG(2, "\tdata: %s\n", RawMemoryArrayToString((unsigned char*)&packet->data, sizeof(packet->data)));
+	// One line per packet (it was nine): debug logs are on for every player since 9.1.
+	LOG(2, "NetworkManager::SendPacket to %llu: type 0x%04X version 0x%04X part %u size %u roomPlayerIndex %u dataSize %u\n",
+		static_cast<unsigned long long>(steamID ? steamID->ConvertToUint64() : 0),
+		static_cast<unsigned>(packet->packetType), static_cast<unsigned>(packet->version),
+		static_cast<unsigned>(packet->part), static_cast<unsigned>(packet->packetSize),
+		static_cast<unsigned>(packet->roomMemberIndex), static_cast<unsigned>(packet->dataSize));
 
 	// Reliable, not unreliable.
 	//

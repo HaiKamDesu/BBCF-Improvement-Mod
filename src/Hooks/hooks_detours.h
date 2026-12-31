@@ -23,6 +23,20 @@ bool InstallSharedFileReadHook();
 // anything. See the definition in hooks_detours.cpp for the measurement.
 bool placeSteamInitHook_detours();
 
+struct IDirect3DDevice9Ex;
+// The game's device when the late attach adopted it (the game never got our wrapper and calls
+// d3d9 directly; only EndScene/Present/Reset reach the wrapper), or nullptr on a normal start.
+IDirect3DDevice9Ex* LateAttachedGameDevice();
+
+#ifdef BBCF_DEV_TOOLS
+// A TestLink copy with SteamFree=1 (SteamApiWrapper/SteamFree.h): from DllMain. False when the
+// copy did not opt in, or when the fakes could not all be put in place.
+bool placeSteamFreeHooks_detours();
+#endif
+
 // automation.flag "nofocus=1": hand the focus back to the user's window while the game boots
 void NoFocusArm();
+bool TestCopyHidden();
+void ArmTestCopyHidden();
+void TestCopyHiddenTick();
 void NoFocusOnGameWindow(HWND hWnd);

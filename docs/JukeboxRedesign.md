@@ -176,6 +176,50 @@ point plus 8 s. Owners also waited up to 10 s (from the pick) for the opponent.
   125-156 ms) both trip the "too fast" rules, so it never climbs toward 128 KB/s. Still ahead
   of a song playing (32 KB/s); not tuned without a real link to measure.
 
+### Streamed when it is not all there in time (2026-12-28)
+
+Kam 12-28: "all of our music sharing should be streamed if it doesnt arrive fully in time. so
+that if we use them before they're fully ready then they're streamed anyway." The case: ranked,
+Kam vs Creigh. The match's game song was known 13 s before the match; the replacement was
+decoded (3.6 s) and compressed (9.6 s, Debug build) before it could even be announced, then had
+a ~110 KB/s link to cross, and a listener ignored an opening song not whole by the match. Creigh
+heard the game's song, and the replacement took over ~10 s in.
+
+- **Sent while it is made.** A song made ready here for the first time is decoded whole (its
+  length gives its size), then compressed block by block, in order, straight into its blob
+  (`Adpcm::EncodeBlocks`: the same bytes as one `Encode`). From the end of the decode the blob's
+  header and picture are there and the audio grows (`Out::state` 3, `Out::avail`); `Pump` sends
+  only what is made. Its hash is not known until the last block, so it goes by an early name
+  (`Out::temp`). Announced as a shared song with `kNowEarly` (a "now") or `have = kOpenerEarly`
+  (an opening song), only to builds with `kCapEarly`; older builds are told `Kind_Preparing` and
+  nothing, as before. Once made, `Msg_Named` ("MSNm") says the real hash, before anything names
+  the song by it; the sender keeps serving the early name (`g_madeNames`).
+- **Listener.** A fetch by an early name is checked against the hash `Msg_Named` said, else
+  against nothing but kept under the hash worked out here, so the cache stays addressed by
+  content. The song is kept under its early name while it may be playing (the name it plays
+  by), and renamed to its hash out of a match once nothing uses it (`PromoteTick`). Either name
+  finds it (`LocalHex`, `SameSong`).
+- **Opening song still arriving.** The opening song is fetched before anything else the decider
+  is not playing now, as a song to play, so a provisional .pac is on the shelf early. When the
+  match loads, if enough of it is here from its start (`OpenerBufferNeeded`: a second, the link's
+  jitter, and what the quiet versus screen and first 3 s of the match will be short of), the
+  match loader loads that file in place of the game's song on the same frame as the decider's
+  game loads its own (`PeekFollowOpener` / `FollowOpener`), and the rest is written into the
+  match song's file slot (0x3F) as it comes: `MusicManager::AdoptLoadedOpener` notes that buffer
+  for `WritePlaying`, and nothing is written until one block the file had is seen in it
+  (`PlayingHolds`). Too little here: the game's song plays, and the decider's is joined in time
+  where the decider is once enough has come (as before).
+- **Underruns.** Playback that reaches a stretch not here yet plays silent there and keeps its
+  time; the sender is asked from a round trip past playback, so the sound comes back in sync as
+  soon as the link catches up. Pausing would put the listener behind the decider, and swapping to
+  the game's song and back is worse than a moment of silence. Logged (`ran out of what is here`,
+  `sound again at`), and counted in the `all of ... here` line.
+- **Unchanged.** Match bandwidth (the quiet phases, the match rate and its back-off), what plays
+  on the game thread (no file I/O or decoding added there), songs already made (read from the
+  out cache: no early name), requests (the asker still makes the song before asking).
+- **TestLink.** `share.unready <cd key>` forgets this side's made copy of a song (a first share
+  again); the link is throttled with `link.set <latency ms> <KB/s>`.
+
 ## Files, upgrading and downgrading (2026-12-15, tested with TestLink copies and the v8.9.3 release DLL)
 
 ### Jukebox files (`.bbcfim-jukebox`)
@@ -270,6 +314,31 @@ point plus 8 s. Owners also waited up to 10 s (from the pick) for the opponent.
   16 bytes); a listener with the same file plays its own. Fingerprints are made by one
   background worker and kept in `SharedMusic/prints.txt`.
 - **Pause** is shared: the owner's pause is a flag in its "now"; listeners pause and go on with it.
+  A listener's own pause keeps it in the party (2026-12-29): it stays paused, nothing pulls it
+  back meanwhile, and unpausing joins the owner where the owner is now (`paused here` /
+  `unpaused: back in sync`). Pausing never asks.
+- **Leaving the party asks first** (Kam 2026-12-29: "every action that means leaving a party has
+  that warning"). One question for all of it (`src/Overlay/Window/PartyLeavePrompt.*`, drawn over
+  everything, Jukebox open or not): playing a CD or a playlist ("Play it just for me" / "Ask
+  <owner> to play it" / Cancel), Next ("Skip it just for me" / Cancel), Stop ("Stop it just for
+  me" / Cancel). The owner and anyone not listening along are never asked. The Next hotkey in a
+  match, with no overlay window using the mouse, does not open it (a modal mid-fight needs the
+  mouse, and muting the game's input for it would freeze the player online): the toast says
+  "Press F11 again to leave <owner>'s listening party and skip this song", and a second press
+  within 3 s does it. Out of a match the question mutes the game's input (its Esc must not back
+  out of the menus); in a match (a button click there) the fight goes on under it.
+- **Leaving lasts** until "Listen along" (or the room ends): `MusicShare::LeaveParty` sets the
+  override and a left-by-choice flag. A match start no longer brings the listener back (no
+  opener, no opener file, no scene or astral songs of the owner's), the owner's next song is not
+  followed, and the Jukebox says "You left <owner>'s listening party (they play ...)" with the
+  Listen along button; the toast says it once. Before 12-29 nothing left on purpose: the
+  override was guessed per frame from `NoteOwnChoice`, which the F11 hotkey never called, so a
+  listener's Next skipped the song and was pulled back ~3 s later; every match start cleared it.
+  The guess stays as a fallback for other paths.
+- **Next after leaving** (menus) plays this side's own music, never the owner's upcoming songs
+  (the player may still hold the owner's plan): its own playlist playing, else its "Every match"
+  playlist, else the screen's own song. In a match Next is the listener's own rotation.
+  `JukeboxLibrary::Next` is the one Next (hotkey, Now playing button, `jukebox.next`).
 - Protocol version 5 (older 9.0 test builds do not talk to it).
 
 ## CD pictures (2026-12-17; a layer editor since 2026-12-18, `src/Audio/CdArt.*`, `src/Overlay/Window/JukeboxCdComposer.*`)

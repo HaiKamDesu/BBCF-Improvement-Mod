@@ -7,6 +7,7 @@
 #include "Core/utils.h"
 #include "Game/gamestates.h"
 #include "Overlay/NotificationBar/NotificationBar.h"
+#include "Overlay/Widget/LabUi.h"
 #include "Palette/PaletteThumbnails.h"
 
 #include "imgui_internal.h"
@@ -1429,7 +1430,7 @@ namespace
 		const float font = ImGui::GetFontSize();
 		const ImVec2 ls = ImGui::CalcTextSize(caption.c_str());
 		draw->AddText(ImVec2(at.x + (width - ls.x) * 0.5f, at.y + font * 0.3f), IM_COL32(255, 220, 140, 255), caption.c_str());
-		ImGui::PushFont(nullptr, font * 2.6f);
+		LabUi::PushFontPx(font * 2.6f);
 		const ImVec2 bs = ImGui::CalcTextSize(big.c_str());
 		const ImVec2 bp(at.x + (width - bs.x) * 0.5f, at.y + font * 1.4f);
 		const float twinkle = 0.85f + 0.15f * sinf((float)ImGui::GetTime() * 2.0f);
@@ -1625,7 +1626,7 @@ void DrawGreeting()
 
 	const std::string title = GreetingTitle();
 	ImGui::Dummy(ImVec2(0, font * 0.8f));
-	ImGui::PushFont(nullptr, font * 2.6f);
+	LabUi::PushFontPx(font * 2.6f);
 	const float tw = ImGui::CalcTextSize(title.c_str()).x;
 	ImGui::SetCursorPosX((ImGui::GetWindowWidth() - tw) * 0.5f);
 	ImGui::TextColored(GreetingColour(), "%s", title.c_str());
@@ -1633,7 +1634,7 @@ void DrawGreeting()
 	if (g_greetKind == Theme_NewYear)
 	{
 		const std::string big = std::to_string(g_greetYear);
-		ImGui::PushFont(nullptr, font * 4.0f);
+		LabUi::PushFontPx(font * 4.0f);
 		const float yw = ImGui::CalcTextSize(big.c_str()).x;
 		ImGui::SetCursorPosX((ImGui::GetWindowWidth() - yw) * 0.5f);
 		ImGui::TextColored(ImVec4(1.0f, 0.86f, 0.45f, 1.0f), "%s", big.c_str());

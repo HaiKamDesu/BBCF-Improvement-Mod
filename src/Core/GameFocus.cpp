@@ -12,6 +12,12 @@ namespace
 {
 	std::atomic<bool> g_started{ false };
 	HWND g_game = nullptr;
+	// Posted by the watch thread to the game window when it is its thread's active window with
+	// no keyboard focus; handled on the game thread by OnGameWindowMessage (SetFocus is
+	// thread-local, so only the game thread can give the focus back).
+	UINT g_repairMessage = 0;
+	// Dev test (focus.lose): repair a hidden test copy's window too.
+	std::atomic<bool> g_testAllowHidden{ false };
 	DWORD g_gameThread = 0;
 	ULONGLONG g_startMs = 0;
 
@@ -127,9 +133,19 @@ namespace
 		return nullptr;
 	}
 
+	// The game window is its thread's active window but nothing has the keyboard focus: keys go
+	// to DefWindowProc as system keys and each one makes the error sound. See the comment above
+	// OnGameWindowMessage for how the game gets there.
+	bool FocusLost(const State& s)
+	{
+		return s.active == g_game && s.focus == nullptr && !s.iconic && (s.visible || g_testAllowHidden.load());
+	}
+
 	DWORD WINAPI WatchThread(LPVOID)
 	{
 		State last;
+		ULONGLONG lastRepairPostMs = 0;
+		bool repairPostLogged = false;
 		bool first = true;
 		const char* problem = nullptr;
 		ULONGLONG problemSinceMs = 0;
@@ -143,8 +159,23 @@ namespace
 				last = now;
 				first = false;
 			}
-			const char* p = Problem(now);
 			const ULONGLONG t = GetTickCount64();
+			if (FocusLost(now))
+			{
+				// Every 500 ms while it lasts: the post is dropped until the game's WndProc hook is
+				// in place (late-attach boots place it seconds after the window is shown).
+				if (g_repairMessage != 0 && t - lastRepairPostMs >= 500)
+				{
+					lastRepairPostMs = t;
+					PostMessageW(g_game, g_repairMessage, 0, 0);
+					if (!repairPostLogged)
+						LOG(1, "[Focus] +%.3fs the game window is active with no keyboard focus: asking the game thread to give it back\n", Seconds());
+					repairPostLogged = true;
+				}
+			}
+			else
+				repairPostLogged = false;
+			const char* p = Problem(now);
 			if (p != problem)
 			{
 				if (problem != nullptr && problemLogged)
@@ -199,6 +230,7 @@ namespace GameFocus
 		g_game = gameWindow;
 		g_gameThread = GetWindowThreadProcessId(gameWindow, nullptr);
 		g_startMs = GetTickCount64();
+		g_repairMessage = RegisterWindowMessageW(L"BBCF_IM_GameFocusRepair");
 		LOG(1, "[Focus] watching the game window 0x%p (thread %lu); times below are from now\n", gameWindow, g_gameThread);
 		const HANDLE thread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr);
 		if (thread)
@@ -290,24 +322,53 @@ namespace GameFocus
 	// activation is a real one with WM_ACTIVATE. Vanilla behaviour; the mod's keyboard gate made it
 	// a dead keyboard instead of a beeping, half-working one.
 	//
-	// The fix does what that WM_ACTIVATE would have done: when the game window is shown again,
-	// is its thread's active window and nothing has the focus, the focus goes back to it. SetFocus
-	// is thread-local: it never brings the game to the front or takes anything from another app.
+	// The fix does what that WM_ACTIVATE would have done: the focus goes back to the game window
+	// when it is its thread's active window and nothing has the focus. SetFocus is thread-local:
+	// it never brings the game to the front or takes anything from another app. Two triggers:
+	// the re-show itself, and the watch thread's repair message. The second one is what catches
+	// boots where the mod's WndProc hook was placed after the re-show (the D3D device reached
+	// the mod through the late attach, 3 s after the window appeared: Kam's 12-29 boot, 11 s of
+	// beeping keys until he alt-tabbed).
+	static void GiveFocusBack(const char* why)
+	{
+		const HWND game = g_gameProc.hWndGameWindow;
+		if (game == nullptr || GetActiveWindow() != game || GetFocus() != nullptr || IsIconic(game))
+			return;
+		if (!IsWindowVisible(game) && !g_testAllowHidden.load())
+			return;
+		SetFocus(game);
+		LOG(1, "[GameWindow] %s as the active window with no keyboard focus (%s the foreground): focus "
+			"given back to it (%s)\n", why, GetForegroundWindow() == game ? "it is" : "it is NOT",
+			GetFocus() == game ? "ok" : "FAILED");
+	}
+
 	void OnGameWindowMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		(void)wParam;
+		if (msg == g_repairMessage && g_repairMessage != 0)
+		{
+			GiveFocusBack("found by the focus watch");
+			return;
+		}
 		if (msg != WM_WINDOWPOSCHANGED)
 			return;
 		const WINDOWPOS* pos = reinterpret_cast<const WINDOWPOS*>(lParam);
 		const HWND game = g_gameProc.hWndGameWindow;
 		if (pos == nullptr || (pos->flags & SWP_SHOWWINDOW) == 0 || game == nullptr || pos->hwnd != game)
 			return;
-		if (GetActiveWindow() != game || GetFocus() != nullptr || IsIconic(game))
+		GiveFocusBack("shown again");
+	}
+
+	void LoseFocusForTest()
+	{
+		const HWND game = g_gameProc.hWndGameWindow;
+		if (game == nullptr)
 			return;
-		SetFocus(game);
-		LOG(1, "[GameWindow] shown again as the active window with no keyboard focus (%s the foreground): focus "
-			"given back to it (%s)\n", GetForegroundWindow() == game ? "it is" : "it is NOT",
-			GetFocus() == game ? "ok" : "FAILED");
+		g_testAllowHidden = true;
+		const HWND previousActive = SetActiveWindow(game);
+		SetFocus(nullptr);
+		LOG(1, "[Focus] test: focus taken away (active was %p, now %p; focus now %p)\n", previousActive,
+			GetActiveWindow(), GetFocus());
 	}
 
 	void OnTopLevelWindowCreated(HWND hwnd, LPCWSTR className, DWORD style, DWORD exStyle, HMODULE callerModule)

@@ -40,6 +40,8 @@ private:
 		// Drawn before the rest of its category. Used for the one or two settings people go
 		// looking for by name rather than by scrolling.
 		bool pinnedFirst;
+		// The category in the chosen language, for the search (category stays English: it is a key).
+		std::string categoryShown;
 	};
 
 	void BuildRows();
@@ -56,6 +58,11 @@ private:
 	bool m_needsRestart = false;
 	ImGuiTextFilter m_settingsFilter;
 	std::vector<SettingRow> m_settingRows;
+	// RowMatchesFilter's answers for the current search text, one per row (see there).
+	mutable std::vector<char> m_rowMatches;
+	mutable std::string m_rowMatchesFilter;
+	mutable int m_rowMatchesBuild = -1;
+	int m_rowsBuild = 0;
 	// Survives closing the popup, so reopening it lands where you left off.
 	int m_currentPage = 0;
 	MaintenanceDialogs m_maintenance;

@@ -74,6 +74,8 @@ void PlayerExtendedData::updatePreviousState()
     previousAction = std::string(charData->currentAction);
     previousPositionY = charData->position_y;
     previousInStun = isInStun();
+    previousActionTime = charData->actionTime;
+    previousStateChangedCount = charData->stateChangedCount;
 }
 
 // --------------------------------------------------------------------------------
@@ -107,6 +109,16 @@ bool PlayerExtendedData::leftReactionIntoOwnMove() const
     if (!previousInStun && !isReactionAction(previousAction))
         return false;
     return !isReactionAction(charData->currentAction);
+}
+
+// --------------------------------------------------------------------------------
+bool PlayerExtendedData::advancedThisFrame() const
+{
+    // stateChangedCount as well as the name: a move can go straight into another state of
+    // the same name, and actionTime then restarts at a number it may already have had.
+    return actionChanged()
+        || charData->stateChangedCount != previousStateChangedCount
+        || charData->actionTime != previousActionTime;
 }
 
 // --------------------------------------------------------------------------------

@@ -37,6 +37,21 @@ namespace
 
 float Em() { return ImGui::GetFontSize() / 13.0f; }
 
+void PushFontPx(float px)
+{
+	// the factors ImGui::UpdateCurrentFontSize applies on top of the base size
+	ImGuiContext& g = *GImGui;
+	float scale = g.Style.FontScaleMain * g.Style.FontScaleDpi;
+	if (g.CurrentWindow)
+		scale *= g.CurrentWindow->FontWindowScale;
+#ifndef IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+	scale *= g.IO.FontGlobalScale;
+	if (g.Font)
+		scale *= g.Font->Scale;
+#endif
+	ImGui::PushFont(nullptr, scale > 0.0f ? px / scale : px);
+}
+
 ImU32 Text(float a) { return C(P().text, a); }
 ImU32 Soft(float a) { return C(P().textSoft, a); }
 ImU32 Faint(float a) { return C(P().textFaint, a); }
@@ -194,6 +209,14 @@ void DrawIcon(ImDrawList* draw, Icon icon, const ImVec2& c, float size, ImU32 co
 		draw->PathStroke(col, 0, t);
 		draw->PathArcTo(P2(9.0f, 8.0f), 5.8f * s, -0.9f, 0.9f, 10);
 		draw->PathStroke(col, 0, t);
+		break;
+	}
+	case Icon_Muted:
+	{
+		const ImVec2 body[6] = { P2(2.0f, 6.0f), P2(5.0f, 6.0f), P2(9.0f, 2.5f), P2(9.0f, 13.5f), P2(5.0f, 10.0f), P2(2.0f, 10.0f) };
+		draw->AddConvexPolyFilled(body, 6, col);
+		draw->AddLine(P2(11.0f, 5.5f), P2(15.0f, 10.5f), col, t);
+		draw->AddLine(P2(15.0f, 5.5f), P2(11.0f, 10.5f), col, t);
 		break;
 	}
 	case Icon_Trash:

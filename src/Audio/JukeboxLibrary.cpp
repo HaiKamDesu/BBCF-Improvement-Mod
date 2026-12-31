@@ -1,4 +1,5 @@
 #include "JukeboxLibrary.h"
+#include "Overlay/OverlayProfile.h"
 
 #include "Audio/AudioDecode.h"
 #include "Audio/CdArt.h"
@@ -30,6 +31,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <unordered_map>
 
 namespace JukeboxLibrary
 {
@@ -49,6 +51,25 @@ namespace
 	bool g_migrationWaiting = false;   // no (current) jukebox.ini: made once the custom songs have ids
 	bool g_hadV1 = false;              // the file was version 1 (playlists of one became replacements)
 	std::vector<Cd> g_cds;
+	// g_cds by key, and the game's CDs by table entry (FindCd, TableIndexOf, KeyOfIndex): positions
+	// in g_cds, the first CD of each, made again at the end of RebuildCds, the only place the list
+	// changes. While it is rebuilt the searches go through the list (2026-12-29: a scan pass's
+	// CurrentReplacements made ~144 searches through ~350 CDs, ~3 ms in a Debug build).
+	std::unordered_map<std::string, size_t> g_cdByKey;
+	std::unordered_map<int, size_t> g_cdByTable;
+	bool g_cdIndexValid = false;
+	void IndexCds()
+	{
+		g_cdByKey.clear();
+		g_cdByTable.clear();
+		g_cdByKey.reserve(g_cds.size());
+		for (size_t i = 0; i < g_cds.size(); ++i)
+		{
+			g_cdByKey.emplace(g_cds[i].key, i);
+			if (!g_cds[i].mine) g_cdByTable.emplace(g_cds[i].tableIndex, i);
+		}
+		g_cdIndexValid = true;
+	}
 	std::vector<Replacement> g_replacements;
 	std::vector<Playlist> g_playlists;
 	// The playlist that plays every match (the rotation), -1 none (2026-12-18; before, it was
@@ -220,6 +241,7 @@ namespace
 	void RebuildCds()
 	{
 		++g_cdsRevision;
+		g_cdIndexValid = false;
 		g_cds.clear();
 		// The music menu's two choices that are not songs, first of the Vanilla OST.
 		{
@@ -339,6 +361,7 @@ namespace
 					items.push_back(c.key);
 			p.items = items;
 		}
+		IndexCds();
 	}
 
 	// A playlist put in at `at`, the every-match mark staying on its playlist.
@@ -859,9 +882,8 @@ namespace
 
 	int TableIndexOf(const std::string& ostKey)
 	{
-		for (const Cd& cd : g_cds)
-			if (cd.key == ostKey) return cd.tableIndex;
-		return -1;
+		const Cd* cd = FindCd(ostKey);
+		return cd ? cd->tableIndex : -1;
 	}
 
 	// What should stand in each table entry's place: the replacements, then the playlists over
@@ -922,6 +944,11 @@ namespace
 
 	std::string KeyOfIndex(int index)
 	{
+		if (g_cdIndexValid)
+		{
+			auto it = g_cdByTable.find(index);
+			return it != g_cdByTable.end() ? g_cds[it->second].key : std::string();
+		}
 		for (const Cd& c : g_cds)
 			if (c.tableIndex == index && !c.mine) return c.key;
 		return "";
@@ -1222,6 +1249,11 @@ int CdsRevision() { return g_cdsRevision; }
 
 const Cd* FindCd(const std::string& key)
 {
+	if (g_cdIndexValid)
+	{
+		auto it = g_cdByKey.find(key);
+		return it != g_cdByKey.end() ? &g_cds[it->second] : nullptr;
+	}
 	for (const Cd& cd : g_cds)
 		if (cd.key == key) return &cd;
 	return nullptr;
@@ -1377,7 +1409,7 @@ namespace
 
 namespace
 {
-	bool SourceFor(const std::string& key, JukeboxPlayer::Source& s);   // below
+	bool SourceFor(const std::string& key, JukeboxPlayer::Source& s, bool checkFile = true);   // below
 	std::string PlayingCdKey();   // below
 
 	// The catalogue index whose volume copy a game CD has (Rebellion III too), -1 for any other.
@@ -1558,16 +1590,37 @@ float SharedFileVolumeDb(const std::string& cdKey)
 	return BakedVolumeDb(cdKey, db);
 }
 
+namespace
+{
+	// BakedVolumeDb into `out`; `wait` false: false when the measured room is not at hand yet.
+	bool BakedVolumeDbOf(const std::string& cdKey, float db, bool wait, float& out)
+	{
+		if (IsSharedKey(cdKey)) { out = 0.0f; return true; }   // another player's file: nothing of this side's in it
+		// The room is the source file's, measured when it was converted (any conversion of it: its
+		// own copy, or in place of another song). Not measured yet: all of it was baked, as before.
+		const Cd* cd = FindCd(cdKey);
+		float room = 0.0f;
+		out = db;
+		if (db <= 0.0f || !cd || cd->path.empty())
+			return true;
+		bool known = true;
+		const bool found = wait ? FindBakeRoom(cd->path, room) : FindBakeRoomNoWait(cd->path, room, known);
+		if (!known) return false;
+		if (found) out = BakedGainDb(db, room);
+		return true;
+	}
+}
+
 float BakedVolumeDb(const std::string& cdKey, float db)
 {
-	if (IsSharedKey(cdKey)) return 0.0f;   // another player's file: nothing of this side's in it
-	// The room is the source file's, measured when it was converted (any conversion of it: its
-	// own copy, or in place of another song). Not measured yet: all of it was baked, as before.
-	const Cd* cd = FindCd(cdKey);
-	float room = 0.0f;
-	if (db <= 0.0f || !cd || cd->path.empty() || !FindBakeRoom(cd->path, room))
-		return db;
-	return BakedGainDb(db, room);
+	float out = db;
+	BakedVolumeDbOf(cdKey, db, true, out);
+	return out;
+}
+
+bool SharedFileVolumeDbNoWait(const std::string& cdKey, float& db)
+{
+	return BakedVolumeDbOf(cdKey, SongVolumeDb(cdKey), false, db);
 }
 
 float MaxHeardVolumeDb(const std::string& cdKey, float limit)
@@ -1904,7 +1957,7 @@ namespace
 	// What the Jukebox's own player plays for a CD. `raw` = one of the user's songs as the
 	// file is (for the volume preview), not its converted copy.
 	// The .pac the game's player loads for a CD (its converted copy for the user's songs).
-	bool SourceFor(const std::string& key, JukeboxPlayer::Source& s)
+	bool SourceFor(const std::string& key, JukeboxPlayer::Source& s, bool checkFile)
 	{
 		const Cd* cd = FindCd(key);
 		if (!cd || !cd->exists) return false;
@@ -1932,14 +1985,14 @@ namespace
 		const char* converted = id >= 0 ? MusicManager::GetBgmFilename(id) : nullptr;
 		if (!converted) return false;   // still converting
 		s.pacPath = GamePath(std::string("data/Sound/BGM/") + converted + ".pac");
-		return FileExists(s.pacPath);
+		return !checkFile || FileExists(s.pacPath);
 	}
 }
 
-std::string PacPathOf(const std::string& cdKey)
+std::string PacPathOf(const std::string& cdKey, bool checkFile)
 {
 	JukeboxPlayer::Source s;
-	return SourceFor(cdKey, s) ? s.pacPath : std::string();
+	return SourceFor(cdKey, s, checkFile) ? s.pacPath : std::string();
 }
 
 bool PlayPlaylist(int index)
@@ -2040,6 +2093,40 @@ int PlayingPlaylist()
 	return index;
 }
 void PlayerNext() { MusicShare::NoteOwnChoice(); JukeboxPlayer::Next(); }
+
+void Next()
+{
+	MusicShare::NoteOwnChoice();
+	MusicManager& mm = GetMusicManager();
+	// In a match the rotation is this side's own already (the owner's plan is only followed at a
+	// song's end, and not after leaving); out of someone's party the player's queue is its own.
+	if (mm.IsInMatch() || !MusicShare::LeftByChoice())
+	{
+		mm.PlayNextTrack();
+		return;
+	}
+	// Left someone's party, in menus: the player may still hold the owner's plan (its upcoming
+	// songs). This side's own music instead (Kam 12-29): its own playlist playing, else its
+	// "Every match" playlist, else the screen's own song.
+	if (g_playingPlaylist >= 0 && g_playingPlaylist < (int)g_playlists.size() && JukeboxPlayer::IsActive())
+	{
+		LOG(1, "[Jukebox] next (out of the party): playlist \"%s\" moves on\n", g_playlists[g_playingPlaylist].name.c_str());
+		JukeboxPlayer::Next();
+		return;
+	}
+	if (g_everyMatch >= 0 && g_everyMatch < (int)g_playlists.size() && !g_playlists[g_everyMatch].items.empty())
+	{
+		LOG(1, "[Jukebox] next (out of the party): this side's own playlist \"%s\"\n", g_playlists[g_everyMatch].name.c_str());
+		if (PlayPlaylist(g_everyMatch)) return;
+	}
+	if (JukeboxPlayer::IsActive())
+	{
+		LOG(1, "[Jukebox] next (out of the party): the screen's own song\n");
+		JukeboxPlayer::Stop();
+		return;
+	}
+	LOG(1, "[Jukebox] next (out of the party): nothing of the Jukebox's plays here, the screen's own song stays\n");
+}
 void PlayerStop() { MusicShare::NoteOwnChoice(); JukeboxPlayer::Stop(); }
 
 
@@ -2218,15 +2305,19 @@ void Update()
 	}
 	MusicManager& mm = GetMusicManager();
 	mm.PollCustomMusicDiscovery();
+	OverlayProfile::Mark("Jukebox:Discovery");
 	// An import or export finishes here too, not only while the Jukebox window is open.
 	FileBusy();
 	mm.PollPlaylistJobs();   // an old playlist file (its job is otherwise polled only in a match)
+	OverlayProfile::Mark("Jukebox:FileBusy+Playlists");
 	// Music sharing online; songs received join the shelf.
 	MusicShare::Update();
+	OverlayProfile::Mark("MusicShare::Update");
 	RegisterTestCommands();   // after MusicShare's: "jukebox.everymatch" is redefined here
 	// The coming match's first song, for the game's match loader (after music sharing's update:
 	// the decider's opening song as last heard of).
 	mm.PublishMatchOpener();
+	OverlayProfile::Mark("Jukebox:Opener+Tests");
 	{
 		static int s_shared = -1;
 		if (MusicShare::Revision() != s_shared)
@@ -4003,7 +4094,7 @@ namespace
 	void RegisterTestCommands()
 	{
 		static bool s_done = false;
-		if (s_done || !TestLink::Active()) return;
+		if (s_done || !TestLink::TestCopy()) return;
 		s_done = true;
 		// "jukebox.dump [tag]": the whole state into the log ([JukeboxDump] lines).
 		TestLink::RegisterCommand("jukebox.dump", [](const std::string& tag) { DumpState(tag); });

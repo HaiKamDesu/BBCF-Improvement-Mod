@@ -200,7 +200,7 @@ void Draw()
 
 	// ---- What happened ----
 	LineIcon(LabUi::Icon_Reset, LabUi::Bad(), 22.0f * em);
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.35f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.35f);
 	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted(L("Your network profile looks wiped or rolled back").c_str());
 	ImGui::PopFont();

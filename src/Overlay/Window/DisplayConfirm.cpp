@@ -40,7 +40,7 @@ namespace
 	void RegisterDevCommands()
 	{
 		static bool s_done = false;
-		if (s_done || !TestLink::Active())
+		if (s_done || !TestLink::TestCopy())
 			return;
 		s_done = true;
 		TestLink::RegisterCommand("displayconfirm.test", [](const std::string& args) {

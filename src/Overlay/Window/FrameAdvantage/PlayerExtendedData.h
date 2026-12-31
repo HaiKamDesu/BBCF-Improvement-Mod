@@ -71,9 +71,24 @@ public:
 	*/
 	bool leftReactionIntoOwnMove() const;
 
+	/**
+	 * @return true if the character's script ran this frame: a new action, or its action
+	 * timer moved on. False while it is stopped, by hitstop or by a freeze (superflash).
+	*/
+	bool advancedThisFrame() const;
+
+	/**
+	 * @return true if the character did not move this frame and is not in hitstop of its
+	 * own: someone else is holding it in place, as the other player's superflash does
+	 * (Overdrive, Distortion Drives, Astral Heat). No time passed for it.
+	*/
+	bool isHeldByFreeze() const { return !advancedThisFrame() && charData->hitstop <= 0; }
+
 private:
 	CharData* charData;
 	std::string previousAction;
 	int32_t previousPositionY;
 	bool previousInStun = false;
+	int32_t previousActionTime = -1;
+	int32_t previousStateChangedCount = -1;
 };

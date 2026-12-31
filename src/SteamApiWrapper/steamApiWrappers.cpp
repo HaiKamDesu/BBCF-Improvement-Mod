@@ -1,4 +1,5 @@
 #include "steamApiWrappers.h"
+#include "SteamFree.h"
 
 #include "Core/interfaces.h"
 #include "Core/logger.h"
@@ -148,6 +149,9 @@ namespace
 
 	void InstallSteamUserStatsRawHooks(ISteamUserStats* observed)
 	{
+		// A Steam-free copy's interfaces are the mod's own fakes: nothing to trace there.
+		if (SteamFree::Active())
+			return;
 		if (!observed || IsBadReadPtr(observed, sizeof(void*)))
 		{
 			return;
@@ -218,6 +222,9 @@ namespace
 
 	void InstallSteamClientRawHooks(ISteamClient* steamClient)
 	{
+		// A Steam-free copy's interfaces are the mod's own fakes: nothing to trace there.
+		if (SteamFree::Active())
+			return;
 		if (!steamClient || IsBadReadPtr(steamClient, sizeof(void*)))
 		{
 			return;

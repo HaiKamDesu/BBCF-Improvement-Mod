@@ -255,7 +255,7 @@ Demotion counter:
 - At 5 strikes, you rank down.
 - Wins against LV25 or higher reset demotion strikes.
 
-## Kisshin-Ruler
+## Kishin-Ruler
 
 This bucket is still being live-validated, but current code shows these rules.
 
@@ -278,7 +278,7 @@ Demotion counter:
 Resetting demotion counter:
 
 - Hades and Ruler appear to need wins against LV30 or higher to reset demotion strikes.
-- Kisshin appears to use the previous bucket's LV25-or-higher reset rule.
+- Kishin appears to use the previous bucket's LV25-or-higher reset rule.
 - This named-rank area still needs more live testing.
 - Hades has no promotion counter. If the mod shows Hades at `305128 / 305128 LP`, that is cumulative UI LP for Hades' raw upper bound (`48127`). A full Hades bar is valid if the player has not won against Hades-or-higher since reaching that cap.
 

@@ -5,8 +5,6 @@
 #include "logger.h"
 #include "XInputRuntime.h"
 
-#include "Game/FrameStallDiagnostics.h"
-
 #include <dinput.h>
 #include <Xinput.h>
 #include <Windows.h>
@@ -16,6 +14,8 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
+#include <vector>
 
 namespace
 {
@@ -89,16 +89,30 @@ namespace
 		std::string id;
 		std::string displayName;
 		bool connected = false;
-		bool seenThisEnum = false;
+		// Set by the render thread when a read fails (lost, not acquired, or an error).
+		// From then on only the device worker touches the device until a read works again:
+		// re-acquiring and reading a failing device waits for DirectInput's device-list
+		// lock, which is held for the whole of any EnumDevices walk in the process.
+		bool failing = false;
+		// Added while a rebind prompt was open: its first read becomes its capture baseline.
+		bool baselinePending = false;
 		AxisInfo axes[InputDevices::kControlAxisCount];
 		bool down[InputDevices::kControlMax] = {};
 		bool captureBaseline[InputDevices::kControlMax] = {};
 	};
 
+	// g_mutex guards everything below except what is marked "worker only". The worker
+	// never holds it across a DirectInput call, so the render thread never waits on one.
 	std::recursive_mutex g_mutex;
 	bool g_shutdown = false;
-	LPDIRECTINPUT8A g_dinput = nullptr;
-	bool g_dinputInitFailed = false;
+	LPDIRECTINPUT8A g_dinput = nullptr;   // worker only (until Shutdown has stopped it)
+	bool g_dinputInitFailed = false;      // worker only
+	// The device worker: enumerates, opens and closes DirectInput devices, and re-acquires
+	// failing ones. Started on the first request, woken through g_workerWake.
+	HANDLE g_worker = nullptr;
+	HANDLE g_workerWake = nullptr;
+	std::atomic<bool> g_workerStop{ false };
+	std::atomic<bool> g_enumRequested{ false };
 	DWORD g_lastEnumTick = 0;
 	bool g_everEnumerated = false;
 	// Set when a rebind prompt opens, so the device list is refreshed exactly once
@@ -213,31 +227,24 @@ namespace
 		return false;
 	}
 
-	BOOL CALLBACK EnumDevicesCallback(LPCDIDEVICEINSTANCEA instance, LPVOID)
+	// Opens one device for reading. Worker thread, no lock held: CreateDevice, Acquire and
+	// the property calls all take DirectInput's device-list lock.
+	bool OpenDevice(const DIDEVICEINSTANCEA& instance, DIDeviceState& state)
 	{
-		const std::string id = GuidToId(instance->guidInstance);
-
-		auto existing = g_diDevices.find(id);
-		if (existing != g_diDevices.end())
-		{
-			existing->second.seenThisEnum = true;
-			return DIENUM_CONTINUE;
-		}
-
 		LPDIRECTINPUTDEVICE8A device = nullptr;
-		if (FAILED(g_dinput->CreateDevice(instance->guidInstance, &device, nullptr)) || !device)
-			return DIENUM_CONTINUE;
+		if (FAILED(g_dinput->CreateDevice(instance.guidInstance, &device, nullptr)) || !device)
+			return false;
 
 		if (IsXInputDevice(device))
 		{
 			device->Release();
-			return DIENUM_CONTINUE;
+			return false;
 		}
 
 		if (FAILED(device->SetDataFormat(&c_dfDIJoystick2)))
 		{
 			device->Release();
-			return DIENUM_CONTINUE;
+			return false;
 		}
 
 		// BACKGROUND | NONEXCLUSIVE is the whole safety story: the game keeps full access to
@@ -246,23 +253,25 @@ namespace
 		if (g_gameProc.hWndGameWindow)
 			device->SetCooperativeLevel(g_gameProc.hWndGameWindow, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE);
 
-		DIDeviceState state;
 		state.device = device;
-		state.id = id;
-		state.displayName = instance->tszInstanceName[0] ? instance->tszInstanceName : "Controller";
-		state.seenThisEnum = true;
+		state.id = GuidToId(instance.guidInstance);
+		state.displayName = instance.tszInstanceName[0] ? instance.tszInstanceName : "Controller";
 
 		device->EnumObjects(EnumAxesCallback, &state, DIDFT_AXIS);
-		device->Acquire();
+		// A device that will not acquire yet starts out failing; the worker keeps retrying.
+		state.failing = FAILED(device->Acquire());
+		return true;
+	}
 
-		g_diDevices[id] = state;
-		LOG(2, "[hotkeys] DirectInput device added: %s (%s)\n", state.displayName.c_str(), id.c_str());
+	BOOL CALLBACK CollectDevicesCallback(LPCDIDEVICEINSTANCEA instance, LPVOID context)
+	{
+		static_cast<std::vector<DIDEVICEINSTANCEA>*>(context)->push_back(*instance);
 		return DIENUM_CONTINUE;
 	}
 
 	void EnsureDirectInput()
 	{
-		if (g_dinput || g_dinputInitFailed || g_shutdown)
+		if (g_dinput || g_dinputInitFailed || g_workerStop.load())
 			return;
 
 		// Deliberately the pointer resolved from the real system dinput8.dll rather than the
@@ -287,40 +296,169 @@ namespace
 		g_dinput = dinput;
 	}
 
-	void EnumerateDevices()
+	// Worker thread. Walks the machine's whole HID device tree: normally a few milliseconds,
+	// but 46-141 ms on some PCs (yori's two-interface GP2040-CE 2026-12-25, a vJoy machine,
+	// a machine with many virtual devices), and DirectInput holds its process-wide
+	// device-list lock for all of it. That is why it never runs on the render thread.
+	void WorkerEnumerate()
 	{
-		// Walks the machine's whole HID device tree. Normally a few milliseconds;
-		// measured at ~100ms on a machine carrying a large set of virtual devices,
-		// where it was a visible freeze every time it ran. If that ever happens
-		// again this names itself in the log instead of looking like a mystery
-		// stall somewhere in the game.
-		FrameStallDiagnostics::ScopedOperation op("InputDevices::EnumerateDevices", 5.0);
-
 		EnsureDirectInput();
 		if (!g_dinput)
 			return;
 
-		for (auto& entry : g_diDevices)
-			entry.second.seenThisEnum = false;
-
-		g_dinput->EnumDevices(DI8DEVCLASS_GAMECTRL, EnumDevicesCallback, nullptr, DIEDFL_ATTACHEDONLY);
-
-		for (auto it = g_diDevices.begin(); it != g_diDevices.end(); )
+		std::set<std::string> known;
 		{
-			if (it->second.seenThisEnum)
-			{
-				++it;
-				continue;
-			}
-
-			LOG(2, "[hotkeys] DirectInput device removed: %s\n", it->second.displayName.c_str());
-			if (it->second.device)
-			{
-				it->second.device->Unacquire();
-				it->second.device->Release();
-			}
-			it = g_diDevices.erase(it);
+			std::lock_guard<std::recursive_mutex> lock(g_mutex);
+			for (const auto& entry : g_diDevices)
+				known.insert(entry.first);
 		}
+
+		const ULONGLONG start = GetTickCount64();
+		std::vector<DIDEVICEINSTANCEA> instances;
+		const HRESULT enumResult = g_dinput->EnumDevices(DI8DEVCLASS_GAMECTRL, CollectDevicesCallback, &instances, DIEDFL_ATTACHEDONLY);
+		if (FAILED(enumResult))
+		{
+			LOG(1, "[hotkeys] DirectInput EnumDevices failed (hr=0x%08lX); device list kept\n", (unsigned long)enumResult);
+			return;
+		}
+
+		std::set<std::string> present;
+		std::vector<DIDeviceState> opened;
+		for (const DIDEVICEINSTANCEA& instance : instances)
+		{
+			const std::string id = GuidToId(instance.guidInstance);
+			present.insert(id);
+			if (known.count(id))
+				continue;
+			DIDeviceState state;
+			if (OpenDevice(instance, state))
+				opened.push_back(state);
+		}
+		const ULONGLONG took = GetTickCount64() - start;
+
+		// Map changes only under the lock; logging and releasing happen after it.
+		std::vector<LPDIRECTINPUTDEVICE8A> closed;
+		std::vector<std::string> removedNames;
+		{
+			std::lock_guard<std::recursive_mutex> lock(g_mutex);
+			for (DIDeviceState& state : opened)
+			{
+				state.baselinePending = g_capturing;
+				if (!g_diDevices.emplace(state.id, state).second && state.device)
+					closed.push_back(state.device);
+			}
+			for (auto it = g_diDevices.begin(); it != g_diDevices.end(); )
+			{
+				if (present.count(it->first))
+				{
+					++it;
+					continue;
+				}
+				removedNames.push_back(it->second.displayName);
+				if (it->second.device)
+					closed.push_back(it->second.device);
+				it = g_diDevices.erase(it);
+			}
+		}
+
+		// Out of the map, so the render thread can no longer reach them.
+		for (LPDIRECTINPUTDEVICE8A device : closed)
+		{
+			device->Unacquire();
+			device->Release();
+		}
+
+		for (const DIDeviceState& state : opened)
+			LOG(2, "[hotkeys] DirectInput device added: %s (%s)%s\n", state.displayName.c_str(), state.id.c_str(),
+				state.failing ? ", not readable yet" : "");
+		for (const std::string& name : removedNames)
+			LOG(2, "[hotkeys] DirectInput device removed: %s\n", name.c_str());
+		LOG(2, "[hotkeys] DirectInput device list refreshed off the render thread: %u found, %u opened, %u removed, %llu ms\n",
+			(unsigned)instances.size(), (unsigned)opened.size(), (unsigned)removedNames.size(), took);
+	}
+
+	// Worker thread. Re-acquires and re-reads devices the render thread gave up on. Returns
+	// whether any device is still failing (the worker then checks again in a while).
+	bool WorkerRetryFailing()
+	{
+		std::vector<std::pair<std::string, LPDIRECTINPUTDEVICE8A>> failing;
+		{
+			std::lock_guard<std::recursive_mutex> lock(g_mutex);
+			for (const auto& entry : g_diDevices)
+				if (entry.second.failing && entry.second.device)
+					failing.emplace_back(entry.first, entry.second.device);
+		}
+		if (failing.empty())
+			return false;
+
+		// Only the worker removes devices from the map, so these pointers stay valid here,
+		// and the render thread does not read a device while it is marked failing.
+		std::vector<std::string> recovered;
+		for (const auto& entry : failing)
+		{
+			LPDIRECTINPUTDEVICE8A device = entry.second;
+			device->Acquire();
+			device->Poll();
+			DIJOYSTATE2 js = {};
+			if (SUCCEEDED(device->GetDeviceState(sizeof(js), &js)))
+				recovered.push_back(entry.first);
+		}
+
+#ifdef BBCF_DEV_TOOLS
+		// Tests: each retry round of a failure, the first 20 per session (a dead interface
+		// fails forever).
+		static int s_retryLogs = 0;
+		if (s_retryLogs < 20)
+		{
+			++s_retryLogs;
+			LOG(2, "[hotkeys] test: worker retry: %u failing, %u readable again\n",
+				(unsigned)failing.size(), (unsigned)recovered.size());
+		}
+#endif
+		std::lock_guard<std::recursive_mutex> lock(g_mutex);
+		for (const std::string& id : recovered)
+		{
+			auto it = g_diDevices.find(id);
+			if (it != g_diDevices.end())
+				it->second.failing = false;
+		}
+		return recovered.size() < failing.size();
+	}
+
+	// How often the worker re-tries a device that keeps failing (a dead interface such as
+	// the second device of a GP2040-CE in PS4 mode fails forever).
+	constexpr DWORD kFailingRetryMs = 500;
+
+	DWORD WINAPI DeviceWorkerMain(LPVOID)
+	{
+		DWORD wait = INFINITE;
+		while (!g_workerStop.load())
+		{
+			WaitForSingleObject(g_workerWake, wait);
+			if (g_workerStop.load())
+				break;
+			if (g_enumRequested.exchange(false))
+				WorkerEnumerate();
+			wait = WorkerRetryFailing() ? kFailingRetryMs : INFINITE;
+		}
+		return 0;
+	}
+
+	// Render thread, under g_mutex.
+	void WakeWorker()
+	{
+		if (g_shutdown)
+			return;
+		if (!g_workerWake)
+			g_workerWake = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+		if (!g_worker && g_workerWake)
+		{
+			g_worker = CreateThread(nullptr, 0, DeviceWorkerMain, nullptr, 0, nullptr);
+			if (!g_worker)
+				LOG(1, "[hotkeys] could not start the controller worker (error %lu)\n", GetLastError());
+		}
+		if (g_workerWake)
+			SetEvent(g_workerWake);
 	}
 
 	void PollXInput()
@@ -365,26 +503,26 @@ namespace
 		for (auto& entry : g_diDevices)
 		{
 			DIDeviceState& dev = entry.second;
-			if (!dev.device)
-				continue;
-
-			HRESULT hr = dev.device->Poll();
-			if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED)
-			{
-				if (FAILED(dev.device->Acquire()))
-				{
-					dev.connected = false;
-					std::memset(dev.down, 0, sizeof(dev.down));
-					continue;
-				}
-				dev.device->Poll();
-			}
-
-			DIJOYSTATE2 js = {};
-			if (FAILED(dev.device->GetDeviceState(sizeof(js), &js)))
+			// A failing device belongs to the worker until a read works again (DIDeviceState::failing).
+			if (!dev.device || dev.failing)
 			{
 				dev.connected = false;
 				std::memset(dev.down, 0, sizeof(dev.down));
+				continue;
+			}
+
+			DIJOYSTATE2 js = {};
+			const HRESULT hr = dev.device->Poll();
+			if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED ||
+				FAILED(dev.device->GetDeviceState(sizeof(js), &js)))
+			{
+				dev.failing = true;
+				dev.connected = false;
+				std::memset(dev.down, 0, sizeof(dev.down));
+#ifdef BBCF_DEV_TOOLS
+				LOG(2, "[hotkeys] test: read of %s failed on the render thread; handed to the worker\n", dev.displayName.c_str());
+#endif
+				WakeWorker();
 				continue;
 			}
 
@@ -436,6 +574,13 @@ namespace
 				dev.down[base + 0] = normalized <= -kAxisThreshold;
 				dev.down[base + 1] = normalized >= kAxisThreshold;
 			}
+
+			if (dev.baselinePending)
+			{
+				dev.baselinePending = false;
+				if (g_capturing)
+					std::memcpy(dev.captureBaseline, dev.down, sizeof(dev.down));
+			}
 		}
 	}
 
@@ -466,8 +611,58 @@ void InputDevices::NotifyDeviceChange()
 	g_deviceChangePending.store(true, std::memory_order_relaxed);
 }
 
+namespace
+{
+	// What the controller-hotkey poll costs the render thread, logged every 30 s while it
+	// runs (only when a hotkey is bound to a controller or a rebind prompt is open). A
+	// stutter report with controller hotkeys can then be checked against this line.
+	struct PollTiming
+	{
+		LARGE_INTEGER freq = {};
+		LARGE_INTEGER start = {};
+		ULONGLONG windowStartMs = 0;
+		unsigned frames = 0;
+		unsigned slowFrames = 0; // over 5 ms
+		double totalMs = 0.0;
+		double maxMs = 0.0;
+	};
+	PollTiming g_pollTiming;
+
+	struct PollTimer
+	{
+		PollTimer() { QueryPerformanceCounter(&g_pollTiming.start); }
+		~PollTimer()
+		{
+			PollTiming& t = g_pollTiming;
+			LARGE_INTEGER end;
+			QueryPerformanceCounter(&end);
+			if (!t.freq.QuadPart)
+				QueryPerformanceFrequency(&t.freq);
+			const double ms = (end.QuadPart - t.start.QuadPart) * 1000.0 / (double)t.freq.QuadPart;
+			const ULONGLONG nowMs = GetTickCount64();
+			if (!t.windowStartMs)
+				t.windowStartMs = nowMs;
+			++t.frames;
+			t.totalMs += ms;
+			if (ms > t.maxMs)
+				t.maxMs = ms;
+			if (ms > 5.0)
+				++t.slowFrames;
+			if (nowMs - t.windowStartMs >= 30000)
+			{
+				LOG(2, "[hotkeys] controller poll: %u frames in %.0f s, avg %.3f ms, max %.1f ms, %u over 5 ms\n",
+					t.frames, (nowMs - t.windowStartMs) / 1000.0, t.totalMs / t.frames, t.maxMs, t.slowFrames);
+				t.windowStartMs = nowMs;
+				t.frames = t.slowFrames = 0;
+				t.totalMs = t.maxMs = 0.0;
+			}
+		}
+	};
+}
+
 void InputDevices::Update(bool needDirectInputDevices)
 {
+	PollTimer timer;
 	std::lock_guard<std::recursive_mutex> lock(g_mutex);
 	if (g_shutdown)
 		return;
@@ -477,7 +672,8 @@ void InputDevices::Update(bool needDirectInputDevices)
 	// DirectInput enumeration is by far the most expensive thing this module does:
 	// it walks the machine's whole HID device tree, which costs a few milliseconds
 	// normally but was measured at ~100ms on a machine carrying a large set of
-	// virtual devices. Two rules keep it off the frame path:
+	// virtual devices, 46-63 ms on yori's PC. It runs on the device worker, never
+	// here (WorkerEnumerate); this only asks for it. Two rules keep it rare:
 	//
 	//   1. Only enumerate when a binding actually reads the DirectInput device
 	//      list. XInput pads are served from the XInput poll below and never touch
@@ -495,7 +691,8 @@ void InputDevices::Update(bool needDirectInputDevices)
 		g_lastEnumTick = now;
 		g_everEnumerated = true;
 		g_captureEnumPending = false;
-		EnumerateDevices();
+		g_enumRequested.store(true);
+		WakeWorker();
 	}
 
 	PollXInput();
@@ -504,8 +701,35 @@ void InputDevices::Update(bool needDirectInputDevices)
 
 void InputDevices::Shutdown()
 {
+	HANDLE worker = nullptr;
+	{
+		std::lock_guard<std::recursive_mutex> lock(g_mutex);
+		g_shutdown = true;
+		worker = g_worker;
+		g_worker = nullptr;
+	}
+
+	// Stop the worker before touching the devices it may be using. Never wait long: at exit
+	// it can be stuck in a DirectInput call or already killed. If it does not stop, the
+	// devices are left alone (the process is going away anyway).
+	g_workerStop.store(true);
+	if (g_workerWake)
+		SetEvent(g_workerWake);
+	bool workerStopped = true;
+	if (worker)
+	{
+		workerStopped = WaitForSingleObject(worker, 1000) == WAIT_OBJECT_0;
+		CloseHandle(worker);
+	}
+
 	std::lock_guard<std::recursive_mutex> lock(g_mutex);
-	g_shutdown = true;
+	if (!workerStopped)
+	{
+		LOG(1, "[hotkeys] controller worker did not stop in 1 s; leaving its devices open\n");
+		g_diDevices.clear();
+		g_dinput = nullptr;
+		return;
+	}
 
 	for (auto& entry : g_diDevices)
 	{

@@ -211,7 +211,7 @@ namespace
 	{
 		IMPL_t fileContents;
 
-		if (!utils_ReadFile(entry.fullPath.c_str(), &fileContents, sizeof(fileContents), true))
+		if (!utils_ReadFile(utf16_to_utf8(entry.wFullPath).c_str(), &fileContents, sizeof(fileContents), true))
 		{
 			LOG(2, "\tCouldn't open %s!\n", strerror(errno));
 			AppendLogLine(charSet.log, "[error] Unable to open '%s' : %s\n",
@@ -285,7 +285,7 @@ namespace
 
 		char fileContents[LEGACY_HPL_HEADER_LEN + LEGACY_HPL_DATALEN];
 
-		if (!utils_ReadFile(entry.fullPath.c_str(), &fileContents, sizeof(fileContents), true))
+		if (!utils_ReadFile(utf16_to_utf8(entry.wFullPath).c_str(), &fileContents, sizeof(fileContents), true))
 		{
 			LOG(2, "\tCouldn't open %s!\n", strerror(errno));
 			AppendLogLine(charSet.log, "[error] Unable to open '%s' : %s\n", fileName.c_str(), strerror(errno));

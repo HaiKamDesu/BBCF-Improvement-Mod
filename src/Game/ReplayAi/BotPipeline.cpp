@@ -2,6 +2,7 @@
 
 #include "BotBuilder.h"
 #include "BotData.h"
+#include "BotEval.h"
 #include "BotRuntime.h"
 #include "BotTiming.h"
 #include "BotTrainer.h"
@@ -32,6 +33,8 @@ namespace
 	size_t g_routePlan = 0;
 	std::vector<std::wstring> g_routePlans;
 	std::vector<int> g_routePlanPlays;   // the replay plays of each plan (its replay lines)
+	int g_routePlanDone = 0;     // of the plan playing: its replays played before the step stopped (BotTrainer::RoutePlanToPlay)
+	int g_routePlaysKept = 0;    // every replay play kept from before the step stopped (not timed)
 
 	// A route plan's replay plays: one line per replay (name.dat, then its moments).
 	int PlanReplays(const std::wstring& path)
@@ -62,6 +65,8 @@ namespace
 	}
 	// Step_Edges: 0 = writing the plan, 1 = the game plays it, 2 = writing stepedges.tsv.
 	int g_edgePhase = 0;
+	// Combo edges' / the Exam's plan was looked at for a test that was cut short (BotEval::ResumeMatches, once a job)
+	bool g_edgeResumeChecked = false, g_examResumeChecked = false;
 	bool g_buildWasBusy = false;
 	unsigned g_alongsideWaitJob = 0;   // BotTrainer finishedCount when the final training began alongside the test
 	bool g_alongsideDone = false;      // ... and it ended well
@@ -79,6 +84,18 @@ namespace
 	bool LearnsRoutes(int replays) { return replays >= kMinRouteReplays; }
 	double StepSeconds() { return (GetTickCount64() - g_stepStartMs) / 1000.0; }
 	BotTiming::Phase TrainPhase() { return BotTrainer::GetStatus().gpuBuild ? BotTiming::Phase_TrainGpu : BotTiming::Phase_TrainCpu; }
+	// A finished training's time for the estimates; not one that carried on from its save point
+	// (replayai_train.py): it trained only the passes left, so its time is not a whole training's.
+	void MeasuredTraining(double seconds, int replays)
+	{
+		const int resumed = BotTrainer::GetStatus().resumedEpochs;
+		if (!resumed)
+		{
+			BotTiming::Measured(TrainPhase(), seconds, replays);
+			return;
+		}
+		LOG(1, "[BotPipeline] training resumed after %d passes: its %.0f s not kept for the estimates\n", resumed, seconds);
+	}
 
 	// Last write time of a file in the bot's folder (0 = none).
 	unsigned long long Written(uint64_t steam, int character, const wchar_t* file)
@@ -101,6 +118,26 @@ namespace
 			any = line[0] > ' ' && strncmp(line, "eval ", 5) != 0 && strncmp(line, "set ", 4) != 0 && strncmp(line, "envaxis ", 8) != 0;
 		fclose(f);
 		return any;
+	}
+
+	// A test the game plays for a step (Combo edges, Exam): it goes on where it stopped when the game crashed or was
+	// closed in it, the same plan with the same bot and build (BotEval::PrepareResume); anything else starts it clean.
+	bool StartStepTest(const std::wstring& plan, const char* step, std::string& why)
+	{
+		int played = -1;
+		if (!BotBuilder::StartEval(plan, why, true, &played))
+			return false;
+		if (played >= 0)
+		{
+			int jobs = 0;
+			BotEval::Plan p;
+			std::string error;
+			if (BotEval::LoadPlan(plan, p, error))
+				jobs = (int)p.jobs.size();
+			LOG(1, "[BotPipeline] %llu_%d: resuming %s at replay %d of %d (%d played before it stopped)\n",
+				(unsigned long long)g_status.steamId, g_status.character, step, (std::min)(played + 1, jobs), jobs, played);
+		}
+		return true;
 	}
 
 	void Fail(const std::string& why)
@@ -186,7 +223,9 @@ namespace
 		g_routePlan = 0;
 		g_routePlans.clear();
 		g_routePlanPlays.clear();
+		g_routePlanDone = g_routePlaysKept = 0;
 		g_edgePhase = 0;
+		g_edgeResumeChecked = g_examResumeChecked = false;
 		LOG(1, "[BotPipeline] %llu_%d from step %d%s\n", (unsigned long long)steam, character, (int)from, rescoreOnly ? " (rescore)" : "");
 		return true;
 	}
@@ -428,7 +467,7 @@ namespace
 				t.error.c_str());
 			return;
 		}
-		BotTiming::Measured(TrainPhase(), seconds, BotReplays(g_status.steamId, g_status.character));
+		MeasuredTraining(seconds, BotReplays(g_status.steamId, g_status.character));
 		g_status.stepSeconds[Step_TrainFull] = seconds;
 		g_alongsideDone = true;
 		LOG(1, "[BotPipeline] final training done alongside the test (%.0f s)\n", seconds);
@@ -438,6 +477,23 @@ namespace
 	void Done(const char* how)
 	{
 		LOG(1, "[BotPipeline] %llu_%d %s\n", (unsigned long long)g_status.steamId, g_status.character, how);
+		// "Record again" (BotBuilder::StartRerecord) moved the old recordings aside as
+		// *.before_rerecord; they were only ever put back when the recording could not start, and
+		// otherwise stayed for good (Kam's install, 2026-12-28: 74 files, 815 MB). Kept through a
+		// recording that failed or was stopped (this job then ends in Fail, never here) and while the
+		// new ones are trained, tested and scored; gone once a job that recorded its replays made
+		// the bot from them. A job that only rescored or retrained leaves them alone: the recording
+		// it follows may be one that was stopped half way.
+		if (g_status.firstStep == Step_Record)
+		{
+			const std::wstring folder = BotData::BotFolder(g_status.steamId, g_status.character);
+			int deleted = 0;
+			for (const wchar_t* name : { L"frames.bin", L"replays.txt", L"mech.bin", L"list.txt" })
+				deleted += DeleteFileW((folder + L"\\" + name + L".before_rerecord").c_str()) ? 1 : 0;
+			if (deleted)
+				LOG(1, "[BotPipeline] %llu_%d: %d recordings from before \"Record again\" deleted\n",
+					(unsigned long long)g_status.steamId, g_status.character, deleted);
+		}
 		g_alongsideDone = false;
 		g_status.finished = true;
 		g_status.active = false;
@@ -494,7 +550,7 @@ void Tick()
 	case Step_TrainTest:
 		if (TrainerStep(BotTrainer::Job_TrainTest, failed))
 		{
-			BotTiming::Measured(TrainPhase(), StepSeconds(), (int)(BotReplays(g_status.steamId, g_status.character) * 0.8));
+			MeasuredTraining(StepSeconds(), (int)(BotReplays(g_status.steamId, g_status.character) * 0.8));
 			g_status.step = LearnsRoutes(BotReplays(g_status.steamId, g_status.character)) ? Step_Routes : Step_Edges;
 		}
 		return;
@@ -513,6 +569,7 @@ void Tick()
 					return;
 				}
 				g_routePlanPlays.clear();
+				g_routePlanDone = g_routePlaysKept = 0;
 				g_status.routePlaysTotal = 0;
 				for (const std::wstring& p : g_routePlans)
 				{
@@ -528,6 +585,21 @@ void Tick()
 		{
 			if (!g_testStarted)
 			{
+				// Plans played to their end before the step stopped (a crash, the game closed) keep
+				// their route data (BotTrainer::RoutePlan kept it: same plans, same inputs).
+				while (g_routePlan < g_routePlans.size() && BotTrainer::RoutePlanFinished(g_routePlans[g_routePlan]))
+				{
+					LOG(1, "[BotPipeline] %llu_%d combo routes: %ls was played to its end before the step stopped: kept\n",
+						(unsigned long long)g_status.steamId, g_status.character, g_routePlans[g_routePlan].c_str());
+					g_routePlaysKept += g_routePlan < g_routePlanPlays.size() ? g_routePlanPlays[g_routePlan] : 0;
+					++g_routePlan;
+					UpdateRouteProgress(0.f);
+				}
+				if (g_routePlan >= g_routePlans.size())
+				{
+					g_routePhase = 2;
+					return;
+				}
 				std::string why;
 				if (buildBusy || !BotBuilder::CanStartHere(why))
 				{
@@ -538,8 +610,25 @@ void Tick()
 				g_status.waitingForMenu = false;
 				if (BotRuntime::Active())
 					BotRuntime::Stop();
-				BotTrainer::DeleteRouteData(g_routePlans[g_routePlan]);
-				if (!BotBuilder::StartEval(g_routePlans[g_routePlan], why))
+				int done = 0, total = 0;
+				const std::wstring play = BotTrainer::RoutePlanToPlay(g_routePlans[g_routePlan], done, total);
+				g_routePlanDone = done;
+				g_routePlaysKept += done;
+				if (play.empty())
+				{
+					LOG(1, "[BotPipeline] %llu_%d combo routes: every replay of %ls was played before the step stopped: kept\n",
+						(unsigned long long)g_status.steamId, g_status.character, g_routePlans[g_routePlan].c_str());
+					BotTrainer::MarkRoutePlanFinished(g_routePlans[g_routePlan]);
+					g_routePlanDone = 0;
+					++g_routePlan;
+					UpdateRouteProgress(0.f);
+					return;
+				}
+				if (done > 0)
+					LOG(1, "[BotPipeline] %llu_%d combo routes resume: plan %d of %d (%ls), %d of its %d replays already played, the rest from %ls\n",
+						(unsigned long long)g_status.steamId, g_status.character, (int)g_routePlan + 1, (int)g_routePlans.size(),
+						g_routePlans[g_routePlan].c_str(), done, total, play.c_str());
+				if (!BotBuilder::StartEval(play, why))
 				{
 					Fail(L("its test could not start:") + " " + why);
 					return;
@@ -550,10 +639,14 @@ void Tick()
 			}
 			if (buildBusy)
 			{
-				UpdateRouteProgress((std::min)(1.0f, (std::max)(0.0f, BotBuilder::GetStatus().progress)));
+				// what was left of the plan after a stop: its replays played before count as played
+				const int plays = g_routePlan < g_routePlanPlays.size() ? g_routePlanPlays[g_routePlan] : 0;
+				const float rest = (std::min)(1.0f, (std::max)(0.0f, BotBuilder::GetStatus().progress));
+				UpdateRouteProgress(plays > 0 ? (g_routePlanDone + rest * (plays - g_routePlanDone)) / plays : rest);
 				return;
 			}
 			g_testStarted = false;
+			g_routePlanDone = 0;
 			const bool wrote = BotTrainer::RouteDataWritten(g_routePlans[g_routePlan]);
 			// The first plan (a scripted defender) must give data; the one against another bot may not.
 			if (!wrote && g_routePlan == 0)
@@ -563,6 +656,7 @@ void Tick()
 					: b.stage == BotBuilder::Stage_Failed && !b.message.empty() ? b.message : L("the exam did not play to its end"));
 				return;
 			}
+			BotTrainer::MarkRoutePlanFinished(g_routePlans[g_routePlan]);
 			if (++g_routePlan >= g_routePlans.size())
 				g_routePhase = 2;
 			UpdateRouteProgress(0.f);
@@ -570,9 +664,8 @@ void Tick()
 		}
 		if (TrainerStep(BotTrainer::Job_RouteTrain, failed))
 		{
-			BotTiming::Measured(BotTiming::Phase_Routes, StepSeconds(), g_status.routePlaysTotal);
-			for (const std::wstring& p : g_routePlans)
-				BotTrainer::DeleteRouteData(p);   // the data: large, and only for this training
+			BotTiming::Measured(BotTiming::Phase_Routes, StepSeconds(), g_status.routePlaysTotal - g_routePlaysKept);
+			BotTrainer::FinishRouteData(g_status.steamId, g_status.character);   // the data: large, and only for this training
 			g_status.step = Step_Edges;
 		}
 		return;
@@ -582,6 +675,19 @@ void Tick()
 		// a route while the live spacing is inside them (stepEdges).
 		if (g_edgePhase == 0)
 		{
+			// Its test was cut short (the game crashed or was closed): the plan it played, not a new one (writing it
+			// again deletes the test's results), when it and the bot are still what the test played.
+			if (!g_edgeResumeChecked)
+			{
+				g_edgeResumeChecked = true;
+				if (BotEval::ResumeMatches(BotTrainer::EdgePlanPath(g_status.steamId, g_status.character)))
+				{
+					LOG(1, "[BotPipeline] %llu_%d: Combo edges' test was cut short: its plan is kept\n",
+						(unsigned long long)g_status.steamId, g_status.character);
+					g_edgePhase = 1;
+					return;
+				}
+			}
 			if (TrainerStep(BotTrainer::Job_EdgePlan, failed))
 				g_edgePhase = HasWindows(BotTrainer::EdgePlanPath(g_status.steamId, g_status.character)) ? 1 : 2;
 			return;
@@ -602,7 +708,7 @@ void Tick()
 				if (BotRuntime::Active())
 					BotRuntime::Stop();
 				DeleteFileW((plan + L".out.csv").c_str());
-				if (!BotBuilder::StartEval(plan, why))
+				if (!StartStepTest(plan, "Combo edges", why))
 				{
 					Fail(L("its test could not start:") + " " + why);
 					return;
@@ -628,10 +734,23 @@ void Tick()
 		{
 			const std::wstring plan = BotTrainer::EdgePlanPath(g_status.steamId, g_status.character);
 			DeleteFileW((plan + L".out.csv").c_str());   // large, and only for this
+			BotEval::ForgetResume(plan);   // used: a test of this plan from now on starts clean
 			g_status.step = Step_Plan;
 		}
 		return;
 	case Step_Plan:
+		// The exam was cut short: the moments it was playing, as for Combo edges.
+		if (!g_examResumeChecked)
+		{
+			g_examResumeChecked = true;
+			if (BotEval::ResumeMatches(BotTrainer::PlanPath(g_status.steamId, g_status.character)))
+			{
+				LOG(1, "[BotPipeline] %llu_%d: the Exam was cut short: its moments are kept\n",
+					(unsigned long long)g_status.steamId, g_status.character);
+				g_status.step = Step_Test;
+				return;
+			}
+		}
 		if (TrainerStep(BotTrainer::Job_ScorePlan, failed))
 			g_status.step = Step_Test;
 		return;
@@ -650,7 +769,7 @@ void Tick()
 			if (BotRuntime::Active())
 				BotRuntime::Stop();
 			DeleteFileW((BotTrainer::PlanPath(g_status.steamId, g_status.character) + L".out.csv").c_str());
-			if (!BotBuilder::StartEval(BotTrainer::PlanPath(g_status.steamId, g_status.character), why))
+			if (!StartStepTest(BotTrainer::PlanPath(g_status.steamId, g_status.character), "the Exam", why))
 			{
 				Fail(L("its test could not start:") + " " + why);
 				return;
@@ -704,6 +823,7 @@ void Tick()
 			// exam again and writes them anew. Kept under automation: the bench tools re-read them.
 			if (!Automation::Enabled())
 				DeleteFileW((BotTrainer::PlanPath(g_status.steamId, g_status.character) + L".out.csv").c_str());
+			BotEval::ForgetResume(BotTrainer::PlanPath(g_status.steamId, g_status.character));
 			if (g_status.rescoreOnly)
 				Done("rescored");
 			else if (g_alongsideDone)
@@ -715,7 +835,7 @@ void Tick()
 	case Step_TrainFull:
 		if (TrainerStep(BotTrainer::Job_TrainFull, failed))
 		{
-			BotTiming::Measured(TrainPhase(), StepSeconds(), BotReplays(g_status.steamId, g_status.character));
+			MeasuredTraining(StepSeconds(), BotReplays(g_status.steamId, g_status.character));
 			g_status.stepSeconds[Step_TrainFull] = (GetTickCount64() - g_status.stepStartedMs) / 1000.0;
 			Done("finished");
 		}

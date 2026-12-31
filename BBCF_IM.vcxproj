@@ -35,10 +35,58 @@
     <ClCompile Include="src\Overlay\Window\MusicListStyle.cpp" />
     <ClCompile Include="src\Audio\AudioDecode.cpp" />
     <ClCompile Include="src\Audio\AudioDeviceLossFix.cpp" />
+    <ClCompile Include="src\Audio\GameMute.cpp" />
     <ClCompile Include="src\Audio\AudioTimingDiag.cpp" />
     <ClCompile Include="src\Audio\ReplayGain.cpp" />
     <ClCompile Include="src\Audio\MiniaudioImpl.cpp" />
-    <ClCompile Include="depends\miniz\miniz.c" />
+    <ClCompile Include="depends\miniz\miniz.c">
+      <!-- Ghost Bot files deflate and LZMA-pack every replay of a bot: optimized in the dev builds too -->
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Default</BasicRuntimeChecks>
+      <DebugInformationFormat Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">ProgramDatabase</DebugInformationFormat>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">Default</BasicRuntimeChecks>
+    </ClCompile>
+    <ClCompile Include="depends\lzma\LzmaEnc.c">
+      <PreprocessorDefinitions>Z7_ST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Default</BasicRuntimeChecks>
+      <DebugInformationFormat Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">ProgramDatabase</DebugInformationFormat>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">Default</BasicRuntimeChecks>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="depends\lzma\LzFind.c">
+      <PreprocessorDefinitions>Z7_ST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Default</BasicRuntimeChecks>
+      <DebugInformationFormat Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">ProgramDatabase</DebugInformationFormat>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">Default</BasicRuntimeChecks>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="depends\lzma\LzFindOpt.c">
+      <PreprocessorDefinitions>Z7_ST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Default</BasicRuntimeChecks>
+      <DebugInformationFormat Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">ProgramDatabase</DebugInformationFormat>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">Default</BasicRuntimeChecks>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="depends\lzma\LzmaDec.c">
+      <PreprocessorDefinitions>Z7_ST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Default</BasicRuntimeChecks>
+      <DebugInformationFormat Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">ProgramDatabase</DebugInformationFormat>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">Default</BasicRuntimeChecks>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="depends\lzma\CpuArch.c">
+      <PreprocessorDefinitions>Z7_ST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
     <ClCompile Include="src\Overlay\Window\JukeboxWindow.cpp" />
     <ClCompile Include="src\Overlay\Window\JukeboxCdComposer.cpp" />
     <ClCompile Include="src\Overlay\Window\JukeboxImportDialog.cpp" />
@@ -139,6 +187,8 @@
     <ClCompile Include="src\Game\GlyphAtlasGuard.cpp" />
     <ClCompile Include="src\Game\NetColourBadgeGuard.cpp" />
     <ClCompile Include="src\Game\CaretTextGuard.cpp" />
+    <ClCompile Include="src\Game\ModGameText.cpp" />
+    <ClCompile Include="src\Game\OnlineLobbyConfirm.cpp" />
     <ClCompile Include="src\Game\LongNameCopyGuard.cpp" />
     <ClCompile Include="src\Game\DesyncDiagnostics.cpp" />
     <ClCompile Include="src\Game\NetworkStallDiagnostics.cpp" />
@@ -150,6 +200,7 @@
     <ClCompile Include="src\Hooks\hooks_system_input.cpp" />
     <ClCompile Include="src\Hooks\hooks_palette.cpp" />
     <ClCompile Include="src\SteamApiWrapper\steamApiWrappers.cpp" />
+    <ClCompile Include="src\SteamApiWrapper\SteamFree.cpp" />
     <ClCompile Include="src\Core\interfaces.cpp" />
     <ClCompile Include="src\Core\crashdump.cpp" />
     <ClCompile Include="src\Core\ExitDiagnostics.cpp" />
@@ -218,6 +269,14 @@
     </ClCompile>
     <ClCompile Include="src\Game\ReplayAi\BotNotes.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotPackage.cpp" />
+    <ClCompile Include="src\Game\ReplayAi\BotPackageFormat.cpp">
+      <!-- Ghost Bot files deflate and LZMA-pack every replay of a bot: optimized in the dev builds too -->
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Default</BasicRuntimeChecks>
+      <DebugInformationFormat Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">ProgramDatabase</DebugInformationFormat>
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='DebugDeploy|Win32'">Default</BasicRuntimeChecks>
+    </ClCompile>
     <ClCompile Include="src\Game\ReplayAi\BotEval.cpp">
       <!-- the bot decides every tick: unoptimized it made bot-against-bot tests and exams in the
            dev build 2-3x slower than the release build (2026-11-23) -->
@@ -232,12 +291,15 @@
     <ClCompile Include="src\Game\ReplayAi\BotTrainer.cpp" />
     <ClCompile Include="src\Game\ReplayFiles\ReplayLibrary.cpp" />
     <ClCompile Include="src\Game\ReplayFiles\ReplayLinks.cpp" />
+    <ClCompile Include="src\Core\FileImport.cpp" />
     <ClCompile Include="src\Overlay\CharacterIcon.cpp" />
     <ClCompile Include="src\Overlay\Seasonal.cpp" />
     <ClCompile Include="src\Overlay\Window\ReplayBrowserWindow.cpp" />
     <ClCompile Include="src\Game\ReplayAi\ReplayBrowser.cpp" />
     <ClCompile Include="src\Overlay\Window\ReplayAiPanel.cpp" />
     <ClCompile Include="src\Overlay\Window\ReplayAiScorecard.cpp" />
+    <ClCompile Include="src\Overlay\Window\ReplayAiBotCard.cpp" />
+    <ClCompile Include="src\Overlay\OffscreenImage.cpp" />
     <ClCompile Include="src\Game\ReplayAi\ReplayStats.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotList.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotPipeline.cpp" />
@@ -251,6 +313,7 @@
     <ClCompile Include="src\Network\LobbyFixes.cpp" />
     <ClCompile Include="src\Network\RoomCreationMemory.cpp" />
     <ClCompile Include="src\Network\LobbyTrace.cpp" />
+    <ClCompile Include="src\Network\NetSyncPump.cpp" />
     <ClCompile Include="src\Network\RoomManager.cpp" />
     <ClCompile Include="src\Network\TestLink.cpp" />
     <ClCompile Include="src\Overlay\TestUi.cpp" />
@@ -288,6 +351,7 @@
     <ClCompile Include="src\Overlay\BrandingLayout.cpp" />
     <ClCompile Include="src\Overlay\Logger\ImGuiLogger.cpp" />
     <ClCompile Include="src\Overlay\WindowContainer\WindowContainer.cpp" />
+    <ClCompile Include="src\Overlay\OverlayProfile.cpp" />
     <ClCompile Include="src\Overlay\WindowManager.cpp" />
     <ClCompile Include="src\Overlay\Window\DebugWindow.cpp" />
     <ClCompile Include="src\Overlay\Window\DummyActionsPanel.cpp" />
@@ -308,6 +372,7 @@
     <ClCompile Include="src\Overlay\Window\SettingsIniWindow.cpp" />
     <ClCompile Include="src\Overlay\Window\InterfaceSettingsPage.cpp" />
     <ClCompile Include="src\Overlay\Window\DisplayConfirm.cpp" />
+    <ClCompile Include="src\Overlay\Window\PartyLeavePrompt.cpp" />
     <ClCompile Include="src\Overlay\Window\ProfileRollbackPrompt.cpp" />
     <ClCompile Include="src\Overlay\Window\Ranked\RankedLeaderboardWindow.cpp" />
     <ClCompile Include="src\Overlay\Window\Ranked\RankHistory.cpp" />
@@ -336,10 +401,15 @@
     <ClCompile Include="src\Hooks\HookManager.cpp" />
     <ClCompile Include="src\Hooks\PatternScan.cpp" />
     <ClCompile Include="src\Hooks\HookAddrCache.cpp" />
+    <ClCompile Include="src\Core\BugReport.cpp" />
+    <ClCompile Include="src\Core\BugReportInfo.cpp" />
+    <ClCompile Include="src\Core\BugReportPack.cpp" />
+    <ClCompile Include="src\Overlay\Window\BugReportWindow.cpp" />
     <ClCompile Include="src\Core\logger.cpp" />
     <ClCompile Include="src\Core\dllmain.cpp" />
     <ClCompile Include="src\Core\HotkeyManager.cpp" />
     <ClCompile Include="src\Core\InputDevices.cpp" />
+    <ClCompile Include="src\Core\IniDuplicateRepair.cpp" />
     <ClCompile Include="src\Core\Settings.cpp" />
     <ClCompile Include="src\Core\EmbeddedResources.cpp" />
     <ClCompile Include="src\Core\SystemSpecsLogger.cpp" />
@@ -376,6 +446,7 @@
     <ClCompile Include="src\Web\update_check.cpp" />
     <ClCompile Include="src\Core\utils.cpp" />
     <ClCompile Include="src\Web\url_downloader.cpp" />
+    <ClCompile Include="src\Web\UploadQueue.cpp" />
     <ClCompile Include="src\Game\Menus\TrainingSetupMenu.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -422,6 +493,7 @@
     <ClInclude Include="src\Game\Playbacks\PlaybackManager.h" />
     <ClInclude Include="src\Game\Playbacks\UnlimitedPlaybackManager.h" />
     <ClInclude Include="src\Game\Playbacks\DummyActionManager.h" />
+    <ClInclude Include="src\Game\Playbacks\ActionDelay.h" />
     <ClInclude Include="src\Core\info.h" />
     <ClInclude Include="src\CustomGameMode\customGameMode.h" />
     <ClInclude Include="src\CustomGameMode\GameModeManager.h" />
@@ -494,6 +566,8 @@
     <ClInclude Include="src\Game\GlyphAtlasGuard.h" />
     <ClInclude Include="src\Game\NetColourBadgeGuard.h" />
     <ClInclude Include="src\Game\CaretTextGuard.h" />
+    <ClInclude Include="src\Game\ModGameText.h" />
+    <ClInclude Include="src\Game\OnlineLobbyConfirm.h" />
     <ClInclude Include="src\Game\LongNameCopyGuard.h" />
     <ClInclude Include="src\Game\DesyncDiagnostics.h" />
     <ClInclude Include="src\Game\NetworkStallDiagnostics.h" />
@@ -506,6 +580,8 @@
     <ClInclude Include="src\Hooks\hooks_detours.h" />
     <ClInclude Include="src\Hooks\hooks_palette.h" />
     <ClInclude Include="src\SteamApiWrapper\steamApiWrappers.h" />
+    <ClInclude Include="src\SteamApiWrapper\SteamFree.h" />
+    <ClInclude Include="src\SteamApiWrapper\SteamFreeFakes.autogen.h" />
     <ClInclude Include="src\Game\CharData.h" />
     <ClInclude Include="src\Core\interfaces.h" />
     <ClInclude Include="src\Core\crashdump.h" />
@@ -566,12 +642,15 @@
     <ClInclude Include="src\Game\ReplayAi\BotNotes.h" />
     <ClInclude Include="src\Game\ReplayAi\BotTiming.h" />
     <ClInclude Include="src\Game\ReplayAi\BotPackage.h" />
+    <ClInclude Include="src\Game\ReplayAi\BotPackageFormat.h" />
     <ClInclude Include="src\Game\ReplayAi\BotEval.h" />
     <ClInclude Include="src\Game\ReplayAi\BotFarm.h" />
     <ClInclude Include="src\Game\ReplayAi\BotNet.h" />
     <ClInclude Include="src\Game\ReplayAi\BotTrainer.h" />
     <ClInclude Include="src\Game\ReplayFiles\ReplayLibrary.h" />
     <ClInclude Include="src\Game\ReplayFiles\ReplayLinks.h" />
+    <ClInclude Include="src\Core\FileImport.h" />
+    <ClInclude Include="src\Core\FileAssociations.h" />
     <ClInclude Include="src\Overlay\CharacterIcon.h" />
     <ClInclude Include="src\Overlay\Seasonal.h" />
     <ClInclude Include="src\Overlay\Window\ReplayBrowserWindow.h" />
@@ -581,6 +660,7 @@
     <ClInclude Include="src\Game\ReplayAi\BotCharRules.h" />
     <ClInclude Include="src\Overlay\Window\ReplayAiPanel.h" />
     <ClInclude Include="src\Overlay\Window\ReplayAiScorecard.h" />
+    <ClInclude Include="src\Overlay\OffscreenImage.h" />
     <ClInclude Include="src\Game\ReplayAi\ReplayStats.h" />
     <ClInclude Include="src\Overlay\Window\ReplayStatsView.h" />
     <ClInclude Include="src\Overlay\Window\DbTheme.h" />
@@ -590,6 +670,7 @@
     <ClInclude Include="src\Network\LobbyFixes.h" />
     <ClInclude Include="src\Network\RoomCreationMemory.h" />
     <ClInclude Include="src\Network\LobbyTrace.h" />
+    <ClInclude Include="src\Network\NetSyncPump.h" />
     <ClInclude Include="src\Network\RoomManager.h" />
     <ClInclude Include="src\Network\TestLink.h" />
     <ClInclude Include="src\Overlay\TestUi.h" />
@@ -606,6 +687,7 @@
     <ClInclude Include="src\Overlay\Logger\Logger.h" />
     <ClInclude Include="src\Overlay\WindowContainer\WindowContainer.h" />
     <ClInclude Include="src\Overlay\WindowContainer\WindowType.h" />
+    <ClInclude Include="src\Overlay\OverlayProfile.h" />
     <ClInclude Include="src\Overlay\WindowManager.h" />
     <ClInclude Include="src\Overlay\Window\DebugWindow.h" />
     <ClInclude Include="src\Overlay\Window\DummyActionsPanel.h" />
@@ -619,6 +701,7 @@
     <ClInclude Include="src\Overlay\Window\SettingsIniWindow.h" />
     <ClInclude Include="src\Overlay\Window\InterfaceSettingsPage.h" />
     <ClInclude Include="src\Overlay\Window\DisplayConfirm.h" />
+    <ClInclude Include="src\Overlay\Window\PartyLeavePrompt.h" />
     <ClInclude Include="src\Overlay\Window\ProfileRollbackPrompt.h" />
     <ClInclude Include="src\Overlay\Window\Ranked\RankedLeaderboardWindow.h" />
     <ClInclude Include="src\Overlay\Window\Ranked\RankHistory.h" />
@@ -653,6 +736,7 @@
     <ClInclude Include="src\Core\logger.h" />
     <ClInclude Include="src\Core\HotkeyManager.h" />
     <ClInclude Include="src\Core\InputDevices.h" />
+    <ClInclude Include="src\Core\IniDuplicateRepair.h" />
     <ClInclude Include="src\Core\Settings.h" />
     <ClInclude Include="src\Core\EmbeddedResources.h" />
     <ClInclude Include="src\Core\SystemSpecsLogger.h" />
@@ -675,6 +759,10 @@
     <ClInclude Include="src\Updater\GitHubReleaseClient.h" />
     <ClInclude Include="src\Updater\JsonValue.h" />
     <ClInclude Include="src\Updater\PackageStager.h" />
+    <ClInclude Include="src\Core\BugReport.h" />
+    <ClInclude Include="src\Core\BugReportInfo.h" />
+    <ClInclude Include="src\Core\BugReportPack.h" />
+    <ClInclude Include="src\Overlay\Window\BugReportWindow.h" />
     <ClInclude Include="depends\miniz\miniz.h" />
     <ClInclude Include="src\Updater\SemVersion.h" />
     <ClInclude Include="src\Updater\UpdateCoordinator.h" />
@@ -698,6 +786,7 @@
     <ClInclude Include="src\Overlay\Window\MusicListStyle.h" />
     <ClInclude Include="src\Audio\AudioDecode.h" />
     <ClInclude Include="src\Audio\AudioDeviceLossFix.h" />
+    <ClInclude Include="src\Audio\GameMute.h" />
     <ClInclude Include="src\Audio\AudioTimingDiag.h" />
     <ClInclude Include="src\Audio\ReplayGain.h" />
     <ClInclude Include="src\Overlay\Window\JukeboxWindow.h" />
@@ -708,6 +797,7 @@
     <ClInclude Include="src\Web\update_check.h" />
     <ClInclude Include="src\Core\utils.h" />
     <ClInclude Include="src\Web\url_downloader.h" />
+    <ClInclude Include="src\Web\UploadQueue.h" />
     <ClInclude Include="src\Game\Menus\TrainingSetupMenu.h" />
   </ItemGroup>
   <ItemGroup>

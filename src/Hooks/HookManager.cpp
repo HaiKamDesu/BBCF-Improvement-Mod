@@ -183,7 +183,6 @@ bool HookManager::IsHookActivated(const char* label)
 
 bool HookManager::ActivateHook(const char* label)
 {
-	LOG(2, "Activating %s hook.\n", label);
 	int index = GetHookStructIndex(label);
 	if (index == -1)
 	{
@@ -195,6 +194,9 @@ bool HookManager::ActivateHook(const char* label)
 	if (hooks[index].activated)
 		return true;
 
+	// Logged only when it changes something: training and bot builds ask for the same state
+	// every match (436,000 lines in one overnight build).
+	LOG(2, "Activating %s hook.\n", label);
 	if (!PlaceHook((void*)hooks[index].startAddress, hooks[index].newFunc, hooks[index].length))
 	{
 		LOG(2, "%s hook failed.\n", label);
@@ -207,7 +209,6 @@ bool HookManager::ActivateHook(const char* label)
 
 bool HookManager::DeactivateHook(const char* label)
 {
-	LOG(2, "Deactivating %s hook.\n", label);
 	int index = GetHookStructIndex(label);
 	if (index == -1)
 	{
@@ -218,6 +219,7 @@ bool HookManager::DeactivateHook(const char* label)
 	if (!hooks[index].activated) // already deactivated
 		return true;
 
+	LOG(2, "Deactivating %s hook.\n", label);
 	int ret = RestoreOriginalBytes(index);
 	if (!ret)
 		LOG(2, "RestoreOriginalBytes failed.\n");

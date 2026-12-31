@@ -144,7 +144,7 @@ namespace LocalInput
 		void RegisterDevCommands()
 		{
 			static bool done = false;
-			if (done || !TestLink::Active())
+			if (done || !TestLink::TestCopy())
 				return;
 			done = true;
 			TestLink::RegisterCommand("dev.menupress", [](const std::string& a) {

@@ -132,4 +132,13 @@ namespace HotkeyManager
 	// True when this binding sits on a controller the player is likely using to play, so the
 	// rebind UI can warn that it will also fire mid-match.
 	bool IsControllerBinding(const HotkeyBinding& binding);
+
+#ifdef BBCF_DEV_TOOLS
+	// Tests (TestUi "ui.hotkey Ctrl+F12"): the keyboard binding held for that many Update()s,
+	// focus or not, then released. A rebind prompt that is listening takes it as the new key.
+	void InjectKeysForTest(const HotkeyBinding& binding, int updates);
+	// Tests ("hotkey.focus <ms>"): hotkeys act as if the game window had focus for that long
+	// (0 ends it), so a hidden copy can press a controller hotkey; each press is logged.
+	void HoldFocusForTest(unsigned int ms);
+#endif
 }

@@ -61,11 +61,26 @@ namespace ConnectionTest
 
 	void Start();               // no-op while one runs
 	Snapshot Get();
+	enum Verdict
+	{
+		Verdict_Running,
+		Verdict_AllGood,
+		// The replay server's rows answered "down" (HTTP 502-504 or Cloudflare's 520-524, or
+		// refused while the backup search answered) while GitHub or the backup search worked:
+		// the server is down for everyone, not this player's connection.
+		Verdict_ServerDown,
+		Verdict_CantReach      // anything else that failed (timeouts, DNS, TLS: blocked on the way?)
+	};
+	Verdict Judge(const Snapshot& s);
+	// A row of the replay server itself (search, downloads, uploads, website).
+	bool IsReplayServer(Check check);
+	// An answer that means "the server is down", not "blocked": HTTP 502-504/520-524.
+	bool IsDownStatus(int httpStatus);
 
 	// The English words (localization keys) for the UI.
 	const char* CheckName(Check check);
 	const char* CheckWhat(Check check);   // one line: what it means when it fails
-	std::string ReasonText(const Row& row, bool localized);
+	std::string ReasonText(const Row& row, bool localized, Check check = Check_Count);
 
 	// Plain text of the last test, for the clipboard and DEBUG.txt (English, for whoever reads it).
 	std::string ResultsText();

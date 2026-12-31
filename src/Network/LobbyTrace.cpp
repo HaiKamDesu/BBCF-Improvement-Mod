@@ -511,7 +511,9 @@ namespace LobbyTrace
 				return type < o.type;
 			}
 		};
-		struct MessageLog { ULONGLONG lastMs = 0; uint32_t suppressed = 0; };
+		// A message type that keeps coming (the unnamed 0x01-0x03 traffic about once a second) is
+		// logged every 30 s once it has repeated within the 3 s window; a gap of 10 s starts over.
+		struct MessageLog { ULONGLONG lastMs = 0; ULONGLONG lastSeenMs = 0; uint32_t suppressed = 0; bool steady = false; };
 		std::map<MessageKey, MessageLog> g_messageLog;
 
 		// Game lobby messages on channel 0: word +0 length, word +2 type. The mod's own packets
@@ -533,7 +535,11 @@ namespace LobbyTrace
 				return;   // ping/pong: counted in the channel stats only
 			MessageLog& log = g_messageLog[MessageKey{ peer, out, type }];
 			const ULONGLONG now = GetTickCount64();
-			if (log.lastMs != 0 && now - log.lastMs < 3000)
+			if (log.lastSeenMs != 0 && now - log.lastSeenMs >= 10000)
+				log.steady = false;
+			log.lastSeenMs = now;
+			const ULONGLONG window = log.steady ? 30000 : 3000;
+			if (log.lastMs != 0 && now - log.lastMs < window)
 			{
 				++log.suppressed;
 				return;
@@ -543,9 +549,11 @@ namespace LobbyTrace
 				snprintf(extra, sizeof(extra), " reason %u", *reinterpret_cast<const uint16_t*>(b + 6));
 			char repeats[48] = "";
 			if (log.suppressed)
-				snprintf(repeats, sizeof(repeats), " (+%u more in the last 3 s)", log.suppressed);
+				snprintf(repeats, sizeof(repeats), " (+%u more in the last %u s)", log.suppressed,
+					static_cast<unsigned>((now - log.lastMs) / 1000));
 			Trace("msg %s %s %s: 0x%02X %s len %u%s%s", out ? "->" : "<-", out ? "to" : "from", PeerText(peer).c_str(),
 				type, name ? name : "", size, extra, repeats);
+			log.steady = log.suppressed > 0;
 			log.lastMs = now;
 			log.suppressed = 0;
 		}

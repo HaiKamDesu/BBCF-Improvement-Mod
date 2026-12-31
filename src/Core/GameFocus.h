@@ -19,9 +19,13 @@ namespace GameFocus
 	void OnSentMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 	// Called by the game window's WndProc on the game's main thread for every message (from
-	// HandleControllerWndProcMessage). Puts the keyboard focus back on the game window when the
-	// game showed it again after hiding it and nothing gave the focus back (see the .cpp).
+	// HandleControllerWndProcMessage). Puts the keyboard focus back on the game window when it is
+	// its thread's active window with no focus (see the .cpp).
 	void OnGameWindowMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+
+	// Dev test (TestLink "focus.lose", game thread): makes the game window its thread's active
+	// window with no keyboard focus, the state the repair above undoes.
+	void LoseFocusForTest();
 
 	// A top-level window being created in this process (from the CreateWindowExW hook).
 	void OnTopLevelWindowCreated(HWND hwnd, LPCWSTR className, DWORD style, DWORD exStyle, HMODULE callerModule);

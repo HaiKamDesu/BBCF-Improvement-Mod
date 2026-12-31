@@ -2654,7 +2654,7 @@ namespace
 	bool g_registered = false;
 	void RegisterCommands()
 	{
-		if (g_registered || !TestLink::Active())
+		if (g_registered || !TestLink::TestCopy())
 			return;
 		g_registered = true;
 		auto window = []() { return WindowManager::GetInstance().GetWindowContainer()->GetWindow(WindowType_HatEditor); };

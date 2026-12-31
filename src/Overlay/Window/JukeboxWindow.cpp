@@ -1,4 +1,5 @@
 #include "JukeboxWindow.h"
+#include "PartyLeavePrompt.h"
 
 #include "Audio/AudioDecode.h"
 #include "Audio/BgmReplacementManager.h"
@@ -308,7 +309,7 @@ namespace
 	void RegisterWindowTestCommands()
 	{
 		static bool s_done = false;
-		if (s_done || !TestLink::Active()) return;
+		if (s_done || !TestLink::TestCopy()) return;
 		s_done = true;
 		TestLink::RegisterCommand("ui.jbplaylist", [](const std::string& a) { g_testPlaylist = atoi(a.c_str()); });
 		TestLink::RegisterCommand("ui.jbselect", [](const std::string& a) {
@@ -486,7 +487,7 @@ void JukeboxWindow::DrawShelf(float width, float height)
 	if (LabUi::IconTextButton("##jb_add", LabUi::Icon_Plus, add.c_str()))
 	{
 		NativeFileDialog::Request request;
-		request.title = "Add songs to the Jukebox";
+		request.title = L("Add songs to the Jukebox");
 		request.filters.push_back({ AudioDecode::FilterDescription(), AudioDecode::FilterPattern() });
 		request.allowMultiple = true;
 		NativeFileDialog::Open(kAddSongsOwner, request);
@@ -1629,12 +1630,14 @@ void JukeboxWindow::DrawReplacements()
 				draw->AddRect(sp, ImVec2(sp.x + ss.x, sp.y + ss.y), hovered ? LabUi::Accent() : LabUi::Line(), 5.0f * em, 0, 1.0f);
 			else
 			{
-				const float artH = ss.y, artW = artH * 2.0f;
-				DrawCdArt(draw, cd, sp, ImVec2(sp.x + artW, sp.y + artH));
+				// the art leaves the name at least half the slot (a big Mod GUI scale in a narrow window)
+				const float artW = (std::min)(ss.y * 2.0f, ss.x * 0.5f), artH = artW * 0.5f;
+				const ImVec2 art(sp.x, sp.y + (ss.y - artH) * 0.5f);
+				DrawCdArt(draw, cd, art, ImVec2(art.x + artW, art.y + artH));
 				if (m_now.key == key)
 				{
 					draw->AddRect(ImVec2(sp.x - 2.0f * em, sp.y - 2.0f * em), ImVec2(sp.x + ss.x + 2.0f * em, sp.y + ss.y + 2.0f * em), LabUi::Good(), 5.0f * em, 0, 2.0f * em);
-					NowStrip(draw, sp, ImVec2(sp.x + artW, sp.y + artH), m_now, m_paused);
+					NowStrip(draw, art, ImVec2(art.x + artW, art.y + artH), m_now, m_paused);
 				}
 				const std::vector<std::string> lines = WrapLines(cd ? cd->title : key, ss.x - artW - 10.0f * em);
 				float ty = sp.y + (ss.y - ImGui::GetTextLineHeight() * (std::min)((size_t)3, lines.size())) * 0.5f;
@@ -1867,8 +1870,8 @@ void JukeboxWindow::DrawFooter()
 			if (ImGui::Selectable(L("Open a Jukebox file...").c_str()))
 			{
 				NativeFileDialog::Request request;
-				request.title = "Import a Jukebox file";
-				request.filters.push_back({ "Improvement Mod music (" + newExt + ";*." + MusicPackage::kPlaylistExtension + ";*." + MusicPackage::kReplacementExtension + ")",
+				request.title = L("Import a Jukebox file");
+				request.filters.push_back({ L("Improvement Mod music") + " (" + newExt + ";*." + MusicPackage::kPlaylistExtension + ";*." + MusicPackage::kReplacementExtension + ")",
 					newExt + ";*." + MusicPackage::kPlaylistExtension + ";*." + MusicPackage::kReplacementExtension });
 				NativeFileDialog::Open(kImportOwner, request);
 			}
@@ -2195,10 +2198,10 @@ void JukeboxWindow::AskExport(int scope, int index, const std::string& cd, const
 	const std::string ext = std::string("*.") + kFileExtension;
 	NativeFileDialog::Request request;
 	request.save = true;
-	request.title = "Export";
+	request.title = L("Export");
 	request.defaultExtension = kFileExtension;
 	request.initialPath = MusicPackage::SafeFileName(suggestedName) + "." + kFileExtension;
-	request.filters.push_back({ "Improvement Mod Jukebox file (" + ext + ")", ext });
+	request.filters.push_back({ L("Improvement Mod Jukebox file") + " (" + ext + ")", ext });
 	m_exportScope = scope;
 	m_exportIndex = index;
 	m_exportCd = cd;
@@ -2466,90 +2469,19 @@ void JukeboxWindow::DrawMultiMenu()
 
 void JukeboxWindow::PlayOrAsk(const std::string& key)
 {
-	// In someone else's listening party: what plays here is theirs to pick, so ask first.
-	if (MusicShare::ShouldAskBeforePlaying() && key != kAutoKey)
-	{
-		m_askKey = key;
-		m_askPlaylist = -1;
-		m_openAsk = true;
-		return;
-	}
-	PlayCd(key);
+	// In someone else's listening party: what plays here is theirs to pick, so ask first
+	// (PartyLeavePrompt: just for me, ask the owner, or cancel).
+	if (key == kAutoKey) PlayCd(key);
+	else PartyLeavePrompt::PlayCd(key);
 }
 
 void JukeboxWindow::PlayPlaylistOrAsk(int index)
 {
-	if (MusicShare::ShouldAskBeforePlaying())
-	{
-		m_askKey.clear();
-		m_askPlaylist = index;
-		m_openAsk = true;
-		return;
-	}
-	PlayPlaylist(index);
-}
-
-void JukeboxWindow::DrawAskModal()
-{
-	if (m_openAsk)
-	{
-		ImGui::OpenPopup("##jb_ask");
-		m_openAsk = false;
-	}
-	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	SolidPopup solid;
-	if (!ImGui::BeginPopupModal("##jb_ask", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
-		return;
-	const float em = LabUi::Em();
-	const std::string owner = MusicShare::OwnerName();
-	const Cd* cd = m_askKey.empty() ? nullptr : FindCd(m_askKey);
-	const std::string what = cd ? "\"" + cd->title + "\"" : m_askPlaylist >= 0 && m_askPlaylist < (int)Playlists().size()
-		? FormatText(L("the playlist \"%s\"").c_str(), Playlists()[m_askPlaylist].name.c_str()) : std::string("-");
-	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420.0f * em);
-	ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s", FormatText(L("%s picks the music in this listening party").c_str(), owner.c_str()).c_str());
-	ImGui::Spacing();
-	ImGui::TextUnformatted(FormatText(L("You are listening along with %s. Playing %s yourself means only you hear it, and you stop listening along.").c_str(),
-		owner.c_str(), what.c_str()).c_str());
-	ImGui::PopTextWrapPos();
-	ImGui::Spacing();
-	const bool dj = MusicShare::IAmDj();
-	const bool canAsk = cd && MusicShare::CanSuggestCd(m_askKey);
-	if (MusicShare::IAmListenOnly())
-		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Faint()), "%s",
-			FormatText(L("%s set you to listen only in this party, so you cannot ask for songs.").c_str(), owner.c_str()).c_str());
-	bool close = false;
-	if (canAsk)
-	{
-		if (LabUi::Button((dj ? L("Play it for everyone") : FormatText(L("Ask %s to play it").c_str(), owner.c_str())).c_str(), true))
-		{
-			MusicShare::Suggest(m_askKey);
-			close = true;
-		}
-		LabUi::ItemTip(dj ? L("You are a DJ in this party: it plays for everyone, sent from here.").c_str()
-			: FormatText(L("%s gets a request to play it or not. If they do, everyone hears it in moments: you send it to whoever lacks it.").c_str(), owner.c_str()).c_str());
-		ImGui::SameLine(0.0f, 6.0f * em);
-	}
-	if (LabUi::Button(L("Play it just for me").c_str()))
-	{
-		if (cd) PlayCd(m_askKey);
-		else if (m_askPlaylist >= 0) PlayPlaylist(m_askPlaylist);
-		close = true;
-	}
-	ImGui::SameLine(0.0f, 6.0f * em);
-	if (LabUi::Button(L("Cancel").c_str()) || ImGui::IsKeyPressed(ImGuiKey_Escape))
-		close = true;
-	if (close)
-	{
-		m_askKey.clear();
-		m_askPlaylist = -1;
-		ImGui::CloseCurrentPopup();
-	}
-	ImGui::EndPopup();
+	PartyLeavePrompt::PlayPlaylist(index);
 }
 
 void JukeboxWindow::DrawConfirmModals()
 {
-	DrawAskModal();
 	DrawPlaylistModals();
 	if (m_openDelete)
 	{
@@ -2659,7 +2591,7 @@ void JukeboxWindow::DrawConfirmModals()
 			ImGui::Spacing();
 			if (LabUi::IconTextButton("##np_listen", LabUi::Icon_Play, L("Listen").c_str(), true, !CanPlay(m_notPickable)))
 			{
-				PlayCd(m_notPickable);
+				PlayOrAsk(m_notPickable);   // in someone's party: asks first, like any other play
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::SameLine();
@@ -2781,7 +2713,10 @@ void JukeboxWindow::DrawSharingStrip()
 		else if (st.overridden)
 		{
 			icon(LabUi::Icon_People, LabUi::Gold());
-			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s", FormatText(L("Not synced: %s plays \"%s\".").c_str(), st.deciderName.c_str(), st.deciderTitle.c_str()).c_str());
+			const std::string line = st.leftByChoice
+				? FormatText(L("You left %s's listening party (they play \"%s\").").c_str(), st.deciderName.c_str(), st.deciderTitle.c_str())
+				: FormatText(L("Not synced: %s plays \"%s\".").c_str(), st.deciderName.c_str(), st.deciderTitle.c_str());
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s", line.c_str());
 			rightButtons({ listen });
 			if (LabUi::Button(listen.c_str(), true)) MusicShare::ListenAlongNow();
 		}

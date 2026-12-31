@@ -1,3 +1,4 @@
+#include "Core/BugReport.h"
 #include "Core/SaveDataSafety.h"
 #include "Input/LocalInputManager.h"
 #include "Audio/BgmReplacementManager.h"
@@ -25,6 +26,7 @@
 #include "Game/FrameStallWatchdog.h"
 
 #include "Hooks/hooks_detours.h"
+#include "SteamApiWrapper/SteamFree.h"
 #include "Hooks/hooks_battle_input.h"
 #include "Hooks/hooks_bbcf.h"
 #include "Hooks/hooks_system_input.h"
@@ -150,8 +152,57 @@ bool LoadOriginalDinputDll()
 	return true;
 }
 
+namespace
+{
+	// Manual reset: set once by BBCF_IM_Start, never cleared.
+	HANDLE ModCoreInitEvent()
+	{
+		static const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		return event;
+	}
+}
+
+bool WaitForModCoreInit(DWORD timeoutMs)
+{
+	const HANDLE event = ModCoreInitEvent();
+	return event != nullptr && WaitForSingleObject(event, timeoutMs) == WAIT_OBJECT_0;
+}
+
+// Boot timing, for the start-up race (the game creating its D3D device and calling SteamAPI_Init
+// before this thread ran, 2026-12-28..30): when the process started, when DllMain ran and when
+// this thread got going. DllMain logs before DEBUG.txt is open; openLogger writes those lines.
+static ULONGLONG MsSinceProcessStart()
+{
+	FILETIME created = {}, exited = {}, kernel = {}, user = {}, now = {};
+	if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+		return 0;
+	GetSystemTimeAsFileTime(&now);
+	ULARGE_INTEGER c, n;
+	c.LowPart = created.dwLowDateTime; c.HighPart = created.dwHighDateTime;
+	n.LowPart = now.dwLowDateTime; n.HighPart = now.dwHighDateTime;
+	return n.QuadPart > c.QuadPart ? (n.QuadPart - c.QuadPart) / 10000 : 0;
+}
+static ULONGLONG g_dllMainSpawnedThreadAtMs = 0;   // MsSinceProcessStart() when DllMain created the init thread
+static bool g_dllMainD3D9Hooks = false;             // the D3D9 factory hooks went in from DllMain
+static bool g_dllMainSteamHook = false;             // the SteamAPI_Init hook went in from DllMain
+
 DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 {
+	const ULONGLONG threadStartedAtMs = MsSinceProcessStart();
+#ifdef BBCF_DEV_TOOLS
+	// Test aid (dev builds): BBCF_IM_TEST_INIT_THREAD_DELAY_MS holds this thread back before it does
+	// anything, the way a slow thread start did on the boots that lost the start-up race, so the
+	// game creates its device and calls SteamAPI_Init before this thread runs.
+	DWORD testThreadDelayMs = 0;
+	{
+		char delay[16] = {};
+		if (GetEnvironmentVariableA("BBCF_IM_TEST_INIT_THREAD_DELAY_MS", delay, sizeof(delay)) > 0 && atoi(delay) > 0)
+		{
+			testThreadDelayMs = (DWORD)atoi(delay);
+			Sleep(testThreadDelayMs);
+		}
+	}
+#endif
 	// Open the log FIRST, before settings decide whether it should exist.
 	//
 	// Everything from here to SetLoggingEnabled used to go to OutputDebugStringA,
@@ -172,25 +223,25 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	// worth keeping evidence for.
 	openLogger();
 
-	ForceLog("[Init] BBCF_IM_Start thread entered");
+	ForceLog("[Init] BBCF_IM_Start thread entered (process started %llu ms ago; DllMain created this thread at +%llu ms, it started at +%llu ms)",
+		MsSinceProcessStart(), g_dllMainSpawnedThreadAtMs, threadStartedAtMs);
+#ifdef BBCF_DEV_TOOLS
+	if (testThreadDelayMs)
+		ForceLog("[Init] Test: the init thread was held back %lu ms before it started (BBCF_IM_TEST_INIT_THREAD_DELAY_MS)\n", testThreadDelayMs);
+#endif
 
-	// The D3D9 factory and SteamAPI_Init hooks go in before anything else, settings.ini
-	// included. The game creates its D3D device within roughly 400 ms of here and calls
-	// Direct3DCreate9Ex exactly once; if our detour is not in place by then the overlay
-	// never attaches, and with no device to name the game window the mod keeps a wrong
-	// one, which also leaves the keyboard dead (2026-10-14: settings.ini took 380 ms off
-	// a cold disk, the hook landed at +430 ms, NVIDIA's driver was already loaded and
-	// no device ever came through us; the warm relaunch read it in 30 ms and was fine).
-	// Neither hook reads a setting; the IAT fallback, which does, is applied below once
-	// settings are loaded. Logging is switched on for these lines and settings switch it
-	// off again below when the install asked for no log.
+	// The D3D9 factory and SteamAPI_Init hooks went in from DllMain (see there); these calls
+	// only cover a start where they could not (d3d9.dll or steam_api.dll not loaded then) and
+	// report how it went. Logging is switched on for these lines and settings switch it off
+	// again below when the install asked for no log.
 	SetLoggingEnabled(true);
 	const bool earlyD3D9Hooks = placeD3D9FactoryHooks_detours();
 	const bool earlySteamHook = placeSteamInitHook_detours();
-	ForceLog("[Init] D3D9 factory hooks %s, SteamAPI_Init hook %s, before settings.ini\n",
-		earlyD3D9Hooks ? "placed" : "deferred (d3d9.dll not loaded)",
-		earlySteamHook ? "placed" : "deferred (steam_api.dll not loaded)");
+	ForceLog("[Init] D3D9 factory hooks %s, SteamAPI_Init hook %s\n",
+		g_dllMainD3D9Hooks ? "placed in DllMain" : earlyD3D9Hooks ? "placed by the init thread (NOT in DllMain)" : "deferred (d3d9.dll not loaded)",
+		g_dllMainSteamHook ? "placed in DllMain" : earlySteamHook ? "placed by the init thread (NOT in DllMain)" : "deferred (steam_api.dll not loaded)");
 	LogStartupEnvironment();
+	SteamFree::LogStatus();
 
 	try
 	{
@@ -271,6 +322,7 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 		// the early-startup lines are on disk and this install asked for no log.
 		DeleteDebugLogFile();
 	}
+	LogCaptureSettled();
 	const bool urtReTraceEnabled = BBCF_ENABLE_UNLIMITED_REPLAY_TAKEOVER &&
 		Settings::settingsIni.urtReTraceEnabled;
 	ConfigureReTraceLogging(
@@ -279,6 +331,8 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 		Settings::settingsIni.urtReTraceMaxFileMB,
 		Settings::settingsIni.urtReTraceMaxBackups);
 	ForceLog("[Init] Set logging OK");
+	// Reports that could not be sent last time (on its own thread, a minute in).
+	BugReport::OnStartup();
 	LargeAddressAware::LogStatus();
 	LaaStress::LogSummary();
 	HighMemoryReserve::LogSummary();
@@ -367,8 +421,26 @@ DWORD WINAPI BBCF_IM_Start(HMODULE hModule)
 	// seconds after the first frames - a palette call then ran on a null PaletteManager
 	// (AV reading 0x34). The constructor only creates the palette folders; the load itself
 	// still starts later (StartAsyncPaletteLoad).
+	// Not enough on its own: the game thread places the game hooks itself (DirectInput8Create ->
+	// placeHooks_bbcf), so the title hook can still fire before this line when the BGM step above
+	// is slow. WindowManager::Initialize waits for the event set below.
+#ifdef _DEBUG
+	// Test aid (Debug builds only): BBCF_IM_TEST_INIT_DELAY_MS holds this thread back here, the
+	// way a slow BGM replacement check on a cold disk does, so the game reaches the title screen
+	// before the PaletteManager exists.
+	{
+		char delay[16] = {};
+		if (GetEnvironmentVariableA("BBCF_IM_TEST_INIT_DELAY_MS", delay, sizeof(delay)) > 0 && atoi(delay) > 0)
+		{
+			ForceLog("[Init] Test: holding the init thread back %d ms (BBCF_IM_TEST_INIT_DELAY_MS)\n", atoi(delay));
+			Sleep((DWORD)atoi(delay));
+		}
+	}
+#endif
 	g_interfaces.pPaletteManager = new PaletteManager();
 	ForceLog("[Init] PaletteManager constructed.\n");
+	// Everything WindowManager::Initialize reads from this thread exists from here on.
+	SetEvent(ModCoreInitEvent());
 
 	ForceLog("[Init] About to place Detours hooks");
 	if (!placeHooks_detours())
@@ -459,7 +531,7 @@ BOOL WINAPI DllMain(HMODULE hinstDLL, DWORD ul_reason_for_call, LPVOID lpReserve
 	{
 	case DLL_PROCESS_ATTACH:
 	{
-	ForceLog("[Init] DllMain PROCESS_ATTACH begin");
+	ForceLog("[Init] DllMain PROCESS_ATTACH begin (process started %llu ms ago)", MsSinceProcessStart());
 
         DisableThreadLibraryCalls(hinstDLL);
         ForceLog("[Init] DisableThreadLibraryCalls done");
@@ -489,6 +561,9 @@ BOOL WINAPI DllMain(HMODULE hinstDLL, DWORD ul_reason_for_call, LPVOID lpReserve
         // creates its heaps, so they start above 2 GB.
         LaaStress::OnProcessAttach();
 
+        // The crash dump's own room (16 MB at the very top), before the hold below takes the rest.
+        ReserveCrashDumpHeadroom();
+
         // On a large-address-aware exe: hold everything above 2 GB until the game would run out
         // below it, so the memory layout stays the stock one until then (HighMemoryReserve.h).
         HighMemoryReserve::OnProcessAttach();
@@ -503,6 +578,42 @@ BOOL WINAPI DllMain(HMODULE hinstDLL, DWORD ul_reason_for_call, LPVOID lpReserve
         // before the game reads it, and this version's snapshot is taken before anything.
         SaveDataSafety::OnProcessAttach();
 
+#ifdef BBCF_DEV_TOOLS
+        // A Steam-free test copy (SteamFree=1 in BBCF_IM\testlink.ini): the fakes go in here,
+        // before the game's WinMain can call SteamAPI_Init. If they cannot all go in, the copy must
+        // not go on, or it would log in to Steam as the PC's account after all.
+        if (SteamFree::Active() && !placeSteamFreeHooks_detours())
+        {
+                ForceLog("[SteamFree] could not cut this copy off from Steam; closing it instead of running it on Steam");
+                ExitProcess(1);
+        }
+#endif
+
+        // The D3D9 factory and SteamAPI_Init hooks, here and not on the init thread. The game creates
+        // its D3D device (Direct3DCreate9Ex, once) and calls SteamAPI_Init (once) a few hundred ms
+        // into its WinMain, and the init thread below only starts once the loader lets go of this
+        // DllMain - then races WinMain with nothing ordering the two. 4 of the 9 logged 9.1 test boots
+        // on the dev machine (2026-12-28..30) lost: the thread logged its first line after the game
+        // had already created its device (63 D3DX effects in), or ~200 ms after it had called
+        // SteamAPI_Init, and the session ran on the late attach with the Steam interfaces only
+        // recovered (no ranked/lobby interception). Here they are in place before WinMain can run.
+        //
+        // Loader-lock safe: d3d9.dll and steam_api.dll are static imports of BBCF.exe, already mapped
+        // (GetModuleHandle, no LoadLibrary); patching their code needs no initialisation of theirs;
+        // no thread is waited on (the eviction watch and the test-copy watch are created, and start
+        // once the loader is done). The Steam-free fakes above went in the same way. Logged lines
+        // reach DEBUG.txt when the init thread opens it.
+        //
+        // NVIDIA Optimus (nvd3d9wrap re-patches the export without chaining back to us): unchanged -
+        // the IAT fallback policy still runs once settings are read, and the early eviction watch
+        // still starts the moment the detour lands, which is now earlier than before.
+        g_dllMainD3D9Hooks = placeD3D9FactoryHooks_detours();
+        g_dllMainSteamHook = placeSteamInitHook_detours();
+        ForceLog("[Init] DllMain: D3D9 factory hooks %s, SteamAPI_Init hook %s",
+                g_dllMainD3D9Hooks ? "placed" : "NOT placed (d3d9.dll not loaded)",
+                g_dllMainSteamHook ? "placed" : "NOT placed (steam_api.dll not loaded)");
+
+	g_dllMainSpawnedThreadAtMs = MsSinceProcessStart();
 	HANDLE hThread = CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)BBCF_IM_Start, hinstDLL, 0, nullptr);
 	if (!hThread)
 	{

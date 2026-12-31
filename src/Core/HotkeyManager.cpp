@@ -186,13 +186,33 @@ namespace
 		}
 	}
 
+#ifdef BBCF_DEV_TOOLS
+	// InjectKeysForTest: a keyboard binding held for a few Update()s as if pressed, with the
+	// focus gate open, so a hidden test copy can press a hotkey (or answer a rebind prompt).
+	HotkeyBinding g_injected;
+	int g_injectedUpdates = 0;
+	// HoldFocusForTest: the focus gate open until this tick (0 = off), so a hidden test copy
+	// can press a controller hotkey for real; every press edge is logged meanwhile.
+	ULONGLONG g_testFocusUntil = 0;
+#endif
+
 	bool IsGameWindowFocused()
 	{
+#ifdef BBCF_DEV_TOOLS
+		if (g_injectedUpdates > 0 || (g_testFocusUntil && GetTickCount64() < g_testFocusUntil))
+			return true;
+#endif
 		return g_gameProc.hWndGameWindow && GetForegroundWindow() == g_gameProc.hWndGameWindow;
 	}
 
 	bool IsKeyHeld(int virtualKey)
 	{
+#ifdef BBCF_DEV_TOOLS
+		if (g_injectedUpdates > 0 && virtualKey > 0 &&
+			(virtualKey == g_injected.virtualKey || (virtualKey == VK_CONTROL && g_injected.ctrl) ||
+			 (virtualKey == VK_SHIFT && g_injected.shift) || (virtualKey == VK_MENU && g_injected.alt)))
+			return true;
+#endif
 		return virtualKey > 0 && virtualKey < 256 && (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
 	}
 
@@ -516,6 +536,10 @@ void HotkeyManager::Update()
 		state.loosePrevDown = state.looseDown;
 		state.looseDown = looseHeld && !gated;
 
+#ifdef BBCF_DEV_TOOLS
+		if (g_testFocusUntil && state.down && !state.prevDown)
+			LOG(1, "[Hotkeys] test: %s pressed (%s)\n", kActions[i].iniKey, DisplayString(state.binding).c_str());
+#endif
 		state.repeated = false;
 		if (!state.down)
 		{
@@ -534,6 +558,10 @@ void HotkeyManager::Update()
 			state.repeated = (int)(sinceCurrent / kRepeatRateSeconds) > (int)(sincePrevious / kRepeatRateSeconds);
 		}
 	}
+#ifdef BBCF_DEV_TOOLS
+	if (g_injectedUpdates > 0)
+		--g_injectedUpdates;
+#endif
 }
 
 bool HotkeyManager::WasPressed(Action action)
@@ -797,3 +825,20 @@ bool HotkeyManager::PollCapture(HotkeyBinding& outBinding)
 
 	return false;
 }
+
+#ifdef BBCF_DEV_TOOLS
+void HotkeyManager::HoldFocusForTest(unsigned int ms)
+{
+	g_testFocusUntil = ms ? GetTickCount64() + ms : 0;
+	LOG(1, "[Hotkeys] test: focus gate held open for %lu ms\n", (unsigned long)ms);
+}
+
+void HotkeyManager::InjectKeysForTest(const HotkeyBinding& binding, int updates)
+{
+	if (binding.source != HotkeyBinding::Source_Keyboard)
+		return;
+	g_injected = binding;
+	g_injectedUpdates = updates;
+	LOG(1, "[Hotkeys] test: holding %s for %d frames\n", DisplayString(binding).c_str(), updates);
+}
+#endif

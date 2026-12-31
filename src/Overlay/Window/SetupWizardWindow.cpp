@@ -159,7 +159,7 @@ void SetupWizardWindow::Start(bool askWine)
 void SetupWizardWindow::Update()
 {
 	static bool s_commands = false;
-	if (!s_commands && TestLink::Active())
+	if (!s_commands && TestLink::TestCopy())
 	{
 		s_commands = true;
 		// "wizard.open [wine]": the wizard as a new player sees it (nothing is saved until Finish).

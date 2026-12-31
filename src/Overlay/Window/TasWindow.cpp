@@ -1299,9 +1299,13 @@ void TasWindow::DrawFooter(TasManager& manager) {
         Close();
     }
     LabUi::ItemTip(L("Leaves TAS mode and closes the editor. The match goes back to normal.").c_str());
-    // Below whichever was taller, the message or the button.
+    // Below whichever was taller, the message or the button. A long status (a loaded movie's
+    // name wraps to two lines) is taller: move to the message's bottom edge and close the move
+    // with an item. ImGui 1.92 asserts at End() when SetCursorPos is the last thing that
+    // extends the window ("SetCursorPos extends boundaries"), every frame the message shows.
     if (end.y > ImGui::GetCursorPosY()) {
-        ImGui::SetCursorPosY(end.y);
+        ImGui::SetCursorPosY(end.y - ImGui::GetStyle().ItemSpacing.y);
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
     }
 }
 

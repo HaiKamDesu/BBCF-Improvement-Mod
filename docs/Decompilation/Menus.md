@@ -152,6 +152,14 @@ args, plain `ret`.
 | 0x0061E5E0 | VsInput_Skip | 160 | L1 | cdecl(), ret. Only when no battle task (priority 0x8000002) exists or its `+0x83D4 == 3` (loaded, *hypothesis*). Any human side: any attack button just pressed or Start (5). |
 | 0x0061B720 | SCENE_CVSInfo_Leave | 219 | L1 | Slot 6. Offline training: `+0x110 = 0xF`. |
 | 0x0055F5C0 | MatchState_Reset | 292 | L1 | fastcall(ms). `ms = battleScene+0x62B7C`: `+0x30` match state, `+0x18` timer, `+0x4` rounds (mod hook GetMatchVariables 0x0055F67F). |
+| 0x0070E4A0 | MainMenu_IsItemUnlocked | | L2 | thiscall(mm, itemId), ret 4, returns al (0 = locked: MainMenu_OpenKeyConfig plays the error sound and returns). ecx unused. |
+| 0x00482AB0 | MsgParams_Init | 230 | L1 | fastcall(params). Message-window parameters (0x264 bytes, copied whole by MsgWindow_Open): +0 vtable 0x01463EC8, +4 char[64] text id, +0x44 flags (bit 1: replace an open window), +0x48 = 1, +0x4C char[64] text override (used instead of +4 when not empty), +0x8C starting cursor, +0x90 button count, +0x94 char[64] label id per button (up to 6), +0x214 int answer per button, +0x22C int[4] controller ids allowed (all 0 = only the active id `engine+0x25F0`). Calls MsgParams_SetOk. |
+| 0x00698300 | MsgParams_SetOk | 51 | L2 | fastcall(params): cursor 0, 1 button "MSGW_OK" = 1. |
+| 0x00698340 | MsgParams_SetYesNo | 77 | L2 | fastcall(params): cursor 1 (the second button), 2 buttons "MSGW_OK" = 1 / "MSGW_NG" = 2 (English: OK / Cancel). Back also answers 2. Used by every vanilla "...YesNo" question. |
+| 0x00695830 | MsgWindow_Get | 256 | L2 | cdecl(which): 0 -> 0x015003C0 (the shared window every menu uses), 1 -> 0x01500678, 2 -> 0x01500928. Window: +0x264 open, +0x268 answer (cleared at the start of every MsgWindow_Tick, so it is readable only on the frame the window closes), +0x298 handle (MsgWindow_Open increments and returns it), +0x2A8 cursor. |
+| 0x006959F0 | MsgWindow_GetAnswer | 7 | L2 | fastcall(win) -> +0x268. |
+| 0x00695980 | MsgWindow_GetAnswerFor | 30 | L2 | thiscall(win, handle), ret 4 -> +0x268 if handle == +0x298, else 0. |
+| 0x006926E0 | MsgWindow_Tick | | L1 | fastcall(win). Per-frame input + draw: +0x268 = 0; closed -> return. Text from +4 (or +0x4C) through the localize lookup, so an unknown id is drawn as its raw characters. Up/Down/Confirm/Back are read with Input_ActionJustPressedForId for the ids in params +0x22C (or the active id). |
 
 ## Data
 
@@ -458,6 +466,27 @@ ready frame and verified by the field it changes.
 - **Timeline of a cold automated boot to a live training round (19.7 s, of which ~5 s is
   Steam):** game startup load 4.1 s (frames 1-160), title 0.06 s, character select load 3.3 s,
   picks 1.6 s, finish 0.5 s, VS / battle load 3.4 s, round intro 2.8 s.
+
+## Online Lobby confirmation (mod)
+
+`src/Game/OnlineLobbyConfirm.cpp`, setting ConfirmOnlineLobby (default 1). Item 0x12 (ONLINE
+LOBBY) in MainMenu_OpenKeyConfig 0x0071A5A0 asks net request 8 (lobby connect) at once; a
+misclick means minutes of "Obtaining server information". The mod:
+
+- hooks the entry of 0x0071A5A0 (6 bytes `55 8B EC 83 EC 0C`; one caller, no branch into them).
+  Item 0x12, not via id 11, unlocked (0x0070E4A0) and net state `*0x004A40A0() == 0 or 3` (the
+  game's own gate for the lobby case) and no window open -> opens the shared message window
+  (MsgParams_Init + MsgParams_SetYesNo, text id `BBCFIM_OnlineLobbyConfirm`, buttons
+  `BBCFIM_Yes` / `BBCFIM_No`; cursor starts on No) and returns without deciding;
+- hooks the entry of MainMenu_ListTick 0x0071A0D0 (`55 8B EC 83 EC 44`): while the window is open
+  the tick is skipped; on the frame it closes, answer 1 calls the original 0x0071A5A0 (vanilla
+  decide), anything else (No, Back, a lost answer) stays in the menu with `mm+0x10 = 4`;
+- the texts come from ModGameText (hook on Localize_Helper 0x006B2070, shared with SignInRetry).
+
+The window answers the same controller the main menu reads (id -100 = `engine+0x25F0`), so a
+second pad that cannot move the menu cannot answer either (vanilla behaviour, checked in-game).
+Verified 2026-12-26 on a TestLink copy: keyboard and pad, Yes (lobby connect starts, catalog/
+get_area requests), No and Back (menu unchanged), setting 0 = vanilla, Player Match unaffected.
 
 ## Open questions
 

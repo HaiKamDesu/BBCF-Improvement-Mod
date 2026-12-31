@@ -48,7 +48,7 @@ namespace GameToast
 		ImGui::PopStyleVar(2);
 	}
 
-	void Header(LabUi::Icon icon, const std::string& text, ImU32 colour)
+	void Header(LabUi::Icon icon, const std::string& text, ImU32 colour, bool wrap)
 	{
 		const float em = LabUi::Em();
 		const float side = ImGui::GetFrameHeight();
@@ -57,6 +57,8 @@ namespace GameToast
 		ImGui::Dummy(ImVec2(side, side));
 		ImGui::SameLine(0.0f, 6.0f * em);
 		ImGui::AlignTextToFramePadding();
+		if (wrap) ImGui::PushTextWrapPos(0.0f);
 		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(colour), "%s", text.c_str());
+		if (wrap) ImGui::PopTextWrapPos();
 	}
 }

@@ -1,4 +1,6 @@
 #include "SettingsIniWindow.h"
+#include "Core/BugReport.h"
+#include "Overlay/Window/BugReportWindow.h"
 #include "Overlay/Widget/LabUi.h"
 #include "Overlay/Seasonal.h"
 
@@ -9,6 +11,7 @@
 #include "Core/HotkeyManager.h"
 #include "Core/Localization.h"
 #include "Core/logger.h"
+#include "Core/utils.h"
 #include "Network/TestLink.h"
 #include "Overlay/imgui_utils.h"
 #include "Overlay/Widget/HotkeyBindWidget.h"
@@ -25,10 +28,10 @@ namespace {
 		const char* iniKey;
 		const char* displayName;
 		const char* category;
+		// The name, the category and the tooltip are keys in
+		// resource/localization/Localization.csv: a new row needs its CSV rows too, or it shows
+		// in English in every other language.
 		const char* tooltip;
-		// The name and the tooltip are keys in resource/localization/Localization.csv (every
-		// language has them): shown in the chosen language. Rows without it stay English.
-		bool localized = false;
 	};
 
 	static const SettingMetadata kSettingMetadata[] = {
@@ -53,10 +56,10 @@ namespace {
 		{ "DisplayOptionsMigrated", "Display options moved into the game's", "System", "Set by the mod once the old V-sync and anti-aliasing overrides have been moved into the game's own Screen Option values. Leave it alone." },
 		{ "AntiAliasing", "Anti-aliasing (old override)", "System", "Older versions forced this over the game's own Anti-alias option. It has been moved into that option (Interface page or the game's Screen Option) and is no longer used." },
 		{ "V-sync", "V-sync (old override)", "System", "Older versions forced this over the game's own V-SYNC option. It has been moved into that option (Interface page or the game's Screen Option) and is no longer used." },
-		{ "SeasonalThemes", "Seasonal look", "Seasonal look", "Decorates the mod's windows for the holidays: Easter (Good Friday to Easter Monday), BBCF's anniversary (April 24-28), Halloween (October 24 - November 2), Christmas (December 15-26) and New Year (December 27 - January 15). Automatic follows your PC's date; Off keeps the usual look all year. Never changes anything in the game itself.", true },
+		{ "SeasonalThemes", "Seasonal look", "Seasonal look", "Decorates the mod's windows for the holidays: Easter (Good Friday to Easter Monday), BBCF's anniversary (April 24-28), Halloween (October 24 - November 2), Christmas (December 15-26) and New Year (December 27 - January 15). Automatic follows your PC's date; Off keeps the usual look all year. Never changes anything in the game itself." },
 		{ "SeasonalGreeted", "Last holiday greeting shown", "Seasonal look", "Which one-time holiday greeting (Merry Christmas / Happy New Year) was already shown, so it only shows once. Clear it to see it again." },
-		{ "SeasonalHats", "Hats on characters", "Seasonal look", "Kokonoe wears the seasonal look's head piece in matches and on the character select's picture of her: a Santa hat at Christmas and New Year, bunny ears at Easter, a party hat on BBCF's anniversary, a witch hat at Halloween. No hat when no holiday look is on. Only on your screen - the other player's game, replays and the match itself are untouched. Only Kokonoe for now.", true },
-		{ "SeasonalSnow", "Seasonal snow", "Seasonal look", "The falling snow, petals, leaves or confetti inside the mod's windows, and the fireworks and bats behind the main menu, while a holiday look is on.", true },
+		{ "SeasonalHats", "Hats on characters", "Seasonal look", "Kokonoe wears the seasonal look's head piece in matches and on the character select's picture of her: a Santa hat at Christmas and New Year, bunny ears at Easter, a party hat on BBCF's anniversary, a witch hat at Halloween. No hat when no holiday look is on. Only on your screen - the other player's game, replays and the match itself are untouched. Only Kokonoe for now." },
+		{ "SeasonalSnow", "Seasonal snow", "Seasonal look", "The falling snow, petals, leaves or confetti inside the mod's windows, and the fireworks and bats behind the main menu, while a holiday look is on." },
 		{ "MenuSize", "Menu size", "Mod menus", "How large the mod's own menus and text are. Automatic picks the size that suits your screen's resolution, so the menus stay readable when you change monitor. Takes effect the next time the game starts." },
 		{ "Notifications", "Notifications", "Behaviour", "The small messages the mod pops up in the corner (palette loaded, update available, room link copied). Turn off if you find them distracting." },
 		{ "OfflineAfterMatch", "After an offline versus match", "Behaviour", "What follows an offline versus match. Character select and Rematch skip the winner quote and the result menu; Rematch also skips the VS screen and starts the same matchup again. Never affects online matches, arcade, training or replays." },
@@ -64,13 +67,16 @@ namespace {
 		{ "RecordBotMatches", "Save replays of matches against Ghost Bots", "Replay Database", "Offline versus against a Ghost Bot: the game saves the match as a normal versus replay (the game only records human-vs-human matches on its own), so notes taken in those matches can be replayed and checked later. Needs the game's Replay Save (VS Mode) option on. Matches between two bots are never saved." },
 		{ "OfflineSkipRoundEnd", "Skip round-end poses", "Behaviour", "Offline versus only: after each round the winner's pose and the result announce are skipped as if Start were pressed, so the next round (or the rematch) comes sooner. Online matches are untouched." },
 		{ "BootInto", "Start the game on", "Behaviour", "Where the game opens. Main menu skips the logos, the opening movie and the title screen. The character select options (dev builds only) are handy for offline setups: versus gives player 2 to the second controller when one is plugged in. Takes effect the next time the game starts." },
+		{ "ImportDroppedFiles", "Import files dropped or opened", "Behaviour", "Drop palettes, Ghost Bots or Jukebox files (or a folder of them) on the game window, or double-click one in Windows, to import it. The mod lists what arrived and asks before anything is imported; during an online match it waits until the match is over. Off: the game window refuses drops and double-click no longer opens these files with the mod." },
 		{ "CheckUpdates", "Check for updates", "Behaviour", "Checks once at startup whether a newer version of the mod has been released, and tells you if so. It never installs anything without asking." },
 		{ "HideReplayInputHistory", "Hide replay input history", "Replay Playback", "Removes the scrolling input history down both sides of the screen while watching a replay. The live stick-and-button panels for each player stay. Only affects Replay Theater." },
 		{ "ReplayRewindIntervalFrames", "Replay rewind interval", "Replay Playback", "How far apart the rewind points are while watching a replay, in game time. Each press of Rewind goes back to the nearest point. Also set by the 1s / 3s / 9s buttons in Replay Extras, which remember your choice." },
 		{ "ShowHudWhenReplayPaused", "Keep input display on replay pause", "Replay Playback", "Pausing a replay normally makes the game hide its input display - the button columns down both sides and the two stick-and-button panels - which is exactly when you most want to read them. Turn this on to leave them on screen. Only affects Replay Theater, and pausing still pauses." },
-		{ "GenerateDebugLogs", "Generate debug logs", "Debug", "Writes a detailed DEBUG.txt log next to the game. Leave this on: if anything ever goes wrong, that file is what lets the mod's developers work out why. It costs almost nothing." },
+		{ "GenerateDebugLogs", "Generate debug logs", "Debug", "Writes a detailed DEBUG.txt log in the BBCF_IM folder. Leave this on: when something goes wrong, that file (Report a bug sends it) is what lets the mod's developers work out why. It is written in the background and costs nothing you can notice. Updating to 9.1 turned it on once for everyone; if you turn it off, it stays off." },
+		{ "DebugLogsTurnedOnOnce", "Debug logs turned on once (9.1)", "System", "Set by the mod after updating to 9.1 turned Generate debug logs on once. Leave it alone: it is what keeps the log off if you turn it off yourself." },
 		{ "TriggerTimingProbe", "Trigger timing probe", "Debug", "For measuring, not for play. Every time the training dummy gets up, techs, rolls, recovers from a stagger, escapes a throw or blocks, the dummy presses A and B on alternate frames and DEBUG.txt records the first frame a move came out, next to the frame the mod predicted. Dummy-action triggers do not fire while this is on. Leave it off." },
 		{ "CrashDumpDetail", "Crash dump detail", "Debug", "How much of the game's memory a crash dump captures. Medium is the right answer almost always - it keeps the registers, the stack and the objects the crash touched, and produces a file small enough to actually send. Full captures all of the game's memory, which is hundreds of megabytes of textures nobody will read; only pick it if a developer asks you to." },
+		{ "OfferBugReportAfterCrash", "Offer a bug report after a crash", "Debug", "When the game crashed last time, the next start asks whether to send a bug report about it. Nothing is sent unless you press Send." },
 		{ "CrashReportsToKeep", "Crash reports to keep", "Debug", "Deletes the oldest crash reports so BBCF_IM\\CrashReports cannot grow forever. Set to 0 to keep every report, which is how that folder has previously reached several gigabytes." },
 		{ "DCodeAutoRecover", "Fix stuck player profiles", "Debug", "Sometimes the game gets permanently stuck fetching another player's profile, and their D-Code and stats never appear for the rest of the session. This notices that and nudges the game into trying again. Leave it on." },
 		{ "SpectatorSyncHooksEnabled", "Spectator desync fix", "Debug", "While spectating, briefly repeats the players' last known inputs when new ones have not arrived yet, instead of letting the game guess with empty ones - guessing permanently desyncs the match you are watching. Only affects spectating. Requires a restart." },
@@ -118,7 +124,8 @@ namespace {
 		{ "ShowRankedListHiddenPopup", "Show hidden players popup", "Ranked list", "Remembers whether the \"hidden players\" popup was left open, so it comes back next time." },
 		{ "RankedListSortMode", "Ranked list sort mode", "Ranked list", "How the ranked player list is ordered." },
 		{ "RankedStaleRoomDetect", "Catch stale ranked rooms", "Ranked list", "Sometimes clicking a ranked player shows a 'match found' with two other people already marked OK and nothing ever starts. That host's game is still holding an old match. This notices it as soon as you join, hides that host for a while and tells you, instead of leaving you waiting two minutes. Leave it on." },
-		{ "RankedStaleRoomAutoLeave", "Auto-leave stale ranked rooms", "Ranked list", "When a stale room is caught (see above), also back out of it automatically instead of waiting for you to cancel. Experimental; leave it off unless a developer asked you to try it." },
+		{ "RankedStaleRoomAutoLeave", "Auto-leave stale ranked rooms", "Ranked list", "When a stale room is caught (see above), also back out of it automatically, the same way as pressing cancel on the match found popup, instead of waiting for you to do it. Never happens once a match has started." },
+		{ "ConfirmOnlineLobby", "Confirm before Online Lobby", "Lobby", "Choosing ONLINE LOBBY in the main menu first asks whether you really want to connect, with No selected, because a misclick there means a few minutes of connecting. Turn off to connect straight away like the unmodded game." },
 		{ "LobbyFixes", "Lobby fixes", "Ranked list", "Fixes for the game's own online lobby code: searches no longer list rooms and ranked players that are already full, every player in the list gets a connection rating instead of some staying blank until you search again, a late 'room closed' or 'room info' message from a room you already left can no longer kick you out of or scramble the room you are in now, and a stuck profile upload before a ranked match times out instead of hanging. Works with players who do not have the mod. Leave it on." },
 		{ "LobbyTrace", "Lobby trace log", "Ranked list", "Writes what the online lobby system does (searches, joins, connections, the game's lobby messages, errors) to DEBUG.txt, so a failed join or a stuck room can be traced to its cause. Only writes when Generate debug logs is on. It changes nothing in the game." },
 		{ "RankedListNetworkFilter", "Minimum connection quality", "Ranked list", "Hides ranked players whose connection rating to you is below this level. 0 shows everyone. Players whose rating has not been measured yet stay visible until it is." },
@@ -177,9 +184,9 @@ namespace {
 		{ "FrameHistoryCountEmptyFrames", "Frame history: show idle frames", "Frame history", "Gives frames where neither player does anything a blank box, so the gaps between moves are drawn at their real length. Off leaves them out for a more compact bar. The idle frames that stop the bar are never kept." },
 		{ "Language", "Language", "Behaviour", "The language the mod's own menus are shown in. This does not change the game's language." },
 		{ "TrainingInputDelay", "Input delay (frames)", "Training", "Holds your own inputs back by this many frames in training mode while the Training tools switch is on (or in every offline mode, see below), so you can practise at the delay online runs at. BBCF online always adds 2 frames of input delay whatever your ping, so 2 is the setting that matches a net match. 0 turns it off, 10 is the most it will take. The dummy is never delayed." },
-		{ "InputDelayAllOfflineModes", "Input delay in every offline mode", "Training", "Applies the Training input delay above (also set on the Training page) in every offline mode - Versus (also against Ghost Bots), Arcade, Score Attack, Speed Star, Story, Abyss and Training - even with the Training tools switch off, so all your offline play runs at online timing. Only your own side is delayed, never the CPU, the dummy, a bot or a TAS playback. Never online, spectating or in replays. On by default; it does nothing while the delay is 0.", true },
-		{ "TrainingToolsRememberSwitch", "Remember the Training tools switch", "Training", "Off: the Training tools switch starts off every time you enter training mode. On: it starts the way you last left it, also after restarting the game.", true },
-		{ "TrainingToolsSwitchLastOn", "Training tools switch was on", "Training", "How you last left the Training tools switch. Only used when Remember the Training tools switch is on.", true },
+		{ "InputDelayAllOfflineModes", "Input delay in every offline mode", "Training", "Applies the Training input delay above (also set on the Training page) in every offline mode - Versus (also against Ghost Bots), Arcade, Score Attack, Speed Star, Story, Abyss and Training - even with the Training tools switch off, so all your offline play runs at online timing. Only your own side is delayed, never the CPU, the dummy, a bot or a TAS playback. Never online, spectating or in replays. On by default; it does nothing while the delay is 0." },
+		{ "TrainingToolsRememberSwitch", "Remember the Training tools switch", "Training", "Off: the Training tools switch starts off every time you enter training mode. On: it starts the way you last left it, also after restarting the game." },
+		{ "TrainingToolsSwitchLastOn", "Training tools switch was on", "Training", "How you last left the Training tools switch. Only used when Remember the Training tools switch is on." },
 		{ "TrainingInputDelayIgnoreWhenFrozen", "Ignore input delay while frozen", "Training", "While the match is frozen with the freeze-frame hotkey, your inputs skip the training input delay above, so holding a button and stepping forward a frame at a time does what you expect. Turn this off to have the delay apply frame by frame as well." },
 		{ "TrainingDummyProximityBlock", "Dummy proximity block", "Training", "When the training dummy is set to block, it guards as soon as an attack is near, the way a player holding back does, instead of only at the moment it is hit. Training mode only, while the Training page's Training tools switch is on. Off by default: the plain game's dummy never does this." },
 		{ "DummyActionMaxRows", "Dummy actions: rows before scrolling", "Training", "How many actions a trigger on the Training page shows before the rest scroll inside the trigger. Six keeps the page compact; raise it if you would rather see a long list whole." },
@@ -196,7 +203,7 @@ namespace {
 		{ "ResetLabRightAction", "Reset positions + Right", "Training", "What happens when you hold Right while pressing the training Reset Positions button. Default is the game's own reset to the right corner (mirrored when you play on the P2 side, as the game does)." },
 		{ "LogBattleInputs", "Log every input the game takes", "Debug", "Writes each change of what the game receives from each player during a match (direction as a numpad number, the buttons, the frame and the time) into DEBUG.txt. Turn it on with Generate debug logs when reporting inputs coming out wrong, then send the DEBUG.txt with a clip of the moment." },
 		{ "LogFrameStalls", "Log frame stalls", "Debug", "Records every frame that took longer than the threshold below, with a breakdown of how much of the delay was the mod's own code and how much was the game, your graphics driver or Windows. Writes to BBCF_IM\\FrameStallIncidents.log, one file per launch. Leave it off unless someone is looking into stuttering on your PC. Requires a restart." },
-		{ "LogAudioTiming", "Log audio timing", "Debug", "For reports of the sound lagging behind the game. Every 2 seconds, DEBUG.txt gets a line about the game's sound engine (how far behind the sound plays, skips, how many sounds play at once, whether it keeps up with real time), how smoothly frames are drawn and how many game ticks ran, plus a line at once whenever something looks wrong. Turn it on, play until the sound lags, then send DEBUG.txt. Takes effect after restarting the game; needs Generate debug logs on. Leave it off otherwise.", true },
+		{ "LogAudioTiming", "Log audio timing", "Debug", "For reports of the sound lagging behind the game. Every 2 seconds, DEBUG.txt gets a line about the game's sound engine (how far behind the sound plays, skips, how many sounds play at once, whether it keeps up with real time), how smoothly frames are drawn and how many game ticks ran, plus a line at once whenever something looks wrong. Turn it on, play until the sound lags, then send DEBUG.txt. Takes effect after restarting the game; needs Generate debug logs on. Leave it off otherwise." },
 		{ "FrameStallThresholdMs", "Frame stall threshold", "Debug", "How slow a frame has to be, in milliseconds, before it is worth logging as a stall. 33 is about two missed frames at 60fps. Only used while frame stall logging is on." },
 		{ "OverlayAbTestSeconds", "Overlay cost A/B test", "Debug", "Turns the mod's overlay drawing off and on again every this many seconds and logs the framerate for each, so a report can show whether the overlay itself is costing you frames. 0 is off, which is what you want unless you are measuring something. Needs frame stall logging on to be any use." },
 		{ "ReplayLaunchParamPollMs", "Replay link check interval", "Replay Database", "How often, in milliseconds, the mod asks Steam whether it handed the game a replay to open. That only changes when you launch from a replay link, so the default is already far more often than needed. 0 checks every single frame and exists only for testing." },
@@ -219,14 +226,14 @@ namespace {
 #define HOTKEY(_id, _var, _ini, _default, _display, _tooltip) \
 			if (!HotkeyManager::CanShareBinding(action, HotkeyManager::Hotkey_##_id) && \
 				HotkeyManager::BindingsEqual(binding, HotkeyManager::BindingFromString(g_draft->_var))) \
-				return std::string("Already used by \"") + _display + "\". Pressing it will do both.";
+				return FormatText(L("Already used by \"%s\". Pressing it will do both.").c_str(), L(_display).c_str());
 #include "Core/hotkeys.def"
 #undef HOTKEY
 		}
 
 		if (HotkeyManager::IsControllerBinding(binding))
-			return "Controller button: this also works during a match, so pick one you never "
-				"press while playing.";
+			return L("Controller button: this also works during a match, so pick one you never "
+				"press while playing.");
 
 		return "";
 	}
@@ -266,10 +273,10 @@ namespace {
 		return nullptr;
 	}
 
-	// A metadata row's name or tooltip as shown: translated when the row is localized.
-	static const char* MetadataText(const SettingMetadata* metadata, const char* text)
+	// A metadata row's name or tooltip, a category or a page name as shown: in the chosen language.
+	static const char* MetadataText(const char* text)
 	{
-		return metadata->localized ? L(text).c_str() : text;
+		return L(text).c_str();
 	}
 
 	// The settings used to be one long scroll of collapsing headers, which meant finding
@@ -556,12 +563,21 @@ namespace {
 		return nullptr;
 	}
 
+	// An option's label as shown. Labels that are only a number ("48") are not looked up.
+	static const char* EnumOptionText(const char* label)
+	{
+		for (const char* c = label; *c; ++c)
+			if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z'))
+				return L(label).c_str();
+		return label;
+	}
+
 	static const char* SettingEnumLabelForValue(const SettingEnumMetadata& metadata, int value)
 	{
 		for (int i = 0; i < metadata.optionCount; ++i)
 			if (metadata.options[i].value == value)
-				return metadata.options[i].label;
-		return "Unknown";
+				return EnumOptionText(metadata.options[i].label);
+		return L("Unknown").c_str();
 	}
 
 	static bool DrawValueWidget(const char* id, bool& val)
@@ -589,7 +605,7 @@ namespace {
 			for (int i = 0; i < metadata.optionCount; ++i)
 			{
 				const bool selected = metadata.options[i].value == val;
-				if (ImGui::Selectable(metadata.options[i].label, selected))
+				if (ImGui::Selectable(EnumOptionText(metadata.options[i].label), selected))
 				{
 					val = metadata.options[i].value;
 					changed = true;
@@ -734,7 +750,7 @@ namespace {
 		// the Steam wrapper, which loses the overlay and Cloud saves; under Proton it also
 		// bypasses the launcher that set the prefix up in the first place.
 		// A TestLink copy (developer builds) is not the copy Steam starts: relaunch its own exe.
-		const HINSTANCE viaSteam = TestLink::Active() ? nullptr : ShellExecuteW(
+		const HINSTANCE viaSteam = TestLink::TestCopy() ? nullptr : ShellExecuteW(
 			nullptr, L"open", L"steam://rungameid/586140", nullptr, nullptr, SW_SHOWNORMAL);
 
 		// ShellExecute reports failure as a value of 32 or less. That happens when the
@@ -763,7 +779,7 @@ void SettingsIniWindow::RestartGameNow()
 
 void SettingsIniWindow::DrawOpenButton()
 {
-	if (!ImGui::Button("Settings"))
+	if (!ImGui::Button(L("Settings").c_str()))
 		return;
 
 	Open();
@@ -803,12 +819,12 @@ void SettingsIniWindow::BuildRows()
 		LOG(1, "[Settings] '%s' has no kSettingMetadata row; it will render as its raw ini key under Other\n", _inistring); \
 	m_settingRows.push_back({ \
 		_inistring, \
-		isHotkey_##_var ? HotkeyManager::DisplayName(hotkey_##_var) \
-			: (metadata_##_var ? MetadataText(metadata_##_var, metadata_##_var->displayName) : _inistring), \
+		isHotkey_##_var ? MetadataText(HotkeyManager::DisplayName(hotkey_##_var)) \
+			: (metadata_##_var ? MetadataText(metadata_##_var->displayName) : _inistring), \
 		isHotkey_##_var ? "Hotkeys" \
 			: (metadata_##_var ? metadata_##_var->category : "Other"), \
-		isHotkey_##_var ? HotkeyManager::Tooltip(hotkey_##_var) \
-			: (metadata_##_var ? MetadataText(metadata_##_var, metadata_##_var->tooltip) : "No description available."), \
+		isHotkey_##_var ? MetadataText(HotkeyManager::Tooltip(hotkey_##_var)) \
+			: (metadata_##_var ? MetadataText(metadata_##_var->tooltip) : MetadataText("No description available.")), \
 		_defaultval, \
 		[this]() -> bool { \
 			char buf[128] = "##"; \
@@ -823,14 +839,35 @@ void SettingsIniWindow::BuildRows()
 #include "Core/settings.def"
 #undef SETTING
 
+	for (SettingRow& row : m_settingRows)
+		row.categoryShown = MetadataText(row.category.c_str());
+	++m_rowsBuild;
 }
 
 bool SettingsIniWindow::RowMatchesFilter(const SettingRow& row) const
 {
-	return ImGui::PassFilterLoose(m_settingsFilter, row.name.c_str())
-		|| ImGui::PassFilterLoose(m_settingsFilter, row.displayName.c_str())
-		|| ImGui::PassFilterLoose(m_settingsFilter, row.category.c_str())
-		|| ImGui::PassFilterLoose(m_settingsFilter, row.tooltip.c_str());
+	// Asked about 20,000 times a frame while searching (every category walks every row, more
+	// than once), and each answer is five loose text matches, tooltips included: typing in the
+	// search box took a Debug build from 60 fps to about 25. The answers only change with the
+	// search text or the rows, so they are worked out once for each of those.
+	if (m_rowMatchesBuild != m_rowsBuild || m_rowMatches.size() != m_settingRows.size()
+		|| m_rowMatchesFilter != m_settingsFilter.InputBuf)
+	{
+		m_rowMatchesBuild = m_rowsBuild;
+		m_rowMatchesFilter = m_settingsFilter.InputBuf;
+		m_rowMatches.resize(m_settingRows.size());
+		for (size_t i = 0; i < m_settingRows.size(); ++i)
+		{
+			const SettingRow& r = m_settingRows[i];
+			m_rowMatches[i] = ImGui::PassFilterLoose(m_settingsFilter, r.name.c_str())
+				|| ImGui::PassFilterLoose(m_settingsFilter, r.displayName.c_str())
+				|| ImGui::PassFilterLoose(m_settingsFilter, r.category.c_str())
+				|| ImGui::PassFilterLoose(m_settingsFilter, r.categoryShown.c_str())
+				|| ImGui::PassFilterLoose(m_settingsFilter, r.tooltip.c_str());
+		}
+	}
+	const size_t index = static_cast<size_t>(&row - m_settingRows.data());
+	return index < m_rowMatches.size() && m_rowMatches[index] != 0;
 }
 
 int SettingsIniWindow::VisibleRowCount(const char* category) const
@@ -869,7 +906,7 @@ void SettingsIniWindow::DrawRow(SettingRow& row, bool& restartRowChanged)
 	std::string first = row.tooltip;
 	const size_t stop = first.find(". ");
 	if (stop != std::string::npos) first = first.substr(0, stop + 1);
-	if (needsRestart) first = "needs a restart  -  " + first;
+	if (needsRestart) first = L("needs a restart  -  ") + first;
 	LabUi::TextEllipsis(draw, ImVec2(textX, top + lh + 2.0f * em), valueX - 10.0f * em, first.c_str(), needsRestart ? LabUi::Gold() : LabUi::Faint());
 
 	// The value.
@@ -891,7 +928,7 @@ void SettingsIniWindow::DrawRow(SettingRow& row, bool& restartRowChanged)
 		ImGui::Spacing();
 		ImGui::TextUnformatted(row.tooltip.c_str());
 		ImGui::Spacing();
-		ImGui::TextDisabled("settings.ini: %s  -  right-click to reset", row.name.c_str());
+		ImGui::TextDisabled(L("settings.ini: %s  -  right-click to reset").c_str(), row.name.c_str());
 		ImGui::PopTextWrapPos();
 		ImGui::EndTooltip();
 	}
@@ -901,10 +938,10 @@ void SettingsIniWindow::DrawRow(SettingRow& row, bool& restartRowChanged)
 	{
 		char resetLabel[192];
 		const SettingEnumMetadata* enumMetadata = GetSettingEnumMetadata(row.name.c_str());
-		const char* defaultLabel = row.defaultValue.empty() ? "empty" : row.defaultValue.c_str();
+		const char* defaultLabel = row.defaultValue.empty() ? L("empty").c_str() : row.defaultValue.c_str();
 		if (enumMetadata)
 			defaultLabel = SettingEnumLabelForValue(*enumMetadata, atoi(row.defaultValue.c_str()));
-		snprintf(resetLabel, sizeof(resetLabel), "Reset to default (%s)", defaultLabel);
+		snprintf(resetLabel, sizeof(resetLabel), L("Reset to default (%s)").c_str(), defaultLabel);
 		if (ImGui::MenuItem(resetLabel))
 		{
 			row.resetToDefault();
@@ -924,9 +961,22 @@ void SettingsIniWindow::DrawCategoryTable(const char* category, bool& restartRow
 	ImGui::PushID(category);
 	const float em = LabUi::Em();
 
+	if (_stricmp(category, "Debug") == 0)
+	{
+		// The dialog opens on top of this popup (nested), so nothing unsaved here is lost.
+		if (LabUi::IconTextButton("##settings_bugreport", LabUi::Icon_Bug, L("Report a bug...").c_str()))
+			BugReportUi::RequestOpen(BugReportUi::Host::Settings);
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		// Wrapped: the Spanish line is longer than the page.
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+		ImGui::TextWrapped("%s", L("Sends the mod's logs and settings to the mod's developer, with a note from you.").c_str());
+		ImGui::PopStyleColor();
+	}
+
 	if (_stricmp(category, "Hotkeys") == 0)
 	{
-		if (LabUi::Button("Reset all hotkeys to defaults"))
+		if (LabUi::Button(L("Reset all hotkeys to defaults").c_str()))
 		{
 #define HOTKEY(_id, _var, _ini, _default, _display, _tooltip) m_settingsDraft._var = _default;
 #include "Core/hotkeys.def"
@@ -934,7 +984,7 @@ void SettingsIniWindow::DrawCategoryTable(const char* category, bool& restartRow
 		}
 		ImGui::SameLine();
 		ImGui::AlignTextToFramePadding();
-		ImGui::TextDisabled("Nothing is saved until you press Save at the bottom.");
+		ImGui::TextDisabled("%s", L("Nothing is saved until you press Save at the bottom.").c_str());
 	}
 
 	LabUi::BeginCard("##settings_rows", 0.0f, 0.0f, 4.0f * em, false);
@@ -980,7 +1030,7 @@ void SettingsIniWindow::DrawNav(float width, float height)
 	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(LabUi::Panel()));
 	ImGui::BeginChild("##settings_nav", ImVec2(width, height), false);
 	ImGui::Dummy(ImVec2(1.0f, 4.0f * em));
-	ImGui::TextDisabled("  %s", "Pages");
+	ImGui::TextDisabled("  %s", L("Pages").c_str());
 	ImGui::Dummy(ImVec2(1.0f, 2.0f * em));
 	for (int i = 0; i < SPage_Count; ++i)
 	{
@@ -1001,7 +1051,7 @@ void SettingsIniWindow::DrawNav(float width, float height)
 			draw->AddRectFilled(ImVec2(p.x + 4.0f * em, p.y), ImVec2(p.x + rw - 4.0f * em, p.y + rh), on ? LabUi::Accent(0.22f) : LabUi::RowHover(), 5.0f * em);
 		if (on)
 			draw->AddRectFilled(ImVec2(p.x + 4.0f * em, p.y + 4.0f * em), ImVec2(p.x + 7.0f * em, p.y + rh - 4.0f * em), LabUi::Accent(), 2.0f * em);
-		draw->AddText(ImVec2(p.x + 14.0f * em, p.y + (rh - ImGui::GetTextLineHeight()) * 0.5f), on ? LabUi::Text() : LabUi::Soft(), kSettingsPages[i].label);
+		draw->AddText(ImVec2(p.x + 14.0f * em, p.y + (rh - ImGui::GetTextLineHeight()) * 0.5f), on ? LabUi::Text() : LabUi::Soft(), MetadataText(kSettingsPages[i].label));
 		ImGui::PopID();
 	}
 	ImGui::EndChild();
@@ -1012,8 +1062,8 @@ void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
 {
 	const SettingsPageInfo& page = kSettingsPages[m_currentPage];
 
-	ImGui::TextUnformatted(page.label);
-	ImGui::TextDisabled("%s", page.blurb);
+	ImGui::TextUnformatted(MetadataText(page.label));
+	ImGui::TextDisabled("%s", MetadataText(page.blurb));
 	ImGui::Spacing();
 
 	// Counted first: a page whose rows all sit in one category gets no group heading, because
@@ -1033,7 +1083,7 @@ void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
 
 	if (categoriesWithRows == 0)
 	{
-		ImGui::TextDisabled("Nothing on this page matches the search.");
+		ImGui::TextDisabled("%s", L("Nothing on this page matches the search.").c_str());
 		return;
 	}
 
@@ -1043,7 +1093,7 @@ void SettingsIniWindow::DrawPageBody(bool& restartRowChanged)
 			continue;
 
 		if (categoriesWithRows > 1)
-			SettingsHeading(info.name);
+			SettingsHeading(MetadataText(info.name));
 
 		DrawCategoryTable(info.name, restartRowChanged);
 	}
@@ -1092,14 +1142,14 @@ void SettingsIniWindow::DrawSearchResults(bool& restartRowChanged)
 		// "Page > Category", so a hit also teaches where the setting lives; next time the
 		// user goes straight there instead of searching for it again.
 		char heading[160];
-		snprintf(heading, sizeof(heading), "%s  >  %s", kSettingsPages[info.page].label, info.name);
+		snprintf(heading, sizeof(heading), "%s  >  %s", MetadataText(kSettingsPages[info.page].label), MetadataText(info.name));
 		SettingsHeading(heading);
 
 		DrawCategoryTable(info.name, restartRowChanged);
 	}
 
 	if (shown == 0)
-		ImGui::TextDisabled("No settings match the current search.");
+		ImGui::TextDisabled("%s", L("No settings match the current search.").c_str());
 }
 
 void SettingsIniWindow::DrawModal()
@@ -1126,16 +1176,16 @@ void SettingsIniWindow::DrawModal()
 		ImGui::Dummy(ImVec2(side, side));
 		ImGui::SameLine(0.0f, 8.0f * em);
 		ImGui::AlignTextToFramePadding();
-		ImGui::TextUnformatted("Settings");
+		ImGui::TextUnformatted(L("Settings").c_str());
 		ImGui::SameLine(0.0f, 12.0f * em);
-		ImGui::TextDisabled("Rest the mouse on a setting for what it does; right-click it to reset it.");
+		ImGui::TextDisabled("%s", L("Rest the mouse on a setting for what it does; right-click it to reset it.").c_str());
 		const float closeSide = ImGui::GetFrameHeight();
 		LabUi::SameLineRight(closeSide);
-		if (LabUi::IconButton("##settings_close", LabUi::Icon_Close, closeSide, LabUi::Soft(), "Close without saving", false))
+		if (LabUi::IconButton("##settings_close", LabUi::Icon_Close, closeSide, LabUi::Soft(), L("Close without saving").c_str(), false))
 			ImGui::CloseCurrentPopup();
 	}
 	ImGui::SetNextItemWidth(-1.0f);
-	if (ImGui::InputTextWithHint("##settings_filter", "Search every setting by name, page or key...", m_settingsFilter.InputBuf, IM_ARRAYSIZE(m_settingsFilter.InputBuf)))
+	if (ImGui::InputTextWithHint("##settings_filter", L("Search every setting by name, page or key...").c_str(), m_settingsFilter.InputBuf, IM_ARRAYSIZE(m_settingsFilter.InputBuf)))
 		m_settingsFilter.Build();
 	ImGui::Spacing();
 
@@ -1171,18 +1221,20 @@ void SettingsIniWindow::DrawModal()
 
 	if (m_needsRestart)
 		ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LabUi::Gold()), "%s",
-			"Some changes require a restart to take effect.");
+			L("Some changes require a restart to take effect.").c_str());
 
 	// Bottom left: the folder maintenance buttons. Bottom right: Cancel / Save / Restart.
 	m_maintenance.DrawButtons();
 	ImGui::SameLine();
 
-	const char* saveLabel = m_needsRestart ? "Save and Restart" : "Save";
-	const float footerWidth = ImGui::CalcTextSize("Cancel").x + ImGui::CalcTextSize(saveLabel).x + ImGui::CalcTextSize("Restart Game").x
+	const char* saveLabel = L(m_needsRestart ? "Save and Restart" : "Save").c_str();
+	const char* cancelLabel = L("Cancel").c_str();
+	const char* restartLabel = L("Restart Game").c_str();
+	const float footerWidth = ImGui::CalcTextSize(cancelLabel).x + ImGui::CalcTextSize(saveLabel).x + ImGui::CalcTextSize(restartLabel).x
 		+ 3.0f * 24.0f * em + 2.0f * 6.0f * em;
 	LabUi::SameLineRight(footerWidth);
 
-	if (LabUi::Button("Cancel"))
+	if (LabUi::Button(cancelLabel))
 		ImGui::CloseCurrentPopup();
 
 	ImGui::SameLine(0.0f, 6.0f * em);
@@ -1250,12 +1302,13 @@ void SettingsIniWindow::DrawModal()
 
 	ImGui::SameLine(0.0f, 6.0f * em);
 
-	if (LabUi::Button("Restart Game"))
+	if (LabUi::Button(restartLabel))
 		RestartGame();
-	LabUi::ItemTip("Closes the game and starts it again through Steam (nothing is saved first).");
+	LabUi::ItemTip(L("Closes the game and starts it again through Steam (nothing is saved first).").c_str());
 
 	Seasonal::WindowFront();
 	m_maintenance.DrawModals();
 
+	BugReportUi::DrawInSettings();   // nested in this popup (Settings > Debug)
 	ImGui::EndPopup();
 }

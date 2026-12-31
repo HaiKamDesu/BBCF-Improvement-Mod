@@ -34,8 +34,9 @@ namespace
 		return nib & 15;
 	}
 
-	// The squared error of coding `n` samples (from index 2) of one channel with predictor `p`.
-	long long TrialError(const int16_t* pcm, int channels, int ch, int n, int p, int delta0)
+	// The squared error of coding `n` samples (from index 2) of one channel with predictor `p`;
+	// it stops once the error passes `limit` (>= 0), as that predictor has already lost.
+	long long TrialError(const int16_t* pcm, int channels, int ch, int n, int p, int delta0, long long limit)
 	{
 		Channel c;
 		c.pred = p;
@@ -49,21 +50,39 @@ namespace
 			EncodeSample(c, s);
 			const long long d = s - c.s1;
 			e += d * d;
+			if (limit >= 0 && e > limit) return e;
 		}
 		return e;
 	}
+}
+
+size_t EncodedBytes(size_t frames, int channels)
+{
+	const int spb = SamplesPerBlock(kBlockPerChannel);
+	return (frames + spb - 1) / spb * (size_t)kBlockPerChannel * channels;
 }
 
 bool Encode(const int16_t* pcm, size_t frames, int channels, std::vector<uint8_t>& out)
 {
 	if (!pcm || channels < 1 || channels > 2)
 		return false;
+	out.assign(EncodedBytes(frames, channels), 0);
+	int lastBest[2] = { 0, 0 };
+	const size_t blocks = out.size() / ((size_t)kBlockPerChannel * channels);
+	return EncodeBlocks(pcm, frames, channels, 0, blocks, out.data(), lastBest);
+}
+
+bool EncodeBlocks(const int16_t* pcm, size_t frames, int channels, size_t firstBlock, size_t count, uint8_t* out, int lastBest[2])
+{
+	if (!pcm || !out || channels < 1 || channels > 2)
+		return false;
 	const int spb = SamplesPerBlock(kBlockPerChannel);
 	const size_t blocks = (frames + spb - 1) / spb;
 	const size_t blockBytes = (size_t)kBlockPerChannel * channels;
-	out.assign(blocks * blockBytes, 0);
+	if (firstBlock > blocks || count > blocks - firstBlock)
+		return false;
 	std::vector<int16_t> padded((size_t)spb * channels);
-	for (size_t b = 0; b < blocks; ++b)
+	for (size_t b = firstBlock; b < firstBlock + count; ++b)
 	{
 		// This block's samples (the last one padded with silence).
 		const size_t first = b * spb;
@@ -72,7 +91,7 @@ bool Encode(const int16_t* pcm, size_t frames, int channels, std::vector<uint8_t
 		memcpy(padded.data(), pcm + first * channels, have * channels * sizeof(int16_t));
 		const int16_t* s = padded.data();
 
-		uint8_t* blk = &out[b * blockBytes];
+		uint8_t* blk = out + (b - firstBlock) * blockBytes;
 		Channel ch[2];
 		for (int c = 0; c < channels; ++c)
 		{
@@ -82,13 +101,19 @@ bool Encode(const int16_t* pcm, size_t frames, int channels, std::vector<uint8_t
 			for (int i = 2; i < 18 && i < spb; ++i)
 				acc += std::abs(s[i * channels + c] - s[(i - 1) * channels + c]);
 			const int delta0 = (std::max)(kMinDelta, (std::min)(0x7FFF, acc / 16));
-			int best = 0;
-			long long bestErr = -1;
+			// The last block's predictor goes first: it usually wins again, and every other trial
+			// then stops as soon as it is worse (2026-12-28: 13 s to make a 212 s song ready in
+			// a Debug build cost Kam's opponent the match's first song). Same choice as trying
+			// all seven in full, ties included: the lowest index wins a tie.
+			int best = lastBest[c];
+			long long bestErr = TrialError(s, channels, c, spb, best, delta0, -1);
 			for (int p = 0; p < 7; ++p)
 			{
-				const long long e = TrialError(s, channels, c, spb, p, delta0);
-				if (bestErr < 0 || e < bestErr) { bestErr = e; best = p; }
+				if (p == lastBest[c]) continue;
+				const long long e = TrialError(s, channels, c, spb, p, delta0, bestErr);
+				if (e < bestErr || (e == bestErr && p < best)) { bestErr = e; best = p; }
 			}
+			lastBest[c] = best;
 			ch[c].pred = best;
 			ch[c].delta = delta0;
 			ch[c].s2 = s[0 * channels + c];

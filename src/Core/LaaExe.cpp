@@ -5,12 +5,14 @@
 #include "NvidiaProfileMirror.h"
 #include "RuntimePlatform.h"
 #include "Settings.h"
+#include "Hooks/hooks_detours.h"
 #include "logger.h"
 #include "utils.h"
 
 #include <Windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -243,6 +245,29 @@ namespace
 		return 0;
 	}
 
+	// A test copy (dev builds: a TestLink copy that runs hidden, or a headless run asked for in
+	// automation.flag) never shows a window, and test scripts kill it at any moment, before the
+	// minute is up as often as not: the boot check would read that as 4 GB mode failing and turn
+	// it off in the copy (LargeAddressSpace=0, the stock BBCF.exe written back), and every run
+	// after it would load a cut-down bot. Test copies skip the check.
+	bool IsTestCopy()
+	{
+		if (TestCopyHidden())
+			return true;
+#ifdef BBCF_DEV_TOOLS
+		FILE* f = nullptr;
+		if (_wfopen_s(&f, GameFile(L"BBCF_IM\\automation.flag").c_str(), L"rb") == 0 && f)
+		{
+			char text[256] = {};
+			fread(text, 1, sizeof(text) - 1, f);
+			fclose(f);
+			if (_atoi64(text) > (long long)time(nullptr) && strstr(text, "headless=1") != nullptr)
+				return true;
+		}
+#endif
+		return false;
+	}
+
 	void StartBootCheck()
 	{
 		CreateDirectoryW(GameFile(L"BBCF_IM").c_str(), nullptr);
@@ -406,7 +431,8 @@ namespace LaaExe
 		int setting = ApplyDefault(ReadSettingDirect());
 		if (LargeAddressAware::IsProcessLargeAddressAware())
 		{
-			if (setting == 1 && GetFileAttributesW(BootMarker().c_str()) != INVALID_FILE_ATTRIBUTES)
+			const bool testCopy = IsTestCopy();
+			if (setting == 1 && !testCopy && GetFileAttributesW(BootMarker().c_str()) != INVALID_FILE_ATTRIBUTES)
 			{
 				// The last 4 GB start ended before its window showed. Back to the stock exe; the
 				// setting tells the player why.
@@ -426,7 +452,10 @@ namespace LaaExe
 				}
 				return false;
 			}
-			StartBootCheck();
+			if (testCopy)
+				LaaLog("Test copy (hidden or headless): no boot check, 4 GB mode stays as it is.");
+			else
+				StartBootCheck();
 			return false;
 		}
 

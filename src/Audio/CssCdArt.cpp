@@ -313,6 +313,114 @@ namespace
 		LOG(1, "[CssCdArt] the music panel draws CDs' own pictures\n");
 	}
 
+	// ---- Titles ----------------------------------------------------------------------------------
+	// The panel's title is the game's own text too (FUN_00601F90 reads table[slot].title), so a
+	// game song renamed in the Jukebox gets its name there the way Rebellion III does: the
+	// record's title pointer points at the new name while it has one. The game keeps that
+	// pointer (panel +0xCDC) until another song is shown, so every name made stays alive.
+	// The title font (chsele_font.hip, FUN_00608BA0) has A-Z, a-z, 0-9, space, '-' and '|',
+	// plus '&' on '$' and '!' on '%'; anything else would draw as "A", so it is left out
+	// (accented letters lose the accent).
+	constexpr size_t kTitleMax = 32;   // "OMAE NO TETTUI NI KUGI WO UTE" (29) is the longest the game has
+
+	std::string PanelTitle(const std::string& utf8)
+	{
+		static const char* const kLatin1 =   // U+00C0..U+00FF without their accents ('\0' = left out)
+			"AAAAAAACEEEEIIII" "DNOOOOO\0OUUUUY\0s" "aaaaaaaceeeeiiii" "dnooooo\0ouuuuy\0y";
+		std::string out;
+		for (size_t i = 0; i < utf8.size();)
+		{
+			unsigned int cp = (unsigned char)utf8[i];
+			size_t len = cp < 0x80 ? 1 : (cp >> 5) == 6 ? 2 : (cp >> 4) == 14 ? 3 : (cp >> 3) == 30 ? 4 : 1;
+			if (len == 2 && i + 1 < utf8.size())
+				cp = ((cp & 0x1F) << 6) | ((unsigned char)utf8[i + 1] & 0x3F);
+			i += len;
+			char c = 0;
+			if (cp < 0x80)
+			{
+				if (isalnum((int)cp) || cp == '-' || cp == '|') c = (char)cp;
+				else if (cp == ' ' || cp == '_' || cp == '\t') c = ' ';
+				else if (cp == '&') c = '$';
+				else if (cp == '!') c = '%';
+			}
+			else if (len == 2 && cp >= 0xC0 && cp <= 0xFF)
+				c = kLatin1[cp - 0xC0];
+			if (!c || (c == ' ' && (out.empty() || out.back() == ' '))) continue;
+			out += c;
+		}
+		while (!out.empty() && out.back() == ' ') out.pop_back();
+		if (out.size() > kTitleMax)
+		{
+			out.resize(kTitleMax);
+			while (!out.empty() && out.back() == ' ') out.pop_back();
+		}
+		return out;
+	}
+
+	std::map<int, const char*> g_gameTitles;   // slot -> the game's own title, for slots renamed
+	int g_titlesRevision = -1;
+
+	bool ReadRecord(int slot, int& id, const char*& title)
+	{
+		__try { id = Table()[slot].id; title = Table()[slot].title; return true; }
+		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+	}
+
+	void SetTitle(int slot, const char* title)
+	{
+		Record* r = (Record*)Table() + slot;
+		DWORD old = 0;
+		if (!VirtualProtect(&r->title, sizeof(r->title), PAGE_READWRITE, &old)) return;
+		__try { r->title = title; }
+		__except (EXCEPTION_EXECUTE_HANDLER) {}
+		VirtualProtect(&r->title, sizeof(r->title), old, &old);
+	}
+
+	void ApplyTitles()
+	{
+		if (!JukeboxLibrary::IsInitialized()) return;
+		// Again when the CDs change, and once Rebellion III's record is in slot 97 (RebellionIII.cpp)
+		int id97 = 0;
+		const char* title97 = nullptr;
+		const int revision = JukeboxLibrary::CdsRevision() * 2 + (ReadRecord(97, id97, title97) && title97 ? 1 : 0);
+		if (revision == g_titlesRevision) return;
+		g_titlesRevision = revision;
+		static std::map<std::string, std::unique_ptr<std::string>> s_names;   // never freed (see above)
+		int renamed = 0;
+		for (int slot = 0; slot < kSlots; ++slot)
+		{
+			const char* current = nullptr;
+			int id = -1;
+			if (!ReadRecord(slot, id, current) || !current || id == 0x100 || id == 0x200) continue;   // empty, RANDOM, AUTO
+			const std::string key = KeyOfSlot(slot);
+			const JukeboxLibrary::Cd* cd = key.empty() || !JukeboxLibrary::HasCustomTitle(key) ? nullptr : JukeboxLibrary::FindCd(key);
+			const std::string name = cd ? PanelTitle(cd->title) : std::string();
+			const auto had = g_gameTitles.find(slot);
+			if (name.empty())
+			{
+				if (had != g_gameTitles.end())
+				{
+					SetTitle(slot, had->second);
+					g_gameTitles.erase(had);
+				}
+				continue;
+			}
+			std::unique_ptr<std::string>& kept = s_names[name];
+			if (!kept) kept.reset(new std::string(name));
+			if (had == g_gameTitles.end()) g_gameTitles[slot] = current;
+			if (current != kept->c_str())
+			{
+				SetTitle(slot, kept->c_str());
+				int idNow = 0;
+				const char* now = nullptr;
+				ReadRecord(slot, idNow, now);
+				LOG(1, "[CssCdArt] music panel: slot %d (%s) titled \"%s\"%s\n", slot, key.c_str(), kept->c_str(), now == kept->c_str() ? "" : " - the write did not hold");
+			}
+			++renamed;
+		}
+		LOG(1, "[CssCdArt] music panel titles: %d song(s) renamed in the Jukebox\n", renamed);
+	}
+
 	// A device reset rebuilds the texture with the image's own pixels (a new texture).
 	bool TextureReplaced()
 	{
@@ -324,6 +432,7 @@ namespace
 void Tick()
 {
 	Install();
+	ApplyTitles();   // before the panel first draws (the game keeps the title it drew)
 	if (!g_gameVals.pGameState || !isOnCharacterSelectionScreen() || !MusicCatalog::MenuReady())
 	{
 		// Decided again on the next character select. The list may be rebuilt by then or be the

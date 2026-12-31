@@ -153,6 +153,19 @@ For legacy .hpl formats:
 (For example, if you have a custom palette file named "Nyx_Izanami.hpl", then in the same palette folder a file named "Nyx_Izanami_effect01.hpl" will be loaded as that palette's first effect, and a file named "Nyx_Izanami_effect06.hpl" will be loaded as sixth, etc.)
 - A file created with its name ending with "_effectbloom.hpl" will turn on the bloom effect for that custom palette in the game. (Once activated, the bloom effect will keep the color it was first activated on, and can't be changed unless a new round is started)
 
+Ghost Bots training: which graphics cards work
+==========================
+- Training a Ghost Bot downloads its own copy of Python and PyTorch into BBCF_IM\ReplayAI\Trainer. Playing, exporting and importing bots never needs them.
+- Before the download, the training window shows your graphics card and whether it will be used.
+- Trains on the graphics card (a few minutes per bot):
+	- NVIDIA GeForce GTX 750, GTX 900 / 10 / 16 series, RTX 20 / 30 / 40 series: about 2.5 GB download.
+	- NVIDIA RTX 50 series: about 3.3 GB download (a newer PyTorch made for those cards).
+	- Both need an NVIDIA driver for CUDA 12 (528.33 or newer).
+- Trains on the processor (two hours or more per bot, about 250 MB download):
+	- Older NVIDIA cards (GTX 600 / 700 series except the 750).
+	- AMD or Intel graphics, or no graphics card.
+- The processor version works on every PC. If a training stops with a graphics card error (out of video memory, an old driver), the window says what happened and offers "Train on the processor instead".
+
 Known issues
 ==========================
 1. Vampire and Extreme Vampire desync online. Avoid using these two custom game modes when online.

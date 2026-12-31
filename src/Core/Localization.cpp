@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <mutex>
 #include <fstream>
 
 #ifndef _SILENCE_EXPERIMENTAL_FILESYSTEM_DEPRECATION_WARNING
@@ -644,6 +645,34 @@ void Localization::Reload(const std::string& requestedLanguage)
 
 const std::string& Localization::Translate(const std::string& key)
 {
+	// Nothing to show (an empty status line passed through L()): not a missing key.
+	static const std::string s_empty;
+	if (key.empty())
+		return s_empty;
+
+	// The table's keys are trimmed when it is loaded, so a lookup with a space at either end
+	// ("Could not import: " + reason) never matched and showed English in every language.
+	// Look the trimmed text up and put the same spaces back around the translation.
+	{
+		const char* ws = " \t\r\n";
+		const size_t first = key.find_first_not_of(ws);
+		const size_t last = key.find_last_not_of(ws);
+		if (first != std::string::npos && (first != 0 || last != key.size() - 1))
+		{
+			// Filled once per language and key and never changed after, so the reference
+			// handed out stays valid (unordered_map nodes do not move); some of these
+			// lookups come from worker threads, hence the lock.
+			static std::unordered_map<std::string, std::string> s_padded;
+			static std::mutex s_paddedLock;
+			const std::string& inner = Translate(key.substr(first, last - first + 1));
+			std::lock_guard<std::mutex> lock(s_paddedLock);
+			auto ins = s_padded.emplace(m_currentLanguage + '\x1f' + key, std::string());
+			if (ins.second)
+				ins.first->second = key.substr(0, first) + inner + key.substr(last + 1);
+			return ins.first->second;
+		}
+	}
+
 	const auto& languageMap = GetLanguageMap(m_currentLanguage);
 	const auto& fallbackMap = GetLanguageMap(m_fallbackLanguage);
 

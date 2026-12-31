@@ -74,6 +74,9 @@ namespace EffectSheets
 	// it is asked for and kept (a few hundred KB per character); false until then, or when
 	// the game files have no such sprite. The pointer stays valid for the process.
 	bool GetIdle(int charIndex, const unsigned char** indices, int* width, int* height);
+	// True once GetIdle has an answer for the character (the sprite, or that there is none):
+	// whoever waits for it can stop waiting.
+	bool IdleSettled(int charIndex);
 	// Frees everything that has been loaded, once nothing is using it. Safe to call while
 	// a load is still running; its result is simply dropped.
 	void Release();

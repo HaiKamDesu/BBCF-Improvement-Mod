@@ -2,6 +2,7 @@
 
 #include "utils.h"
 
+#include "Core/Localization.h"
 #include "Core/logger.h"
 
 #include <Windows.h>
@@ -35,7 +36,7 @@ namespace
 	// OPENFILENAMEW wants description and pattern as NUL-separated pairs terminated by a
 	// second NUL, which a plain string literal cannot express without embedded nulls going
 	// wrong somewhere. Build the buffer explicitly instead.
-	std::vector<wchar_t> BuildFilterBuffer(const std::vector<NativeFileDialog::Filter>& filters)
+	std::vector<wchar_t> BuildFilterBuffer(const std::vector<NativeFileDialog::Filter>& filters, const std::string& allFiles)
 	{
 		std::vector<wchar_t> buffer;
 		const auto append = [&buffer](const std::string& text) {
@@ -49,7 +50,7 @@ namespace
 			append(filter.description);
 			append(filter.pattern);
 		}
-		append("All Files (*.*)");
+		append(allFiles);
 		append("*.*");
 		buffer.push_back(L'\0');
 		return buffer;
@@ -156,7 +157,9 @@ bool NativeFileDialog::Open(const char* ownerToken, const Request& request)
 		g_state.result = Result{};
 	}
 
-	std::thread([request]() {
+	// Looked up here, on the UI thread: the table is not read from the dialog's thread.
+	const std::string allFiles = L("All Files") + " (*.*)";
+	std::thread([request, allFiles]() {
 		// A multi-select answer is one directory plus one name per file, so the buffer has
 		// to hold all of them at once. MAX_PATH is nowhere near enough: the dialog simply
 		// fails (FNERR_BUFFERTOOSMALL) once the selection outgrows it, which for a palette
@@ -178,7 +181,7 @@ bool NativeFileDialog::Open(const char* ownerToken, const Request& request)
 		wchar_t originalWorkingDirectory[MAX_PATH] = {};
 		GetCurrentDirectoryW(MAX_PATH, originalWorkingDirectory);
 
-		const std::vector<wchar_t> filterBuffer = BuildFilterBuffer(request.filters);
+		const std::vector<wchar_t> filterBuffer = BuildFilterBuffer(request.filters, allFiles);
 		const std::wstring title = utf8_to_utf16(request.title);
 		const std::wstring defaultExtension = utf8_to_utf16(request.defaultExtension);
 

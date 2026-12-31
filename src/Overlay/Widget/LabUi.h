@@ -51,6 +51,7 @@ namespace LabUi
 		Icon_Stop,      // a square
 		Icon_Pin,       // a pushpin (pinned: drawn in the accent)
 		Icon_Gear,      // a cog (settings)
+		Icon_Muted,     // a speaker with an x beside it
 	};
 
 	// Pushes the page's colours and spacing; pops them when it goes out of scope.
@@ -73,6 +74,12 @@ namespace LabUi
 
 	// Unit for sizes: 1.0 at the 13 px default font.
 	float Em();
+
+	// PushFont(nullptr, size) for a size in on-screen pixels (GetFontSize() * k, Em() * k, a box
+	// height...). ImGui 1.92 multiplies the size given to PushFont by the global font scales (the
+	// Mod GUI scale is style.FontScaleMain), so passing GetFontSize() * k straight in applied the
+	// scale twice. Pop with ImGui::PopFont().
+	void PushFontPx(float px);
 
 	// The palette's colours as draw-list colours.
 	ImU32 Text(float alpha = 1.0f);

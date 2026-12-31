@@ -19,6 +19,12 @@ public:
 	void Open();
 	void DrawModal();
 
+	// Files dropped on the game window or opened from Explorer (FileImport), each with its
+	// character already known: imported with no question and no notification per file,
+	// palettes reloaded once at the end. Returns how many landed; `failures` gets one line per
+	// file that did not.
+	int ImportFilesQuietly(const std::vector<std::pair<std::string, int>>& files, std::vector<std::string>* failures);
+
 private:
 	struct PaletteRow
 	{
@@ -49,7 +55,7 @@ private:
 	void ExportPalette(const CharacterGroup& group, const PaletteRow& row, bool asPng);
 	void DrawImportButton();
 	void ConsumeFinishedFileDialog();
-	void ImportPaletteFile(const std::string& sourcePath, int charIndex);
+	bool ImportPaletteFile(const std::string& sourcePath, int charIndex);
 	// One file out of whatever the picker returned: imports it straight away when the file
 	// names its own character, or queues it for the character-select prompt when it cannot.
 	void ImportPickedFile(const std::string& path);

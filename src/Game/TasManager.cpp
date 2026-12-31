@@ -433,7 +433,7 @@ void TasTestState(const char* step) {
 }
 void RegisterTasTestCommand() {
     static bool done = false;
-    if (done || !TestLink::Active()) return;
+    if (done || !TestLink::TestCopy()) return;
     done = true;
     TestLink::RegisterCommand("tas.test", [](const std::string& args) {
         std::istringstream in(args);

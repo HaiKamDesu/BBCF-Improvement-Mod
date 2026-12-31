@@ -1080,15 +1080,37 @@ namespace
 
 	// The length of the file a screen's bank was built from (`file`, relative to
 	// data/Sound/BGM without .pac): keyed by file, so a replacement made on the screen reads its own.
+	// When each path was last asked of the disk, and what it said: the "now playing" lines ask
+	// for the current song's length several times a frame, and a file-attribute read on an HDD
+	// install every time is a disk round trip on the game thread.
+	struct PathStamp { ULONGLONG checkedAt; std::string cue; };
+	std::map<std::string, PathStamp> g_stamps;   // path -> last stat (under g_lengthLock)
+	const ULONGLONG kStampMaxAgeMs = 500;
+
 	double LengthOfPath(const std::string& path)
 	{
 		if (path.empty()) return 0.0;
 		// Keyed by the file and when it was written: a song rebuilt in place (a new random
-		// pick, a new replacement) is measured again.
-		WIN32_FILE_ATTRIBUTE_DATA fa = {};
-		std::string cue = path;
-		if (GetFileAttributesExW(utf8_to_utf16(path).c_str(), GetFileExInfoStandard, &fa))
-			cue += "|" + std::to_string(((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime);
+		// pick, a new replacement) is measured again. The write time is read again at most
+		// every half second per path, so a rebuilt file is noticed within that.
+		const ULONGLONG now = GetTickCount64();
+		std::string cue;
+		{
+			std::lock_guard<std::mutex> g(g_lengthLock);
+			auto st = g_stamps.find(path);
+			if (st != g_stamps.end() && now - st->second.checkedAt < kStampMaxAgeMs)
+				cue = st->second.cue;
+		}
+		if (cue.empty())
+		{
+			WIN32_FILE_ATTRIBUTE_DATA fa = {};
+			cue = path;
+			if (GetFileAttributesExW(utf8_to_utf16(path).c_str(), GetFileExInfoStandard, &fa))
+				cue += "|" + std::to_string(((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime);
+			std::lock_guard<std::mutex> g(g_lengthLock);
+			if (g_stamps.size() > 256) g_stamps.clear();
+			g_stamps[path] = { now, cue };
+		}
 		{
 			std::lock_guard<std::mutex> g(g_lengthLock);
 			auto it = g_lengths.find(cue);

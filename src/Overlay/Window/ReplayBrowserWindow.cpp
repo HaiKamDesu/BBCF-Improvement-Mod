@@ -33,6 +33,7 @@
 #include "Overlay/Window/Ranked/RankedProgressWindow.h"
 #include "Overlay/imgui_utils.h"
 #include "Network/TestLink.h"
+#include "Web/UploadQueue.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -64,9 +65,29 @@
 
 namespace
 {
+	// The database search's waiting line. A server that takes the connection and never answers
+	// keeps a search waiting up to 2 minutes (WinHTTP's receive timeout, 2026-12-29 test), so after
+	// 20 s the line stops promising "about 10 seconds" and says how long it has been.
+	std::string AskingDatabaseText()
+	{
+		static ULONGLONG s_since = 0, s_seen = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (s_since == 0 || now - s_seen > 1000)
+			s_since = now;   // not drawn for a second: that wait ended, this is a new one
+		s_seen = now;
+		const int waited = (int)((now - s_since) / 1000);
+		if (waited >= 20)
+			return FormatText(L("Still waiting for the online database (%d s). It may be busy or down.").c_str(), waited);
+		return ReplayDb::V2State() == 1 ? L("Asking the online database...") : L("Asking the online database (about 10 seconds)...");
+	}
+
 	// The window's palette: DbTheme (one of its looks), shared with the statistics pages.
 	const float kScale = 1.3f;            // text and controls, against the overlay's normal size
 	const float kRowHeight = 104.0f;
+
+	// A replay row: 104 px, taller when its text needs it (a big Mod GUI scale: the date column's
+	// three lines, the name and the line under it).
+	float RowHeight() { return (std::max)(kRowHeight, ImGui::GetTextLineHeight() * 3.0f + 40.0f); }
 
 	ImU32 Col(const ImVec4& c, float alpha = 1.0f) { return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alpha)); }
 
@@ -153,7 +174,10 @@ namespace
 		const float em = LabUi::Em();
 		const ImVec2 ts = ImGui::CalcTextSize(label, nullptr, true);
 		const float iconW = 15.0f * em, gap = 6.0f * em;
-		const ImVec2 size(sizeIn.x > 0 ? sizeIn.x : ts.x + iconW + gap + 22.0f * em, sizeIn.y > 0 ? sizeIn.y : ImGui::GetFrameHeight());
+		// never narrower than its icon and label (a fixed width that fits the English one cut the
+		// Spanish "Conservar")
+		const float natural = ts.x + iconW + gap + 22.0f * em;
+		const ImVec2 size((std::max)(sizeIn.x, natural), sizeIn.y > 0 ? sizeIn.y : ImGui::GetFrameHeight());
 		const ImVec2 pos = ImGui::GetCursorScreenPos();
 		const bool pressed = ImGui::InvisibleButton(id, size);
 		const bool off = Disabled();
@@ -265,7 +289,7 @@ namespace
 	{
 		ImGui::SetCursorPos(ImVec2(g_fieldX, g_fieldY));
 		ImGui::BeginGroup();
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 		ImGui::TextColored(kTextFaint, "%s", caption);
 		ImGui::PopFont();
 	}
@@ -337,7 +361,7 @@ namespace
 		bool done = false;
 		const std::string typed = Lower(text);
 		auto heading = [](const std::string& label) {
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 			ImGui::TextColored(kTextFaint, "%s", label.c_str());
 			ImGui::PopFont();
 		};
@@ -559,7 +583,7 @@ void ReplayBrowserWindow::Update()
 {
 	// Test commands (TestLink copies only): put a page or a dialog of this window on screen.
 	static bool s_commands = false;
-	if (!s_commands && TestLink::Active())
+	if (!s_commands && TestLink::TestCopy())
 	{
 		s_commands = true;
 		TestLink::RegisterCommand("rs.browser", [this](const std::string& args) {
@@ -578,6 +602,12 @@ void ReplayBrowserWindow::Update()
 			m_windowOpen = true;
 		});
 		TestLink::RegisterCommand("rs.browserclose",[this](const std::string&) { m_windowOpen = false; });
+		TestLink::RegisterCommand("rs.conntest", [this](const std::string&) {
+			// "Test connection" pressed: the window, the test started and its results shown
+			m_windowOpen = true;
+			ConnectionTest::Start();
+			m_connTestOpen = true;
+		});
 		TestLink::RegisterCommand("rs.datamodal", [this](const std::string& args) {
 			// "confirm" / "leave": the save and leave questions of a bot's training replays
 			if (args == "leave") m_dataAskLeave = true;
@@ -619,6 +649,20 @@ void ReplayBrowserWindow::Update()
 		m_newestAsked = false;   // the next opening looks at the newest replays again
 		return;
 	}
+	// This window is a modal too, so it shares ImGui's one popup slot with the start-up questions:
+	// opened while one waits (the menu, a test command), the two evicted each other every frame and
+	// neither was ever drawn. It stays open and waits its turn instead, and comes up the frame the
+	// question is answered - as the update notifier and the bug report dialog do.
+	if (WindowContainer* container = WindowManager::GetInstance().GetWindowContainer())
+		if (container->ShouldDeferExclusivePopup(WindowType_ReplayBrowser))
+		{
+			if (s_dimSet)
+			{
+				dim = s_previousDim;
+				s_dimSet = false;
+			}
+			return;
+		}
 	if (!s_dimSet)
 	{
 		s_previousDim = dim;
@@ -659,7 +703,27 @@ void ReplayBrowserWindow::Update()
 void ReplayBrowserWindow::Draw()
 {
 	const Theme theme;
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * kScale);
+	LabUi::PushFontPx(ImGui::GetFontSize() * kScale);
+	// While this window is open, a replay database that is down is asked again every minute
+	// (on a worker thread); when it goes down or comes back, the database tab searches again so
+	// its list comes from the server in use (the backup search or the database).
+	ReplayDb::KeepChecking();
+	const int v2 = ReplayDb::V2State();
+	if (v2 != -1)
+	{
+		if (m_dbKnownState != -1 && v2 != m_dbKnownState)
+		{
+			m_dbSearchAgain = true;
+			LOG(1, "[ReplayBrowser] replay database %s: the database tab searches again\n", v2 ? "is back" : "is down");
+		}
+		m_dbKnownState = v2;
+	}
+	if (m_dbSearchAgain && m_page == kPageReplays && m_source == ReplayLibrary::Source_Database)
+	{
+		std::string why;
+		if (ReplayLibrary::SearchAgain(why))
+			m_dbSearchAgain = false;   // else a search is still running: next frame
+	}
 	DrawHeader();
 	DrawPages();
 	if (m_page == kPageReplays)
@@ -735,10 +799,6 @@ void ReplayBrowserWindow::DrawConnectionTest()
 	}
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
 	const float em = LabUi::Em();
-	// The window's text size (Draw: GetFontSize() * kScale) has the Mod GUI scale in it twice;
-	// this dialog takes it once, so all of it (the buttons too) fits on the screen at a large scale.
-	const float guiScale = ImGui::GetStyle().FontScaleMain > 0.0f ? ImGui::GetStyle().FontScaleMain : 1.0f;
-	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase / guiScale);
 	ImGui::SetNextWindowSize(ImVec2((std::min)(620.0f * em, display.x - 40), 0), ImGuiCond_Always);
 	ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, display.y - 20));
 	ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -749,10 +809,7 @@ void ReplayBrowserWindow::DrawConnectionTest()
 		ImGuiWindowFlags_NoScrollbar);
 	ImGui::PopStyleVar(2);
 	if (!open)
-	{
-		ImGui::PopFont();
 		return;
-	}
 	namespace CT = ConnectionTest;
 	const CT::Snapshot snap = CT::Get();
 	int failed = 0;
@@ -760,6 +817,8 @@ void ReplayBrowserWindow::DrawConnectionTest()
 		failed += row.state == CT::State_Failed || row.state == CT::State_Skipped;
 	const bool done = snap.done;
 	const bool allGood = done && failed == 0;
+	// the replay server down for everyone, not this player's connection: said plainly, no VPN advice
+	const bool serverDown = CT::Judge(snap) == CT::Verdict_ServerDown;
 
 	DialogTitle(LabUi::Icon_Refresh, L("Connection test"), Col(kAccent));
 	ImDrawList* draw = ImGui::GetWindowDrawList();
@@ -773,7 +832,7 @@ void ReplayBrowserWindow::DrawConnectionTest()
 
 	// the verdict, big
 	// still running: neutral (the accent is red in some looks, which would read as a failure)
-	const ImVec4 tone = !done ? kTextSoft : allGood ? kGood : kBad;
+	const ImVec4 tone = !done ? kTextSoft : allGood ? kGood : serverDown ? kGold : kBad;
 	LabUi::BeginBanner("##conntest_verdict", Col(tone, !done ? 0.08f : 0.16f));
 	{
 		const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -809,12 +868,14 @@ void ReplayBrowserWindow::DrawConnectionTest()
 		ImGui::BeginGroup();
 		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.25f);
 		ImGui::TextColored(done ? tone : kText, "%s", (!done ? L("Testing your connection...") : allGood ? L("All good - everything answered")
+			: serverDown ? L("The replay server is down right now")
 			: L("Some services can't be reached from your connection")).c_str());
 		ImGui::PopFont();
 		ImGui::PushTextWrapPos(0);
 		ImGui::TextColored(kTextSoft, "%s", (!done ? L("Each server gets up to 10 seconds. Nothing is sent or changed.")
 			: allGood ? L("The replay database, uploads, downloads and updates all work from here.")
-			: L("If you're in a country that blocks these servers, a VPN may be needed. Send a screenshot of this window to the mod's Discord.")).c_str());
+			: serverDown ? L("It's down for everyone, not just you: your connection is fine. It usually comes back on its own, so try again in a little while.")
+			: L("If you're in a country that blocks these servers, a VPN may be needed, or the server may be down for everyone. Send a screenshot of this window to the mod's Discord.")).c_str());
 		ImGui::PopTextWrapPos();
 		ImGui::EndGroup();
 	}
@@ -864,7 +925,7 @@ void ReplayBrowserWindow::DrawConnectionTest()
 			draw->AddText(ImVec2(cardRight - resultW, p.y), Col(resultCol), result.c_str());
 			LabUi::TextEllipsis(draw, ImVec2(textX, p.y), cardRight - resultW - 10.0f * em, L(CT::CheckName((CT::Check)i)).c_str(), Col(kText));
 			const bool showReason = row.state == CT::State_Failed || row.state == CT::State_Skipped;
-			const std::string sub = showReason ? CT::ReasonText(row, true) : L(CT::CheckWhat((CT::Check)i));
+			const std::string sub = showReason ? CT::ReasonText(row, true, (CT::Check)i) : L(CT::CheckWhat((CT::Check)i));
 			ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
 			LabUi::TextEllipsis(draw, ImVec2(textX, p.y + line + 1.0f * em), cardRight,
 				sub.c_str(), Col(showReason && row.state == CT::State_Failed ? kBad : kTextFaint));
@@ -906,7 +967,6 @@ void ReplayBrowserWindow::DrawConnectionTest()
 	if (LabUi::Button((close + "##conntest_close").c_str(), true) || ImGui::IsKeyPressed(ImGuiKey_Escape))
 		ImGui::CloseCurrentPopup();
 	ImGui::EndPopup();
-	ImGui::PopFont();
 }
 
 // The pages along the top, as a website's navigation: plain words, the current one underlined.
@@ -929,7 +989,7 @@ void ReplayBrowserWindow::DrawPages()
 	tabs.push_back({ kPageReplays, L("Replays") });
 	tabs.push_back({ kPageGhost, L("Ghost Bots") });
 	ImDrawList* draw = ImGui::GetWindowDrawList();
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.15f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.15f);
 	for (size_t i = 0; i < tabs.size(); ++i)
 	{
 		if (i)
@@ -1218,7 +1278,7 @@ void ReplayBrowserWindow::DrawHeader()
 	{
 		// the site's credits line under its buttons
 		const std::string credits = L("Page by HaiKamDesu  -  Hosted by libreoffice");
-		ImGui::PushFont(nullptr, fs * 0.82f);
+		LabUi::PushFontPx(fs * 0.82f);
 		const ImVec2 cs = ImGui::CalcTextSize(credits.c_str());
 		// left out when it would run into the title
 		if (ImGui::GetWindowPos().x + right - cs.x > titleEnd + gap)
@@ -1280,7 +1340,7 @@ void ReplayBrowserWindow::DrawGhostFromSearch(ReplayAiWindow& ai)
 	}
 	ImGui::PopStyleColor();
 	ImGui::SameLine(0, 16);
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.25f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.25f);
 	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted((m_addMode ? FormatText(L("Add replays to %s").c_str(), ai.DataTitle().c_str()) : L("Create a ghost bot from a replay search")).c_str());
 	ImGui::PopFont();
@@ -1329,7 +1389,7 @@ void ReplayBrowserWindow::DrawMakePanel(const ReplayLibrary::Listing& listing)
 	if (m_makeCount <= 0)
 		m_makeCount = 1000;
 	auto caption = [](const std::string& t) {
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 		ImGui::TextColored(kTextFaint, "%s", t.c_str());
 		ImGui::PopFont();
 	};
@@ -1592,14 +1652,14 @@ void ReplayBrowserWindow::DrawTrainingData(ReplayAiWindow& ai)
 			ai.EndTrainingData();
 	}
 	ImGui::SameLine(0, 16);
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.25f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.25f);
 	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted(FormatText(L("What %s learned from").c_str(), ai.DataTitle().c_str()).c_str());
 	ImGui::PopFont();
 	{
 		ImDrawList* draw = ImGui::GetWindowDrawList();
 		const char* views[2] = { "Summary", "Replays" };
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.1f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.1f);
 		for (int v = 0; v < 2; ++v)
 		{
 			if (v)
@@ -1784,7 +1844,7 @@ void ReplayBrowserWindow::DrawTrainingSummary(const ReplayLibrary::Listing& list
 		const bool open = ImGui::BeginChild(id, ImVec2(w, h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
 		ImGui::PopStyleVar(2);
 		ImGui::PopStyleColor();
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.1f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.1f);
 		ImGui::TextUnformatted(title.c_str());
 		ImGui::PopFont();
 		ImGui::Dummy(ImVec2(0, 4));
@@ -1810,7 +1870,7 @@ void ReplayBrowserWindow::DrawTrainingSummary(const ReplayLibrary::Listing& list
 			sprintf_s(id, "##tile%d", i);
 			if (card(id, tiles[i].label, tw, th))
 			{
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.8f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 1.8f);
 				ImGui::TextUnformatted(tiles[i].value.c_str());
 				ImGui::PopFont();
 				ImGui::TextColored(kTextFaint, "%s", tiles[i].note.c_str());
@@ -1867,7 +1927,11 @@ void ReplayBrowserWindow::DrawTrainingSummary(const ReplayLibrary::Listing& list
 			ImGui::TextColored(kTextSoft, "%d", pl.first);
 		}
 		if (missing)
+		{
+			ImGui::PushTextWrapPos(0);   // a third of the window: wraps at smaller resolutions
 			ImGui::TextColored(kTextFaint, "%s", FormatText(L("+ %d replays whose file is no longer on this PC").c_str(), missing).c_str());
+			ImGui::PopTextWrapPos();
+		}
 		ImGui::EndChild();
 	}
 	ImGui::EndChild();
@@ -2066,7 +2130,7 @@ void ReplayBrowserWindow::DrawTabs()
 	ImDrawList* draw = ImGui::GetWindowDrawList();
 	const float lineY = ImGui::GetCursorScreenPos().y + ImGui::GetFontSize() * 1.15f + 20;
 	const float left = ImGui::GetCursorScreenPos().x;
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.15f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.15f);
 	for (const Tab& tab : tabs)
 	{
 		if (tab.source == ReplayLibrary::Source_Database && !ReplayLibrary::kDatabaseEnabled)
@@ -2416,7 +2480,7 @@ void ReplayBrowserWindow::DrawFilters()
 		float sortTextW = 0;
 		for (const std::string& label : sortLabels)
 			sortTextW = (std::max)(sortTextW, ImGui::CalcTextSize(label.c_str()).x);
-		ImGui::PushFont(nullptr, fs * 0.9f);
+		LabUi::PushFontPx(fs * 0.9f);
 		const float sortWordW = ImGui::CalcTextSize(L("Sort").c_str()).x + 16;
 		ImGui::PopFont();
 		const float sortW = sortWordW + sortTextW + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2;
@@ -2517,7 +2581,7 @@ void ReplayBrowserWindow::DrawFilters()
 			const float lw = sortWordW;
 			ImDrawList* draw = ImGui::GetWindowDrawList();
 			draw->AddRectFilled(p, ImVec2(p.x + sortW, p.y + h), Col(kField), 6.0f);
-			ImGui::PushFont(nullptr, fs * 0.9f);
+			LabUi::PushFontPx(fs * 0.9f);
 			draw->AddText(ImVec2(p.x + 10, p.y + (h - fs * 0.9f) * 0.5f), Col(kTextFaint), sortWord.c_str());
 			ImGui::PopFont();
 			ImGui::SetCursorScreenPos(ImVec2(p.x + lw, p.y));
@@ -2680,14 +2744,20 @@ bool ReplayBrowserWindow::DrawMoreFilters(bool database, bool serverFilters, boo
 {
 	const float fs = ImGui::GetFontSize();
 	const float colW = 15.0f * fs, colGap = 1.4f * fs;
-	auto caption = [](const std::string& text) {
-		// small capitals, the names put in it too ("RANK OF the left side" read as a typo)
+	auto caption = [](const std::string& text, float width) {
+		// small capitals, the names put in it too ("RANK OF the left side" read as a typo); cut with
+		// "..." at the column's width (a long player name ran into the next column's caption)
 		std::string upper = text;
 		for (char& ch : upper)
 			if ((unsigned char)ch < 128)
 				ch = (char)toupper((unsigned char)ch);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
-		ImGui::TextColored(kTextFaint, "%s", upper.c_str());
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
+		const ImVec2 at = ImGui::GetCursorScreenPos();
+		const float textW = ImGui::CalcTextSize(upper.c_str()).x;
+		LabUi::TextEllipsis(ImGui::GetWindowDrawList(), at, at.x + width, upper.c_str(), ImGui::GetColorU32(kTextFaint));
+		ImGui::Dummy(ImVec2((std::min)(textW, width), ImGui::GetTextLineHeight()));
+		if (textW > width && ImGui::IsItemHovered())
+			ImGui::SetTooltip("%s", upper.c_str());
 		ImGui::PopFont();
 	};
 	const std::string nameA = SideName(m_player, m_steamA), nameB = SideName(m_playerB, m_steamB);
@@ -2706,7 +2776,7 @@ bool ReplayBrowserWindow::DrawMoreFilters(bool database, bool serverFilters, boo
 		}
 		ImGui::SetCursorPos(ImVec2(x0 + column * (colW + colGap), rowY));
 		ImGui::BeginGroup();
-		caption(cap);
+		caption(cap, wide ? colW * 2 + colGap : colW);
 		if (!enabled)
 			ImGui::BeginDisabled();
 		control(wide ? colW * 2 + colGap : colW);
@@ -2751,7 +2821,7 @@ bool ReplayBrowserWindow::DrawMoreFilters(bool database, bool serverFilters, boo
 		ImGui::InputTextWithHint("##to", "YYYY-MM-DD", to, 16, ImGuiInputTextFlags_CharsDecimal);
 		if ((from[0] && !DateKeyOf(from)) || (to[0] && !DateKeyOf(to)))
 		{
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 			ImGui::TextColored(kBad, "%s", L("Dates as 2026-11-16.").c_str());
 			ImGui::PopFont();
 		}
@@ -2991,6 +3061,23 @@ void ReplayBrowserWindow::DrawList()
 	const int firstRow = localPaged ? localPage * kLocalPageSize : 0;
 	const int endRow = localPaged ? (std::min)((int)m_rows.size(), firstRow + kLocalPageSize) : (int)m_rows.size();
 
+	// The database is down: the list comes from the backup search (ReplayDb::QueryPage) - say so
+	// instead of falling back silently.
+	if (m_source == ReplayLibrary::Source_Database && ReplayDb::V2State() == 0)
+	{
+		LabUi::BeginBanner("##db_down", LabUi::Gold(0.14f));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LabUi::Gold()));
+		ImGui::TextWrapped("%s", L("The replay database is down right now: showing the backup search. Watching and uploading will work again when it's back.").c_str());
+		ImGui::PopStyleColor();
+		LabUi::EndBanner();
+	}
+	// Replays whose upload found the server down wait in BBCF_IM\upload_queue (UploadQueue).
+	if (m_source == ReplayLibrary::Source_Database)
+	{
+		const int waiting = UploadQueue::Count();
+		if (waiting > 0)
+			ImGui::TextDisabled("%s", FormatText(L("%d of your replays are waiting to upload: they are sent when the database answers again.").c_str(), waiting).c_str());
+	}
 	m_watchWhy.clear();
 	m_canWatch = ReplayLibrary::CanWatch(m_watchWhy);
 	const float footer = ImGui::GetFrameHeightWithSpacing() + 6 + (m_pickMode ? m_makePanelH : 0.0f) + m_dataBarH;
@@ -3001,7 +3088,7 @@ void ReplayBrowserWindow::DrawList()
 		{
 			// Centred, in the middle of the list.
 			const std::string empty = listing->loading
-				? (m_source == ReplayLibrary::Source_Database ? (ReplayDb::V2State() == 1 ? L("Asking the online database...") : L("Asking the online database (about 10 seconds)...")) : L("Reading the folder..."))
+				? (m_source == ReplayLibrary::Source_Database ? AskingDatabaseText() : L("Reading the folder..."))
 				: listing->items.empty()
 				// the database: a search that found nothing says so (it read "Choose what to look
 				// for" as if nothing had been searched), one that failed says why
@@ -3026,7 +3113,7 @@ void ReplayBrowserWindow::DrawList()
 		}
 		const float width = ImGui::GetContentRegionAvail().x;
 		ImGuiListClipper clipper;
-		clipper.Begin(endRow - firstRow, kRowHeight + ImGui::GetStyle().ItemSpacing.y);
+		clipper.Begin(endRow - firstRow, RowHeight() + ImGui::GetStyle().ItemSpacing.y);
 		while (clipper.Step())
 			for (int k = clipper.DisplayStart; k < clipper.DisplayEnd; ++k)
 			{
@@ -3072,12 +3159,12 @@ void ReplayBrowserWindow::DrawFooter(const ReplayLibrary::Listing& listing)
 	bool failed = false;
 	const std::string status = ReplayLibrary::Status(failed);
 	const bool mine = !m_message.empty();
-	std::string line = mine ? L(m_message.c_str()) : !listing.error.empty() ? listing.error : L(status.c_str());
+	std::string line = mine ? L(m_message.c_str()) : !listing.error.empty() ? listing.error : status.empty() ? std::string() : L(status.c_str());
 	if (listing.loading && !mine)
 	{
 		static const char* const frames[4] = { "|", "/", "-", "\\" };
 		line = std::string(frames[(GetTickCount64() / 150) % 4]) + "  " +
-			(m_source == ReplayLibrary::Source_Database ? (ReplayDb::V2State() == 1 ? L("Asking the online database...") : L("Asking the online database (about 10 seconds)...")) : L("Reading the folder..."));
+			(m_source == ReplayLibrary::Source_Database ? AskingDatabaseText() : L("Reading the folder..."));
 	}
 	if (!line.empty())
 	{
@@ -3157,14 +3244,26 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 	ImGui::PushID(index);
 	const ImVec2 p = ImGui::GetCursorScreenPos();
 	ImDrawList* draw = ImGui::GetWindowDrawList();
-	const float h = kRowHeight;
+	const float h = RowHeight();
 	const bool hovered = ImGui::IsMouseHoveringRect(p, ImVec2(p.x + width, p.y + h)) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
 	draw->AddRectFilled(p, ImVec2(p.x + width, p.y + h), Col(hovered ? kRowHover : kRow), 10.0f);
 
 	const float line = ImGui::GetTextLineHeight();
-	const float icon = h - 8;
-	const float actionsW = 330;
-	const float dateW = 150;
+	const float icon = kRowHeight - 8;
+	// The actions (favourite, Watch, and Keep / Remove or Save) sized to their labels: at the larger
+	// menu sizes the Spanish "Eliminar" ran past the row's edge.
+	const float buttonH = ImGui::GetFrameHeight() * 1.15f;
+	auto labelled = [](const std::string& label, float least) {
+		return (std::max)(least, ImGui::CalcTextSize(label.c_str()).x + 43.0f * LabUi::Em());   // SizedIconButton's icon and padding
+	};
+	const float watchW = labelled(L("Watch"), 128.0f);
+	// Keep and Remove the same width, so the button does not jump when it is pressed
+	const float markW = (std::max)(labelled(L("Keep"), 100.0f), labelled(L("Remove"), 100.0f));
+	const float saveW = labelled(L("Save"), 100.0f);
+	const float lastW = item.source == ReplayLibrary::Source_Bot ? 8 + markW : item.source == ReplayLibrary::Source_Database ? 8 + saveW : 0.0f;
+	const float actionsW = (std::max)(330.0f, 6 + buttonH + 14 + watchW + lastW + 12);
+	// the day and time, and the score and length under them, fit by their own text
+	const float dateW = (std::max)(150.0f, ImGui::CalcTextSize("88 Mmm 8888").x + 24.0f);
 	// The matchup takes what is left, up to a comfortable width, with the stage (and VS) in its
 	// middle: as big as the row lets it be, the music under it (the website's replay rows).
 	const float matchW = (std::min)(width - actionsW - dateW - 40, 1150.0f);
@@ -3179,28 +3278,31 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 		const bool right = k == 1;
 		const float sx = x0 + k * (sideW + midW);
 		const float iconX = right ? sx + sideW - icon : sx;
+		const float iconY = p.y + (h - icon) * 0.5f;
 		// The sprites face each other: the art faces left, so the left one is mirrored.
 		// in the colour they played (database replays: the replay header's colour slot), as the website
 		if (item.colour[side] >= 0 && item.colour[side] < ColourSlotArt::kSlotCount)
-			ColourSlotArt::Draw(draw, item.character[side], item.colour[side], ImVec2(iconX, p.y + 4), ImVec2(iconX + icon, p.y + 4 + icon), !right);
+			ColourSlotArt::Draw(draw, item.character[side], item.colour[side], ImVec2(iconX, iconY), ImVec2(iconX + icon, iconY + icon), !right);
 		else
-			CharacterIcon::Draw(draw, item.character[side], ImVec2(iconX, p.y + 4), ImVec2(iconX + icon, p.y + 4 + icon), !right);
+			CharacterIcon::Draw(draw, item.character[side], ImVec2(iconX, iconY), ImVec2(iconX + icon, iconY + icon), !right);
 
 		const bool offline = item.name[side].empty();   // an offline match has no player names or levels
 		const std::string name = offline ? L("Offline player") : ReplayStatsView::FullPlayerName(item.name[side], item.steam[side]);
 		if (!offline && item.steam[side])
 			SteamUserMenu::AttachWhen(hovered && ImGui::IsMouseHoveringRect(ImVec2(sx, p.y), ImVec2(sx + sideW, p.y + h)),
 				item.steam[side], name, item.character[side]);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.25f);
-		const ImVec2 nameSize = ImGui::CalcTextSize(name.c_str());
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.25f);
+		// cut to its side (a big Mod GUI scale), never under the stage picture
+		const std::string shownName = FitText(name, sideW - icon - 28);
+		const ImVec2 nameSize = ImGui::CalcTextSize(shownName.c_str());
 		const float nameH = ImGui::GetFontSize();
 		const float textTop = p.y + (h - nameH - line - 6) * 0.5f;
 		const float nameX = right ? iconX - 14 - nameSize.x : iconX + icon + 14;
-		draw->AddText(ImVec2(nameX, textTop), Col(kText), name.c_str());
+		draw->AddText(ImVec2(nameX, textTop), Col(kText), shownName.c_str());
 		ImGui::PopFont();
 
 		// Under the name: character, level, and the winner's tag.
-		// The rank as the game names it (LV1-35, then Leader, Hero, Kisshin, Hades, Ruler), in
+		// The rank as the game names it (LV1-35, then Leader, Hero, Kishin, Hades, Ruler), in
 		// its colour.
 		const std::string charText = CharName(item.character[side]);
 		// A replay keeps no level for a player still at LV1 on that character (never ranked up
@@ -3217,6 +3319,12 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 		subSize.x += styW;
 		const std::string tag = L("WIN");
 		const ImVec2 tagSize = ImGui::CalcTextSize(tag.c_str());
+		// too long for its side (a big Mod GUI scale or a long translation): one plain line, cut
+		const float subAvail = sideW - icon - 28 - (won ? tagSize.x + 24 : 0.0f);
+		const bool subCut = subSize.x > subAvail;
+		const std::string subShown = subCut ? FitText(sub, subAvail) : std::string();
+		if (subCut)
+			subSize = ImGui::CalcTextSize(subShown.c_str());
 		const float subY = textTop + nameH + 6;
 		float subX = right ? iconX - 14 - subSize.x : iconX + icon + 14;
 		if (won && !right)
@@ -3233,11 +3341,14 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 			subX -= tagSize.x + 24;
 		}
 		const std::string lead = charText + (rankText.empty() ? "" : "  -  ");
-		draw->AddText(ImVec2(subX, subY), Col(kTextSoft), lead.c_str());
-		if (!rankText.empty())
+		if (subCut)
+			draw->AddText(ImVec2(subX, subY), Col(kTextSoft), subShown.c_str());
+		else
+			draw->AddText(ImVec2(subX, subY), Col(kTextSoft), lead.c_str());
+		if (!subCut && !rankText.empty())
 			draw->AddText(ImVec2(subX + ImGui::CalcTextSize(lead.c_str()).x, subY),
 				ImGui::GetColorU32(GetVisibleRankColor((uint32_t)level, false)), rankText.c_str());
-		if (!styTag.empty())
+		if (!subCut && !styTag.empty())
 		{
 			const float tx = subX + subSize.x - styW + 10;
 			const ImVec2 ts = ImGui::CalcTextSize(styTag.c_str());
@@ -3332,7 +3443,6 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 	}
 
 	// Actions: favourite, watch, and for a database replay, save.
-	const float buttonH = ImGui::GetFrameHeight() * 1.15f;
 	ImGui::SetCursorScreenPos(ImVec2(p.x + width - actionsW + 6, p.y + (h - buttonH) * 0.5f));
 	{
 		const bool favorite = ReplayLibrary::IsFavorite(item);
@@ -3362,7 +3472,7 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 	const bool canWatch = m_canWatch && !m_pickMode && !item.fileMissing;
 	if (!canWatch)
 		ImGui::BeginDisabled();
-	const bool watch = SizedIconButton("##watch", LabUi::Icon_Play, L("Watch").c_str(), ImVec2(128, buttonH), true);
+	const bool watch = SizedIconButton("##watch", LabUi::Icon_Play, L("Watch").c_str(), ImVec2(watchW, buttonH), true);
 	if (!canWatch)
 	{
 		ImGui::EndDisabled();
@@ -3391,14 +3501,14 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 		ImGui::SameLine(0, 8);
 		if (removing)
 		{
-			if (SizedIconButton("##keep", LabUi::Icon_Reset, L("Keep").c_str(), ImVec2(100, buttonH), true))
+			if (SizedIconButton("##keep", LabUi::Icon_Reset, L("Keep").c_str(), ImVec2(markW, buttonH), true))
 				m_removeIds.erase(item.fileName);
 			if (ImGui::IsItemHovered())
 				ImGui::SetTooltip("%s", L("Keep it in what the bot learned from").c_str());
 		}
 		else
 		{
-			if (SizedIconButton("##remove", LabUi::Icon_Trash, L("Remove").c_str(), ImVec2(100, buttonH), false))
+			if (SizedIconButton("##remove", LabUi::Icon_Trash, L("Remove").c_str(), ImVec2(markW, buttonH), false))
 				m_removeIds.insert(item.fileName);
 			if (ImGui::IsItemHovered())
 				ImGui::SetTooltip("%s", L("Take this replay out of what the bot learned from (nothing changes until you save)").c_str());
@@ -3406,7 +3516,7 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 		if (removing)
 		{
 			// The row greyed out with a clear tag, so several can be marked before saving.
-			draw->AddRectFilled(p, ImVec2(p.x + width - 340, p.y + h), Col(kWindowBg, 0.62f), 10.0f);
+			draw->AddRectFilled(p, ImVec2(p.x + width - actionsW - 10, p.y + h), Col(kWindowBg, 0.62f), 10.0f);
 			// the tag where "VS" is, in the middle of the matchup
 			const std::string tag = L("Will be removed");
 			const ImVec2 ts = ImGui::CalcTextSize(tag.c_str());
@@ -3417,13 +3527,13 @@ void ReplayBrowserWindow::DrawRow(const ReplayLibrary::Item& item, bool flipped,
 			draw->AddRect(ImVec2(tp.x - 12, tp.y - 6), ImVec2(tp.x + ts.x + 12, tp.y + ts.y + 6), Col(kBad, 0.6f), 8.0f);
 			draw->AddText(tp, Col(kBad), tag.c_str());
 		}
-		if (item.fileMissing && ImGui::IsMouseHoveringRect(p, ImVec2(p.x + width - 340, p.y + h)))
+		if (item.fileMissing && ImGui::IsMouseHoveringRect(p, ImVec2(p.x + width - actionsW - 10, p.y + h)))
 			ImGui::SetTooltip("%s", L("This replay's file is no longer on this PC, so only its characters and result are known.").c_str());
 	}
 	else if (item.source == ReplayLibrary::Source_Database)
 	{
 		ImGui::SameLine(0, 8);
-		if (SizedIconButton("##save", LabUi::Icon_Download, L("Save").c_str(), ImVec2(100, buttonH), false))
+		if (SizedIconButton("##save", LabUi::Icon_Download, L("Save").c_str(), ImVec2(saveW, buttonH), false))
 			ReplayLibrary::SaveToArchive(item);
 		if (ImGui::IsItemHovered())
 			ImGui::SetTooltip("%s", L("Keep a copy in your archive").c_str());

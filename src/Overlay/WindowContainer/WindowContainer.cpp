@@ -26,6 +26,7 @@
 #include "Overlay/Window/ListeningPartyWindow.h"
 #include "Overlay/Window/BgmReplacementWindow.h"
 #include "Overlay/Window/WinePopupWindow.h"
+#include "Overlay/Window/BugReportWindow.h"
 #include "Overlay/Window/UnlimitedPlaybackWindow.h"
 #include "Overlay/Window/NetworkSquareColorWindow.h"
 #include "Overlay/Window/Ranked/RankedListFilterWindow.h"
@@ -109,6 +110,9 @@ WindowContainer::WindowContainer()
 
         AddWindow(WindowType_WinePopup,
                 new WinePopupWindow("Wine Popup", true, *this, ImGuiWindowFlags_NoTitleBar));
+
+        AddWindow(WindowType_BugReport,
+                new BugReportWindow("Bug Report", true, *this, ImGuiWindowFlags_NoTitleBar));
 
         AddWindow(WindowType_PaletteSharePopup,
                 new PaletteSharePopupWindow("Palette Share Popup", true, *this, ImGuiWindowFlags_NoTitleBar));

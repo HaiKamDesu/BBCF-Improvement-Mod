@@ -5,6 +5,12 @@
 //   - Never walk the device tree on the game thread. EnumDevices has measured 100 ms on a
 //     machine with many virtual devices (InputDevices.h); it runs on a worker here, and the
 //     game thread only ever polls devices that are already open.
+//   - Never let the game thread wait for that walk either. DirectInput serialises its
+//     device-list work on a process-wide lock: while EnumDevices runs, Acquire, opening a
+//     device and reads on a device that has started failing all wait for it. A pad with one
+//     dead interface (GP2040-CE in PS4 mode, 2026-12-25) froze the game ~75 ms on every
+//     re-check, every 4.1 s. Those calls only happen on the game thread when m_diGate is
+//     free (see PollDirectInput); reads of working pads never take that lock and never wait.
 //   - XInput is polled by the user index the pad is actually on (the game polls its slot
 //     number instead, which kills a lone pad on index 1).
 //   - All four XInput indices, any number of DirectInput devices. Nothing is capped at two.
@@ -733,6 +739,9 @@ namespace LocalInput
 				std::vector<DIFound> found;
 				std::string xinputList;
 				EnumContext ctx{ dinput, &found, &known, &m_loggedSkips, &xinputList };
+				// Held for every DirectInput call below that takes DirectInput's device-list
+				// lock, so the game thread can see the walk is running and stay clear of it.
+				std::unique_lock<std::mutex> gate(m_diGate);
 				const DWORD start = GetTickCount();
 				const HRESULT enumResult = dinput->EnumDevices(DI8DEVCLASS_GAMECTRL, EnumDevice, &ctx, DIEDFL_ATTACHEDONLY);
 				const DWORD took = GetTickCount() - start;
@@ -787,6 +796,7 @@ namespace LocalInput
 						LOG(1, "[LocalInput] DirectInput: SetCooperativeLevel failed for '%s' (hr 0x%08lX)\n",
 							f.name.c_str(), static_cast<unsigned long>(coopResult));
 				}
+				gate.unlock();
 
 				std::lock_guard<std::mutex> lock(m_handoffMutex);
 				for (DIFound& old : m_pendingFound)
@@ -807,6 +817,11 @@ namespace LocalInput
 
 			void AdoptWorkerResults()
 			{
+				// Adopting acquires, queries and releases devices. While the worker is in a
+				// DirectInput walk those calls would wait for it; adopt next frame instead.
+				std::unique_lock<std::mutex> gate(m_diGate, std::try_to_lock);
+				if (!gate.owns_lock())
+					return;
 				std::lock_guard<std::mutex> lock(m_handoffMutex);
 				if (m_pendingGeneration == m_adoptedGeneration)
 					return;
@@ -881,14 +896,22 @@ namespace LocalInput
 			void PollDirectInput(std::vector<DeviceSnapshot>& out)
 			{
 				const DWORD now = GetTickCount();
+				// Taken (without waiting) only before a call that can wait on DirectInput's
+				// device-list lock; held for the rest of this poll once taken.
+				std::unique_lock<std::mutex> gate(m_diGate, std::defer_lock);
+				const auto gateFree = [&gate] { return gate.owns_lock() || gate.try_lock(); };
 				for (DIPad& pad : m_diPads)
 				{
-					if (pad.device)
+					// A failing device is re-read only while no walk is running: on that path
+					// DirectInput waits for the walk (a frame of 75 ms on yori's PC, 2026-12-25).
+					// It has no input to lose meanwhile, and the worker's walk is what confirms
+					// whether it was unplugged.
+					if (pad.device && (!pad.failingSince || gateFree()))
 					{
 						HRESULT hr = pad.device->Poll();
 						if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED)
 						{
-							if (now - pad.lastAcquireTry >= 250)
+							if (now - pad.lastAcquireTry >= 250 && gateFree())
 							{
 								pad.lastAcquireTry = now;
 								if (SUCCEEDED(pad.device->Acquire()))
@@ -1255,6 +1278,9 @@ namespace LocalInput
 			std::set<std::string> m_loggedSkips;          // worker only
 			ULONGLONG m_lastDeviceMessageMs = 0;          // window thread only
 			std::mutex m_handoffMutex;
+			// Held by the worker while it calls into DirectInput's device list; the game thread
+			// only try_locks it (never waits) before calls that would wait on that list.
+			std::mutex m_diGate;
 			std::vector<DIFound> m_pendingFound;
 			uint64_t m_pendingGeneration = 0;
 			uint64_t m_adoptedGeneration = 0;

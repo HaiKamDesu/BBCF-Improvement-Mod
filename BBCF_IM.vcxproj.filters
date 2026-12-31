@@ -109,6 +109,15 @@
     <ClCompile Include="src\Core\logger.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="src\Core\BugReport.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Core\BugReportInfo.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Core\BugReportPack.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="src\Core\crashdump.cpp">
       <Filter>src</Filter>
     </ClCompile>
@@ -160,6 +169,9 @@
     <ClCompile Include="src\Core\InputDevices.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="src\Core\IniDuplicateRepair.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="src\Core\Settings.cpp">
       <Filter>src</Filter>
     </ClCompile>
@@ -186,6 +198,7 @@
     <ClCompile Include="src\Overlay\Branding.cpp" />
     <ClCompile Include="src\Overlay\SteamAvatars.cpp" />
     <ClCompile Include="src\Overlay\BrandingLayout.cpp" />
+    <ClCompile Include="src\Overlay\OverlayProfile.cpp" />
     <ClCompile Include="src\Overlay\WindowManager.cpp" />
     <ClCompile Include="src\Overlay\Window\DebugWindow.cpp" />
     <ClCompile Include="src\Overlay\Window\DummyActionsPanel.cpp" />
@@ -210,6 +223,7 @@
     <ClCompile Include="src\Overlay\Window\SettingsIniWindow.cpp" />
     <ClCompile Include="src\Overlay\Window\InterfaceSettingsPage.cpp" />
     <ClCompile Include="src\Overlay\Window\DisplayConfirm.cpp" />
+    <ClCompile Include="src\Overlay\Window\PartyLeavePrompt.cpp" />
     <ClCompile Include="src\Overlay\Window\ProfileRollbackPrompt.cpp" />
     <ClCompile Include="src\Overlay\Window\ProfileRestorePanel.cpp" />
     <ClCompile Include="src\Input\WindowsInputBackend.cpp" />
@@ -271,6 +285,7 @@
     <ClCompile Include="src\Overlay\Window\HitboxOverlay.cpp" />
     <ClCompile Include="src\Network\RoomManager.cpp" />
     <ClCompile Include="src\Network\TestLink.cpp" />
+    <ClCompile Include="src\Network\NetSyncPump.cpp" />
     <ClCompile Include="src\Overlay\TestUi.cpp" />
     <ClCompile Include="src\Overlay\Window\HatEditor\HatAuto.cpp" />
     <ClCompile Include="src\Overlay\Window\HatEditor\HatEditorWindow.cpp" />
@@ -292,6 +307,7 @@
     <ClCompile Include="src\Core\SaveDataSafety.cpp" />
     <ClCompile Include="src\Core\ModCleanup.cpp" />
     <ClCompile Include="src\Core\ModUninstall.cpp" />
+    <ClCompile Include="src\Core\FileImport.cpp" />
     <ClCompile Include="src\Overlay\Window\MaintenanceDialogs.cpp" />
     <ClCompile Include="src\Overlay\Window\ConnectionIcons.cpp" />
     <ClCompile Include="src\Network\LobbyLinkManager.cpp" />
@@ -302,6 +318,7 @@
     <ClCompile Include="src\Game\ReplayAi\TickProfiler.cpp" />
     <ClCompile Include="src\Game\ReplayAi\ReplayDb.cpp" />
     <ClCompile Include="src\Game\ReplayAi\HttpFetch.cpp" />
+    <ClCompile Include="src\Overlay\Window\BugReportWindow.cpp" />
     <ClCompile Include="src\Game\ReplayAi\ConnectionTest.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotRecorder.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotBuilder.cpp" />
@@ -309,6 +326,7 @@
     <ClCompile Include="src\Game\ReplayAi\BotRuntime.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotNotes.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotPackage.cpp" />
+    <ClCompile Include="src\Game\ReplayAi\BotPackageFormat.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotEval.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotFarm.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotNet.cpp" />
@@ -320,6 +338,8 @@
     <ClCompile Include="src\Game\ReplayAi\ReplayBrowser.cpp" />
     <ClCompile Include="src\Overlay\Window\ReplayAiPanel.cpp" />
     <ClCompile Include="src\Overlay\Window\ReplayAiScorecard.cpp" />
+    <ClCompile Include="src\Overlay\Window\ReplayAiBotCard.cpp" />
+    <ClCompile Include="src\Overlay\OffscreenImage.cpp" />
     <ClCompile Include="src\Game\ReplayAi\ReplayStats.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotList.cpp" />
     <ClCompile Include="src\Game\ReplayAi\BotPipeline.cpp" />
@@ -350,6 +370,7 @@
     <ClCompile Include="src\Audio\JukeboxLibrary.cpp" />
     <ClCompile Include="src\Audio\JukeboxPlayer.cpp" />
     <ClCompile Include="src\Audio\AudioDeviceLossFix.cpp" />
+    <ClCompile Include="src\Audio\GameMute.cpp" />
     <ClCompile Include="src\Audio\AudioTimingDiag.cpp" />
     <ClCompile Include="src\Audio\MusicShare.cpp" />
     <ClCompile Include="src\Audio\AdpcmCodec.cpp" />
@@ -359,8 +380,10 @@
     <ClCompile Include="src\Overlay\Window\RoomWindow.cpp" />
     <ClCompile Include="src\Overlay\NotificationBar\NotificationBar.cpp" />
     <ClCompile Include="src\Web\url_downloader.cpp" />
+    <ClCompile Include="src\Web\UploadQueue.cpp" />
     <ClCompile Include="src\Palette\impl_templates.cpp" />
     <ClCompile Include="src\SteamApiWrapper\steamApiWrappers.cpp" />
+    <ClCompile Include="src\SteamApiWrapper\SteamFree.cpp" />
     <ClCompile Include="src\Overlay\Widget\StageSelectWidget.cpp" />
     <ClCompile Include="src\Overlay\Widget\LobbyAvatarMaker.cpp" />
     <ClCompile Include="src\Overlay\Widget\GameModeSelectWidget.cpp" />
@@ -554,6 +577,9 @@
     <ClInclude Include="src\Core\InputDevices.h">
       <Filter>include</Filter>
     </ClInclude>
+    <ClInclude Include="src\Core\IniDuplicateRepair.h">
+      <Filter>include</Filter>
+    </ClInclude>
     <ClInclude Include="src\Core\Settings.h">
       <Filter>include</Filter>
     </ClInclude>
@@ -578,6 +604,7 @@
     <ClInclude Include="src\Hooks\hooks_customGameModes.h" />
     <ClInclude Include="src\Game\characters.h" />
     <ClInclude Include="src\Hooks\hooks_palette.h" />
+    <ClInclude Include="src\Overlay\OverlayProfile.h" />
     <ClInclude Include="src\Overlay\WindowManager.h" />
     <ClInclude Include="src\Overlay\fonts.h" />
     <ClInclude Include="src\Overlay\imgui_utils.h" />
@@ -603,6 +630,7 @@
     <ClInclude Include="src\Overlay\Window\SettingsIniWindow.h" />
     <ClInclude Include="src\Overlay\Window\InterfaceSettingsPage.h" />
     <ClInclude Include="src\Overlay\Window\DisplayConfirm.h" />
+    <ClInclude Include="src\Overlay\Window\PartyLeavePrompt.h" />
     <ClInclude Include="src\Overlay\Window\ProfileRollbackPrompt.h" />
     <ClInclude Include="src\Overlay\Window\ProfileRestorePanel.h" />
     <ClInclude Include="src\Input\DeviceModels.h" />
@@ -668,6 +696,7 @@
     <ClInclude Include="src\Game\Room\Room.h" />
     <ClInclude Include="src\Network\RoomManager.h" />
     <ClInclude Include="src\Network\TestLink.h" />
+    <ClInclude Include="src\Network\NetSyncPump.h" />
     <ClInclude Include="src\Overlay\TestUi.h" />
     <ClInclude Include="src\Overlay\Window\HatEditor\HatAuto.h" />
     <ClInclude Include="src\Overlay\Window\HatEditor\HatEditorWindow.h" />
@@ -687,6 +716,8 @@
     <ClInclude Include="src\Core\SaveDataSafety.h" />
     <ClInclude Include="src\Core\ModCleanup.h" />
     <ClInclude Include="src\Core\ModUninstall.h" />
+    <ClInclude Include="src\Core\FileImport.h" />
+    <ClInclude Include="src\Core\FileAssociations.h" />
     <ClInclude Include="src\Overlay\Window\MaintenanceDialogs.h" />
     <ClInclude Include="src\Overlay\Window\ConnectionIcons.h" />
     <ClInclude Include="src\Network\LobbyLinkManager.h" />
@@ -703,6 +734,7 @@
     <ClInclude Include="src\Game\ReplayAi\BotNotes.h" />
     <ClInclude Include="src\Game\ReplayAi\BotTiming.h" />
     <ClInclude Include="src\Game\ReplayAi\BotPackage.h" />
+    <ClInclude Include="src\Game\ReplayAi\BotPackageFormat.h" />
     <ClInclude Include="src\Game\ReplayAi\BotEval.h" />
     <ClInclude Include="src\Game\ReplayAi\BotFarm.h" />
     <ClInclude Include="src\Game\ReplayAi\BotNet.h" />
@@ -717,6 +749,7 @@
     <ClInclude Include="src\Game\ReplayAi\BotCharRules.h" />
     <ClInclude Include="src\Overlay\Window\ReplayAiPanel.h" />
     <ClInclude Include="src\Overlay\Window\ReplayAiScorecard.h" />
+    <ClInclude Include="src\Overlay\OffscreenImage.h" />
     <ClInclude Include="src\Game\ReplayAi\ReplayStats.h" />
     <ClInclude Include="src\Overlay\Window\ReplayStatsView.h" />
     <ClInclude Include="src\Overlay\Window\DbTheme.h" />
@@ -746,6 +779,7 @@
     <ClInclude Include="src\Audio\JukeboxLibrary.h" />
     <ClInclude Include="src\Audio\JukeboxPlayer.h" />
     <ClInclude Include="src\Audio\AudioDeviceLossFix.h" />
+    <ClInclude Include="src\Audio\GameMute.h" />
     <ClInclude Include="src\Audio\AudioTimingDiag.h" />
     <ClInclude Include="src\Audio\MusicShare.h" />
     <ClInclude Include="src\Audio\AdpcmCodec.h" />
@@ -755,7 +789,10 @@
     <ClInclude Include="src\Overlay\Window\RoomWindow.h" />
     <ClInclude Include="src\Overlay\NotificationBar\NotificationBar.h" />
     <ClInclude Include="src\Web\url_downloader.h" />
+    <ClInclude Include="src\Web\UploadQueue.h" />
     <ClInclude Include="src\SteamApiWrapper\steamApiWrappers.h" />
+    <ClInclude Include="src\SteamApiWrapper\SteamFree.h" />
+    <ClInclude Include="src\SteamApiWrapper\SteamFreeFakes.autogen.h" />
     <ClInclude Include="src\Overlay\Widget\StageSelectWidget.h" />
     <ClInclude Include="src\Overlay\Widget\LobbyAvatarMaker.h" />
     <ClInclude Include="src\Overlay\Widget\GameModeSelectWidget.h" />
@@ -774,6 +811,7 @@
     <ClInclude Include="src\Game\Playbacks\PlaybackManager.h" />
     <ClInclude Include="src\Game\Playbacks\UnlimitedPlaybackManager.h" />
     <ClInclude Include="src\Game\Playbacks\DummyActionManager.h" />
+    <ClInclude Include="src\Game\Playbacks\ActionDelay.h" />
     <ClInclude Include="src\Game\EntityData.h" />
     <ClInclude Include="src\Overlay\Window\ScrWindow.h" />
     <ClInclude Include="src\Overlay\Window\TasWindow.h" />

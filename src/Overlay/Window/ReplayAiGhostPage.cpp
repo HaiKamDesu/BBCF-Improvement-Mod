@@ -133,7 +133,7 @@ namespace
 			return;
 		}
 		const std::string initials = CharName(c).substr(0, 2);
-		ImGui::PushFont(nullptr, bh * 0.3f);
+		LabUi::PushFontPx(bh * 0.3f);
 		const ImVec2 ts = ImGui::CalcTextSize(initials.c_str());
 		draw->AddText(ImVec2(min.x + (bw - ts.x) * 0.5f, min.y + (bh - ts.y) * 0.5f), Col(Pal().textFaint), initials.c_str());
 		ImGui::PopFont();
@@ -163,7 +163,7 @@ namespace
 		const float textW = ImGui::CalcTextSize(label.c_str(), nullptr, true).x;
 		const bool shrink = size.x > 0 && textW > room && room > 0;
 		if (shrink)
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * (std::max)(0.6f, room / textW));
+			LabUi::PushFontPx(ImGui::GetFontSize() * (std::max)(0.6f, room / textW));
 		const bool clicked = ImGui::Button(label.c_str(), size);
 		if (shrink)
 			ImGui::PopFont();
@@ -207,7 +207,7 @@ namespace
 		LabUi::DrawIcon(draw, icon, ImVec2(p.x + side * 0.5f, p.y + side * 0.5f), side * 0.6f, Col(tint));
 		ImGui::Dummy(ImVec2(side, side));
 		ImGui::SameLine(0, 10.0f * em);
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.15f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.15f);
 		ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (side - ImGui::GetFontSize()) * 0.5f);
 		ImGui::TextUnformatted(title.c_str());
 		ImGui::PopFont();
@@ -223,7 +223,7 @@ namespace
 	// A tile's corner tag ("Trained", "Loaded").
 	void Tag(ImDrawList* draw, ImVec2 at, const std::string& text, const ImVec4& c)
 	{
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.78f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.78f);
 		const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
 		draw->AddRectFilled(at, ImVec2(at.x + ts.x + 14, at.y + ts.y + 6), Col(c, 0.2f), 99.0f);
 		draw->AddRect(at, ImVec2(at.x + ts.x + 14, at.y + ts.y + 6), Col(c, 0.6f), 99.0f);
@@ -483,7 +483,7 @@ namespace
 		draw->AddRectFilled(a, b, Col(colour, 0.18f), size * 0.08f);
 		draw->AddRect(a, b, Col(colour), size * 0.08f, 0, (std::max)(1.5f, size * 0.035f));
 		draw->AddCircleFilled(ImVec2(c.x, a.y + h * 0.14f), size * 0.045f, Col(colour));
-		ImGui::PushFont(nullptr, size * 0.26f);
+		LabUi::PushFontPx(size * 0.26f);
 		const char* label = "4GB";
 		const ImVec2 ts = ImGui::CalcTextSize(label);
 		draw->AddText(ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.35f), Col(colour), label);
@@ -526,7 +526,7 @@ void ReplayAiWindow::DrawMemoryGate()
 		ChipGlyph(draw, ImVec2(p.x + inner * 0.5f, p.y + glyph * 0.5f), glyph, possible ? Pal().accent : Pal().bad);
 		ImGui::Dummy(ImVec2(inner, glyph + em * 0.6f));
 		const std::string title = possible ? L("Ghost Bots need 4 GB mode") : L("Ghost Bots need 64-bit Windows");
-		ImGui::PushFont(nullptr, em * 1.55f);
+		LabUi::PushFontPx(em * 1.55f);
 		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (inner - ImGui::CalcTextSize(title.c_str()).x) * 0.5f);
 		ImGui::TextUnformatted(title.c_str());
 		ImGui::PopFont();
@@ -647,7 +647,7 @@ void ReplayAiWindow::DrawMemoryNotice()
 			const ImVec2 p = ImGui::GetCursorScreenPos();
 			const float r = em * 0.75f;
 			draw->AddCircleFilled(ImVec2(p.x + r, p.y + r), r, Col(Pal().gold));
-			ImGui::PushFont(nullptr, em * 1.1f);
+			LabUi::PushFontPx(em * 1.1f);
 			const ImVec2 ts = ImGui::CalcTextSize("!");
 			draw->AddText(ImVec2(p.x + r - ts.x * 0.5f, p.y + r - ts.y * 0.5f), IM_COL32(20, 20, 20, 255), "!");
 			ImGui::PopFont();
@@ -784,11 +784,14 @@ void ReplayAiWindow::DrawGhostHeader()
 		LabUi::DrawIcon(ImGui::GetWindowDrawList(), LabUi::Icon_Bot, ImVec2(p.x + mark * 0.5f, p.y + mark * 0.5f), mark * 0.85f, Col(Pal().accent));
 		ImGui::Dummy(ImVec2(mark, mark));
 		ImGui::SameLine(0, 8.0f * LabUi::Em());
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.5f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.5f);
 		ImGui::TextUnformatted(L("Ghost Bots").c_str());
 		ImGui::PopFont();
 	}
+	const float subtitleY = ImGui::GetCursorPosY();
+	ImGui::PushTextWrapPos(0.0f);   // wraps when the window is narrow for it (a big Mod GUI scale)
 	ImGui::TextColored(Pal().textFaint, "%s", L("Bots that play like real players, learned from their replays. Fight one in training mode with the dummy on its character.").c_str());
+	ImGui::PopTextWrapPos();
 
 	// Right side of the title: New folder, Create a ghost bot.
 	{
@@ -798,7 +801,9 @@ void ReplayAiWindow::DrawGhostHeader()
 		const float bh = ImGui::GetFrameHeight() * 1.15f;
 		const ImVec2 keep = ImGui::GetCursorPos();
 		const float side = ImGui::GetFrameHeight();
-		ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - cw - fw - side - 20, keep.y - ImGui::GetFrameHeight() * 1.9f));
+		// on the title's row, measured from the subtitle's first line (it may have wrapped)
+		const float rowY = subtitleY + ImGui::GetTextLineHeightWithSpacing();
+		ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - cw - fw - side - 20, rowY - ImGui::GetFrameHeight() * 1.9f));
 		(void)bh;
 		if (MoreButton("##ghost_more", side))
 			ImGui::OpenPopup("##ghost_page_menu");
@@ -824,7 +829,7 @@ void ReplayAiWindow::DrawGhostHeader()
 			{
 				m_trainAskSteam = 0;
 				m_trainAskCharacter = -1;
-				m_trainGpu = BotTrainer::HasNvidiaCard();
+				m_trainGpu = BotTrainer::CardTrains();
 				m_trainAskForPipeline = true;   // install only; a build waiting on them carries on by itself
 				m_trainAskToolsOnly = true;
 				m_trainAskOpen = true;
@@ -855,7 +860,7 @@ void ReplayAiWindow::DrawGhostHeader()
 	std::vector<std::string> crumbs{ std::string() };
 	for (std::string p = m_currentFolder; !p.empty(); p = Parent(p))
 		crumbs.insert(crumbs.begin() + 1, p);
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.1f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.1f);
 	if (m_view == 1)
 		crumbs.clear();   // the list: every bot, no folders
 	if (m_view == 1)
@@ -948,7 +953,7 @@ void ReplayAiWindow::DrawCreateChooser()
 		{
 			ImGui::PushID(i);
 			const ImVec2 at = ImGui::GetCursorScreenPos();
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.9f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 0.9f);
 			const float textH = ImGui::CalcTextSize(ways[i].text.c_str(), nullptr, false, w - 24).y;
 			ImGui::PopFont();
 			const float h = Em() * 1.4f + textH + 22;
@@ -963,7 +968,7 @@ void ReplayAiWindow::DrawCreateChooser()
 			if (hovered)
 				draw->AddRect(at, ImVec2(at.x + w, at.y + h), Col(Pal().accent), 10.0f, 0, 1.5f);
 			draw->AddText(ImVec2(at.x + 12, at.y + 10), Col(ways[i].enabled ? Pal().text : Pal().textFaint), ways[i].title.c_str());
-			ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.9f);
+			LabUi::PushFontPx(ImGui::GetFontSize() * 0.9f);
 			draw->AddText(nullptr, 0.0f, ImVec2(at.x + 12, at.y + 14 + Em() / 0.9f * 1.0f), Col(Pal().textFaint), ways[i].text.c_str(), nullptr, w - 24);
 			ImGui::PopFont();
 			ImGui::PopID();
@@ -1033,7 +1038,7 @@ namespace
 		ImDrawList* draw = ImGui::GetWindowDrawList();
 		const float h = ImGui::GetFrameHeight() * 1.5f;
 		const std::string name = *value >= 0 ? CharName(*value) : anyLabel;
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 		const float capW = ImGui::CalcTextSize(caption.c_str()).x;
 		ImGui::PopFont();
 		const float w = h + 18 + (std::max)(capW, ImGui::CalcTextSize(name.c_str()).x) + 34;
@@ -1062,7 +1067,7 @@ namespace
 				draw->AddCircleFilled(ImVec2(c.x + r * cosf(k * 1.0472f), c.y + r * sinf(k * 1.0472f)), r * 0.28f, Col(Pal().textSoft));
 		}
 		const float tx = fz.x + 12;
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.8f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.8f);
 		draw->AddText(ImVec2(tx, at.y + h * 0.5f - ImGui::GetFontSize() - 1), Col(Pal().textFaint), caption.c_str());
 		ImGui::PopFont();
 		draw->AddText(ImVec2(tx, at.y + h * 0.5f + 1), Col(*value >= 0 ? Pal().text : Pal().textSoft), name.c_str());
@@ -1111,7 +1116,7 @@ namespace
 					for (int d = 0; d < 6; ++d)
 						pd->AddCircleFilled(ImVec2(c.x + r * cosf(d * 1.0472f), c.y + r * sinf(d * 1.0472f)), r * 0.28f, Col(Pal().textSoft));
 				}
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.78f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.78f);
 				const std::string label = Fit(k >= 0 ? CharName(k) : L("Any"), cw - 6);
 				const float lw = ImGui::CalcTextSize(label.c_str()).x;
 				pd->AddText(ImVec2(ca.x + (cw - lw) * 0.5f, ca.y + ch - Em() * 1.25f), Col(on || hov ? Pal().text : Pal().textSoft), label.c_str());
@@ -1248,7 +1253,7 @@ void ReplayAiWindow::DrawGhostList()
 		if (c.replays > 0) heads.push_back({ xReplays, c.replays, L("Replays"), 2, true });
 		heads.push_back({ xScore, c.score, L("Score"), 3, true });
 		if (c.made > 0) heads.push_back({ xMade, c.made, L("Made"), 4, true });
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.85f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.85f);
 		for (const H& hd : heads)
 		{
 			ImGui::SetCursorScreenPos(ImVec2(at.x + hd.x, at.y));
@@ -1363,7 +1368,7 @@ void ReplayAiWindow::DrawGhostList()
 			// the place in the order
 			if (ranked)
 			{
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * (r < 3 ? 1.25f : 1.0f));
+				LabUi::PushFontPx(ImGui::GetFontSize() * (r < 3 ? 1.25f : 1.0f));
 				const std::string place = std::to_string(r + 1);
 				const ImVec2 ts = ImGui::CalcTextSize(place.c_str());
 				draw->AddText(ImVec2(at.x + pad + (c.rank - ts.x) * 0.5f, at.y + (rh - ts.y) * 0.5f), Col(r < 3 ? Pal().gold : Pal().textFaint), place.c_str());
@@ -1393,7 +1398,7 @@ void ReplayAiWindow::DrawGhostList()
 			{
 				const float x = at.x + xInfo, iw = c.info - Em();
 				float y = at.y + rh * 0.5f - Em() * 1.55f;
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.1f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 1.1f);
 				draw->AddText(ImVec2(x, y), Col(Pal().text), Fit(title(b), iw).c_str());
 				y += ImGui::GetFontSize() + 3;
 				ImGui::PopFont();
@@ -1406,13 +1411,13 @@ void ReplayAiWindow::DrawGhostList()
 					const std::string tag = loaded ? (isSecond ? L("Your side") : L("Loaded")) : working ? L("In progress") : !b.finished ? L("Unfinished") : L("Outdated");
 					const ImVec4 tc = loaded ? Pal().good : working ? Pal().accentHover : Pal().gold;
 					Tag(draw, ImVec2(fx, y - 1), tag, tc);
-					ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.78f);
+					LabUi::PushFontPx(ImGui::GetFontSize() * 0.78f);
 					fx += ImGui::CalcTextSize(tag.c_str()).x + 22;
 					ImGui::PopFont();
 				}
 				const float g = Em() * 0.9f;
 				FolderGlyph(draw, ImVec2(fx, y + 1), ImVec2(fx + g * 1.2f, y + 1 + g), false);
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.88f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.88f);
 				draw->AddText(ImVec2(fx + g * 1.2f + 6, y), Col(Pal().textFaint), Fit(b.folderPath.empty() ? L("No folder") : b.folderPath, x + iw - fx - g * 1.2f - 6).c_str());
 				ImGui::PopFont();
 			}
@@ -1437,13 +1442,13 @@ void ReplayAiWindow::DrawGhostList()
 					draw->PopClipRect();
 				}
 				const float tx = fz.x + 10, bw = c.vs - fh - 10 - Em() * 1.2f;
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.35f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 1.35f);
 				const std::string num = Commas(n);
 				draw->AddText(ImVec2(tx, fa.y - 2), Col(n ? Pal().text : Pal().textFaint), num.c_str());
 				const float numW = ImGui::CalcTextSize(num.c_str()).x;
 				const float numH = ImGui::GetFontSize();
 				ImGui::PopFont();
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.82f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.82f);
 				const std::string side = m_listOpp >= 0 ? (b.replays ? FormatText(L("%d%% of its replays").c_str(), (int)(100.0 * n / b.replays + 0.5)) : std::string())
 					: who >= 0 ? L("vs") + " " + CharName(who) : L("no replays");
 				draw->AddText(ImVec2(tx + numW + 8, fa.y + numH - ImGui::GetFontSize() - 2), Col(Pal().textFaint), Fit(side, bw - numW - 8).c_str());
@@ -1457,11 +1462,11 @@ void ReplayAiWindow::DrawGhostList()
 			// replays it learned from
 			if (c.replays > 0)
 			{
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.2f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 1.2f);
 				const std::string num = Commas(b.replays);
 				draw->AddText(ImVec2(at.x + xReplays, at.y + rh * 0.5f - ImGui::GetFontSize() + 2), Col(Pal().text), num.c_str());
 				ImGui::PopFont();
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.82f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.82f);
 				draw->AddText(ImVec2(at.x + xReplays, at.y + rh * 0.5f + 4), Col(Pal().textFaint), L("replays").c_str());
 				ImGui::PopFont();
 			}
@@ -1469,7 +1474,7 @@ void ReplayAiWindow::DrawGhostList()
 			// the score, as on the tiles (click: the scorecard)
 			if (b.score >= 0 || (b.finished && !working))
 			{
-				ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.95f);
+				LabUi::PushFontPx(ImGui::GetFontSize() * 0.95f);
 				const float badgeH = ImGui::GetFrameHeight() * 0.95f;
 				ImGui::SetCursorScreenPos(ImVec2(at.x + xScore, at.y + (rh - badgeH) * 0.5f));
 				if (ReplayAiScorecard::Badge("##score", b.score, badgeH))
@@ -1704,7 +1709,7 @@ bool ReplayAiWindow::DrawFolderTile(const std::string& path, float w, float h)
 	}
 	draw->PopClipRect();
 	const float tx = at.x + 14, ty = at.y + h * 0.12f + art * 0.78f + Em() * 0.9f;
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.1f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.1f);
 	draw->AddText(ImVec2(tx, ty), Col(Pal().text), Fit(Leaf(path), w - 28).c_str());
 	ImGui::PopFont();
 	const std::string sub = count == 1 ? L("1 bot") : FormatText(L("%d bots").c_str(), count);
@@ -1920,7 +1925,7 @@ void ReplayAiWindow::DrawBotTile(int i, float w, float h)
 	// (an unfinished or working bot has no score yet: its tag says so, no "Not tested" beside it)
 	if (b.score >= 0 || (b.finished && !working))
 	{
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.95f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.95f);
 		const float badgeH = ImGui::GetFrameHeight() * 0.9f;
 		char badgeText[32];
 		if (b.score >= 0) _snprintf_s(badgeText, _TRUNCATE, "%.0f%%", b.score);
@@ -1941,7 +1946,7 @@ void ReplayAiWindow::DrawBotTile(int i, float w, float h)
 	const std::string whose = fromSearch ? CharName(b.character) + "  -  " + L("from a replay search") : b.name + "'s " + CharName(b.character);
 	const std::string title = b.title.empty() ? whose : b.title;
 	float ty = sz.y + 10;
-	ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.08f);
+	LabUi::PushFontPx(ImGui::GetFontSize() * 1.08f);
 	draw->AddText(ImVec2(at.x + 14, ty), Col(Pal().text), Fit(title, w - 28).c_str());
 	ty += ImGui::GetFontSize() + 4;
 	ImGui::PopFont();
@@ -2134,7 +2139,7 @@ namespace
 		char buf[96];
 		if (secondsPerReplay > 0)
 			sprintf_s(buf, "%d:%02d %s   %.2f s %s (%.0f %s)", e / 60, e % 60, L("elapsed").c_str(), secondsPerReplay,
-				L("per replay").c_str(), 60.0 / secondsPerReplay, L("a minute").c_str());
+				L("per replay").c_str(), 60.0 / secondsPerReplay, L("per minute").c_str());
 		else
 			sprintf_s(buf, "%d:%02d %s", e / 60, e % 60, L("elapsed").c_str());
 		return buf;
@@ -2248,7 +2253,7 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 	{
 		// The game is playing replays outside a bot's steps (a test started by hand): what it
 		// plays and how far it is.
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.15f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.15f);
 		ImGui::TextUnformatted((bs.request.playerName == "evaluation" ? L("Testing a bot") : L("Recording replays")).c_str());
 		ImGui::PopFont();
 		const std::string count = FormatText(L("%d of %d replays").c_str(), (std::min)(bs.recorded, bs.request.replayCount), bs.request.replayCount);
@@ -2305,10 +2310,10 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 		const std::string player = b ? b->name : !ps.playerName.empty() ? ps.playerName : bs.request.playerName != "evaluation" ? bs.request.playerName : std::string("?");
 		const std::string title = b && !b->title.empty() ? b->title : player + "'s " + CharName(character);
 		const char* doing = failed ? "Stopped" : !active ? "Ready" : ps.rescoreOnly ? "Scoring" : "Making";
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.9f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 0.9f);
 		ImGui::TextColored(failed ? Pal().bad : !active ? Pal().good : Pal().accentHover, "%s", L(doing).c_str());
 		ImGui::PopFont();
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.35f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.35f);
 		ImGui::TextUnformatted(title.c_str());
 		ImGui::PopFont();
 		std::string sub = CharName(character);
@@ -2423,7 +2428,7 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 	{
 		std::string head = active ? FormatText(L("About %s left").c_str(), Dur(totalLeft).c_str()) + "   " + FormatText(L("%s so far").c_str(), Dur(totalSoFar).c_str())
 			: ps.finished ? FormatText(L("Done in %s").c_str(), Dur(totalSoFar).c_str()) : L("It stopped before the end");
-		ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.1f);
+		LabUi::PushFontPx(ImGui::GetFontSize() * 1.1f);
 		ImGui::TextColored(failed ? Pal().bad : Pal().text, "%s", head.c_str());
 		ImGui::PopFont();
 		if (failed)
@@ -2434,6 +2439,10 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 			if (!why.empty())
 				why[0] = (char)toupper((unsigned char)why[0]);
 			ImGui::TextColored(Pal().text, "%s.", why.c_str());
+			// A graphics card failure: what it means in plain words, and the processor as the way
+			// out (the button below), so a card the tools cannot use is never a dead end.
+			if (BotTrainer::ClassifyCudaError(ps.error) != BotTrainer::Cuda_None)
+				ImGui::TextColored(Pal().gold, "%s", BotTrainer::CudaAdvice(BotTrainer::ClassifyCudaError(ps.error)).c_str());
 			ImGui::TextColored(Pal().textSoft, "%s", L("Everything done before this point is kept. \"Try again\" carries on from the step it stopped at.").c_str());
 			if (!m_retryError.empty() && m_retryErrorFor == ps.startedMs)
 				ImGui::TextColored(Pal().bad, "%s", (L("Could not try again:") + " " + m_retryError).c_str());
@@ -2497,7 +2506,9 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 			char pct[16];
 			sprintf_s(pct, "%d%%", (int)(alongFraction * 100));
 			Bar(alongFraction, Em() * 0.9f, Pal().accentHover, pct);
-			ImGui::TextColored(Pal().textSoft, "%s", (ts.message + "   (" + (ts.gpuBuild ? L("graphics card") : L("processor only")) + ")").c_str());
+			// after the card failed the trainer's startup check, its message already says "on the processor"
+			ImGui::TextColored(Pal().textSoft, "%s", (ts.message + (!ts.gpuFallback.empty() ? std::string()
+				: !ts.processorWhy.empty() ? std::string() : "   (" + (ts.gpuBuild ? L("graphics card") : L("processor only")) + ")")).c_str());
 			ImGui::Unindent(46 + r * 2);
 			ImGui::Dummy(ImVec2(0, 4));
 		}
@@ -2522,12 +2533,24 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 				if (bs.skipped)
 					detail += "   " + FormatText(L("%d could not be used").c_str(), bs.skipped);
 			}
-			if ((ps.step == BotPipeline::Step_TrainTest || ps.step == BotPipeline::Step_TrainFull) && ts.phase == BotTrainer::Phase_Training)
+			// (put on the processor, or fallen back to it: the trainer's own message already says "on the processor")
+			if ((ps.step == BotPipeline::Step_TrainTest || ps.step == BotPipeline::Step_TrainFull) && ts.phase == BotTrainer::Phase_Training &&
+				ts.processorWhy.empty() && ts.gpuFallback.empty())
 				detail += "   (" + (ts.gpuBuild ? L("graphics card") : L("processor only")) + ")";
 			if (!detail.empty())
 			{
 				ImGui::PushTextWrapPos(0);
 				ImGui::TextColored(ps.waitingForMenu || ps.needsTools ? Pal().gold : Pal().textSoft, "%s", detail.c_str());
+				ImGui::PopTextWrapPos();
+			}
+			// why a training with the graphics card build runs on the processor
+			if ((ps.step == BotPipeline::Step_TrainTest || ps.step == BotPipeline::Step_TrainFull) && ts.phase == BotTrainer::Phase_Training &&
+				(!ts.processorWhy.empty() || !ts.gpuFallback.empty()))
+			{
+				ImGui::PushTextWrapPos(0);
+				ImGui::TextColored(Pal().gold, "%s", (!ts.gpuFallback.empty()
+					? L("The graphics card did not work, so this training runs on the processor (slower): ") + ts.gpuFallback
+					: L("This training runs on the processor (slower): ") + ts.processorWhy).c_str());
 				ImGui::PopTextWrapPos();
 			}
 			// The download question is asked once per bot; dismissed or missed, the build
@@ -2538,7 +2561,7 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 				{
 					m_trainAskSteam = ps.steamId;
 					m_trainAskCharacter = ps.character;
-					m_trainGpu = BotTrainer::HasNvidiaCard();
+					m_trainGpu = BotTrainer::CardTrains();
 					m_trainAskForPipeline = true;
 					m_trainAskOpen = true;
 				}
@@ -2568,6 +2591,9 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 		{
 			if (failed && ps.error != L("stopped"))
 				buttons.push_back({ L("Try again"), Pal().accent, 2, nullptr });
+			if (failed && BotTrainer::ClassifyCudaError(ps.error) != BotTrainer::Cuda_None && !BotTrainer::UsesProcessor())
+				buttons.push_back({ L("Train on the processor instead"), grey, 6,
+					"Carries on from the step it stopped at, with this session's trainings on the processor: slower (two hours or more per bot), but it works on every PC." });
 			if (ps.finished && b)
 				buttons.push_back({ L("Scorecard"), grey, 3, nullptr });
 			if (ps.finished && b && !ps.rescoreOnly)
@@ -2597,6 +2623,9 @@ void ReplayAiWindow::DrawJobCard(bool floating)
 			{
 			case 0: BotPipeline::Cancel(); break;
 			case 1: m_jobHiddenFor = ps.startedMs; break;
+			case 6:
+				BotTrainer::SetUseProcessor(true);
+				// then the same as Try again
 			case 2:
 			{
 				// The card stays when it cannot start, with the reason on it: the reason went to
@@ -2999,10 +3028,10 @@ void ReplayAiWindow::DrawBotHealthCard(int bot)
 	const ImVec4 doingColour = rt.state == BotRuntime::State_Failed ? Pal().bad
 		: rt.state == BotRuntime::State_Playing ? Pal().accentHover
 		: rt.state == BotRuntime::State_Ready ? Pal().good : Pal().textFaint;
-	ImGui::PushFont(nullptr, em * 0.9f);
+	LabUi::PushFontPx(em * 0.9f);
 	ImGui::TextColored(doingColour, "%s", (bot == 1 ? L("Second bot") + "  -  " + L(doing) : L(doing)).c_str());
 	ImGui::PopFont();
-	ImGui::PushFont(nullptr, em * 1.3f);
+	LabUi::PushFontPx(em * 1.3f);
 	ImGui::TextUnformatted(title.c_str());
 	ImGui::PopFont();
 

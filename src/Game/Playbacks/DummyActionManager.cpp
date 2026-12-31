@@ -1,5 +1,7 @@
 #include "DummyActionManager.h"
 
+#include "Game/Playbacks/ActionDelay.h"
+
 #include "Core/Localization.h"
 #include "Core/utils.h"
 #include "Game/Scr/ScrStateNames.h"
@@ -307,16 +309,20 @@ void DummyActionManager::SetActionsEnabled(TriggerType trigger, const std::vecto
 	Save();
 }
 
-void DummyActionManager::SetActionsDelay(TriggerType trigger, const std::vector<size_t>& indices, int delayFrames)
+void DummyActionManager::SetActionsDelay(TriggerType trigger, const std::vector<size_t>& indices, bool overrideOn, int delayFrames)
 {
-	delayFrames = (std::max)(0, delayFrames);
+	delayFrames = ActionDelay::Clamp(delayFrames, CanFireEarly(trigger));
 	Trigger& slot = Get(trigger);
 	bool changed = false;
 	for (size_t index : indices)
 	{
-		if (index < slot.actions.size() && slot.actions[index].delayFrames != delayFrames)
+		if (index >= slot.actions.size()) { continue; }
+		Action& action = slot.actions[index];
+		if (action.delayOverride != overrideOn || (overrideOn && action.delayFrames != delayFrames))
 		{
-			slot.actions[index].delayFrames = delayFrames;
+			action.delayOverride = overrideOn;
+			// Turning the override off keeps the own value, so turning it on again restores it.
+			if (overrideOn) { action.delayFrames = delayFrames; }
 			changed = true;
 		}
 	}
@@ -440,6 +446,47 @@ bool DummyActionManager::IsActionRunnable(const Action& action)
 	return false;
 }
 
+bool DummyActionManager::CanFireEarly(TriggerType trigger)
+{
+	return trigger == UnlimitedPlaybackManager::Trigger_Gap
+		|| trigger == UnlimitedPlaybackManager::Trigger_ThrowTech
+		|| trigger == UnlimitedPlaybackManager::Trigger_Wakeup
+		|| trigger == UnlimitedPlaybackManager::Trigger_OnHitRecovery;
+}
+
+bool DummyActionManager::HeldForActionable(const Action& action)
+{
+	return action.source == Source_Animation;
+}
+
+int DummyActionManager::EffectiveDelay(TriggerType trigger, const Action& action) const
+{
+	return ActionDelay::Configured(UnlimitedPlaybackManager::Instance().GetTrigger(trigger).delayFrames,
+		action.delayOverride, action.delayFrames, CanFireEarly(trigger));
+}
+
+int DummyActionManager::EarliestTimingDelay(TriggerType trigger) const
+{
+	const Trigger& slot = Get(trigger);
+	// The same candidates Pick chooses from.
+	const bool single = slot.actions.size() == 1;
+	bool any = false;
+	int earliest = 0;
+	for (const Action& action : slot.actions)
+	{
+		if (!(single || action.enabled) || !IsActionRunnable(action)) { continue; }
+		const int timing = ActionDelay::ForTiming(EffectiveDelay(trigger, action), HeldForActionable(action));
+		earliest = any ? (std::min)(earliest, timing) : timing;
+		any = true;
+	}
+	if (!any)
+	{
+		return ActionDelay::Clamp(UnlimitedPlaybackManager::Instance().GetTrigger(trigger).delayFrames,
+			CanFireEarly(trigger));
+	}
+	return earliest;
+}
+
 bool DummyActionManager::IsRunnable(TriggerType trigger) const
 {
 	const Trigger& slot = Get(trigger);
@@ -497,16 +544,6 @@ const DummyActionManager::Action* DummyActionManager::Pick(TriggerType trigger)
 
 	std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
 	return &slot.actions[candidates[dist(rng)]];
-}
-
-std::string DummyActionManager::ActionSummary(const Action& action)
-{
-	std::string summary = ActionSourceSummary(action);
-	if (action.delayFrames > 0)
-	{
-		summary += "  " + FormatText(L("+%df").c_str(), action.delayFrames);
-	}
-	return summary;
 }
 
 std::string DummyActionManager::ActionSourceSummary(const Action& action)
@@ -604,7 +641,7 @@ std::string DummyActionManager::ActionName(const Action& action)
 std::string DummyActionManager::ActionDescription(const Action& action)
 {
 	std::string detail = L(SourceLabel(action.source));
-	const std::string summary = ActionSummary(action);
+	const std::string summary = ActionSourceSummary(action);
 	if (!summary.empty()) { detail += "  -  " + summary; }
 	return detail;
 }
@@ -622,7 +659,7 @@ std::string DummyActionManager::Summary(TriggerType trigger) const
 	if (slot.actions.size() == 1)
 	{
 		const std::string name = ActionName(slot.actions.front());
-		return name.empty() ? ActionSummary(slot.actions.front()) : name;
+		return name.empty() ? ActionSourceSummary(slot.actions.front()) : name;
 	}
 	return FormatText(L("%d actions").c_str(), static_cast<int>(slot.actions.size()));
 }
@@ -985,9 +1022,19 @@ bool DummyActionManager::WriteTo(const std::string& path, const TriggerTable& tr
 			fprintf(file, "\n[%d.%d]\n", static_cast<int>(trigger), static_cast<int>(i));
 			fprintf(file, "enabled=%d\n", action.enabled ? 1 : 0);
 			fprintf(file, "source=%d\n", static_cast<int>(action.source));
-			if (action.delayFrames > 0)
+			// The delay. "delayoverride"/"owndelay" are what this build reads; "actiondelay" is
+			// the older form - frames on top of the trigger's delay - written for an older
+			// build, which reads only that. ReadFrom ignores it when "delayoverride" is there.
+			const int legacyAdded = ActionDelay::LegacyAdded(config.delayFrames, action.delayOverride,
+				action.delayFrames, CanFireEarly(trigger), HeldForActionable(action));
+			if (action.delayOverride || action.delayFrames != 0)
 			{
-				fprintf(file, "actiondelay=%d\n", action.delayFrames);
+				fprintf(file, "delayoverride=%d\n", action.delayOverride ? 1 : 0);
+				fprintf(file, "owndelay=%d\n", action.delayFrames);
+			}
+			if (legacyAdded > 0)
+			{
+				fprintf(file, "actiondelay=%d\n", legacyAdded);
 			}
 			// Recordings write theirs below, always; any other action only once it is named.
 			if (action.source != Source_Recording && action.source != Source_CfSlot
@@ -1021,7 +1068,7 @@ bool DummyActionManager::WriteTo(const std::string& path, const TriggerTable& tr
 				// The same delay in the older per-move form too, which is the only delay an
 				// earlier build reads: going back to one keeps the timing. Read back here only
 				// when "actiondelay" is absent or 0, so the two always agree.
-				fprintf(file, "movedelays=%d\n", action.delayFrames);
+				fprintf(file, "movedelays=%d\n", legacyAdded);
 				fprintf(file, "naoto=%d\n", action.naotoEnSpecials ? 1 : 0);
 				if (!action.animationCharacter.empty())
 				{
@@ -1080,7 +1127,9 @@ void DummyActionManager::ResetInMemory()
 		config.delayFrames = 0;
 		config.cooldownFrames = 1;
 		config.autoMirror = true;
-		config.pendingFireFrame = -1;
+		config.pendingActionFrame = -1;
+		config.pendingActionIndex = -1;
+		config.pendingActionOwner = nullptr;
 	}
 	m_nonRepeatPools = {};
 	m_sequentialIndex = {};
@@ -1124,17 +1173,22 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 	Action action;
 	bool actionPending = false;
 	// "movedelays=" - the per-move delays of an animation action, from before every action
-	// had a delay of its own. Folded into delayFrames by commit().
+	// had a delay of its own. Folded into legacyAddedDelay by commit().
 	std::vector<int> legacyMoveDelays;
+	// Whether this action's section has "delayoverride", i.e. was written by a build that has
+	// overrides. Its "actiondelay" is then only the copy for older builds.
+	bool sawDelayOverride = false;
 
 	const auto commit = [&]() {
 		if (!actionPending) { return; }
 		actionPending = false;
+		if (sawDelayOverride) { action.legacyAddedDelay = 0; legacyMoveDelays.clear(); }
+		sawDelayOverride = false;
 		const std::vector<int> moveDelays = legacyMoveDelays;
 		legacyMoveDelays.clear();
-		if (action.source == Source_Animation && !moveDelays.empty() && action.delayFrames == 0)
+		if (action.source == Source_Animation && !moveDelays.empty() && action.legacyAddedDelay == 0)
 		{
-			action.delayFrames = (std::max)(0, moveDelays.front());
+			action.legacyAddedDelay = (std::max)(0, moveDelays.front());
 		}
 		if (currentTrigger < 0 || currentTrigger >= UnlimitedPlaybackManager::Trigger_Count
 			|| !action.IsSet())
@@ -1178,7 +1232,7 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 			{
 				Action one = action;
 				one.animationNames.assign(1, action.animationNames[m]);
-				one.delayFrames = m < moveDelays.size() ? (std::max)(0, moveDelays[m]) : 0;
+				one.legacyAddedDelay = m < moveDelays.size() ? (std::max)(0, moveDelays[m]) : 0;
 				Add(trigger, one);
 			}
 			action = Action{};
@@ -1316,7 +1370,9 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 		else if (key == "naoto")    { action.naotoEnSpecials = atoi(value.c_str()) != 0; }
 		else if (key == "character"){ action.animationCharacter = value; }
 		else if (key == "moves")    { action.animationNames = SplitList(value); }
-		else if (key == "actiondelay") { action.delayFrames = (std::max)(0, atoi(value.c_str())); }
+		else if (key == "actiondelay") { action.legacyAddedDelay = (std::max)(0, atoi(value.c_str())); }
+		else if (key == "delayoverride") { action.delayOverride = atoi(value.c_str()) != 0; sawDelayOverride = true; }
+		else if (key == "owndelay") { action.delayFrames = atoi(value.c_str()); }
 		else if (key == "movedelays")
 		{
 			legacyMoveDelays.clear();
@@ -1328,6 +1384,30 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 	}
 	commit();
 	fclose(file);
+
+	// Delays, now that every trigger's own delay is known (an old single-action file can name
+	// it after the action). An action from before overrides had its delay ADDED to the
+	// trigger's; it becomes an override with the same total, so it fires on the same frame.
+	// Everything else is clamped to what its trigger allows.
+	for (size_t i = 0; i < m_triggers.size(); ++i)
+	{
+		const TriggerType trigger = static_cast<TriggerType>(i);
+		const bool early = CanFireEarly(trigger);
+		const int triggerDelay = playback.GetTrigger(trigger).delayFrames;
+		for (Action& one : m_triggers[i].actions)
+		{
+			if (one.legacyAddedDelay > 0 && !one.delayOverride)
+			{
+				one.delayOverride = true;
+				one.delayFrames = ActionDelay::MigrateLegacy(triggerDelay, one.legacyAddedDelay, early,
+					HeldForActionable(one));
+				LOG(1, "[DummyActions] %s: an action's +%df on top of the trigger's %df is now its own delay of %df\n",
+					TriggerLabel(trigger), one.legacyAddedDelay, triggerDelay, one.delayFrames);
+			}
+			one.legacyAddedDelay = 0;
+			one.delayFrames = ActionDelay::Clamp(one.delayFrames, early);
+		}
+	}
 
 	m_loading = false;
 
@@ -1370,7 +1450,7 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 		{
 			LOG(1, "[DummyActions]     source=%d enabled=%d runnable=%d summary='%s'\n",
 				static_cast<int>(action.source), action.enabled ? 1 : 0,
-				IsActionRunnable(action) ? 1 : 0, ActionSummary(action).c_str());
+				IsActionRunnable(action) ? 1 : 0, ActionSourceSummary(action).c_str());
 		}
 	}
 	return true;

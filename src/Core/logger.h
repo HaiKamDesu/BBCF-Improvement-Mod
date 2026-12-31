@@ -7,9 +7,14 @@
 
 #define DEBUG_LOG_LEVEL 5 //0 = highest, 7 = lowest priority
 
+// Every LOG line is formatted, whether or not GenerateDebugLogs is on: with file logging on it
+// goes into DEBUG.txt, with it off into the in-memory capture (the "Report a bug" button sends
+// that, and a crash bundle's logs.txt is made from it). So a LOG argument runs for every player -
+// never put a call with side effects in one, and keep expensive diagnostics behind
+// IsLoggingEnabled() (which still means "DEBUG.txt is being written").
 #define LOG(_level, ...)                                                                                                  \
         {                                                                                                                 \
-                if (IsLoggingEnabled() && DEBUG_LOG_LEVEL >= _level)                                                      \
+                if (DEBUG_LOG_LEVEL >= _level)                                                                            \
                 {                                                                                                         \
                         logger_with_level(_level, __VA_ARGS__);                                                           \
                 }                                                                                                         \
@@ -19,7 +24,7 @@
 #define LOG_ASM(_level, ...)                                                                                              \
         {                                                                                                                 \
                 __asm { pushad }                                                                                          \
-                if (IsLoggingEnabled() && DEBUG_LOG_LEVEL >= _level)                                                      \
+                if (DEBUG_LOG_LEVEL >= _level)                                                                            \
                 {                                                                                                         \
                         logger_with_level(_level, __VA_ARGS__);                                                           \
                 }                                                                                                         \
@@ -80,5 +85,20 @@ void logSettingsIni();
 bool hookSucceeded(PBYTE addr, const char* funcName);
 void logD3DPParams(D3DPRESENT_PARAMETERS* pPresentationParameters, bool isOriginalSettings = true);
 
-// Returns a snapshot of the in-memory log ring buffer (chronological order).
+// The in-memory log capture: a fixed 4 MB ring of the newest lines plus the session's first 1 MB
+// (boot: hooks, GPU, settings), which is kept. The ring is filled only while DEBUG.txt is not
+// being written (from LogCaptureSettled on; before it, always): with the file on, it would only
+// repeat the file, and GetRecentLogs reads the file instead.
+// Returns the boot section (at most maxBootBytes) and the newest maxTailBytes, in order, with
+// a marker line where something in between was dropped; whole lines only. crashPath: never
+// wait for the capture's lock (the crash may be inside the logger).
+std::string GetLogCapture(size_t maxTailBytes, size_t maxBootBytes, bool crashPath = false);
+// Bytes logged this session (everything, not just what the capture still holds).
+unsigned long long GetLogCaptureTotalBytes();
+
+// Settings have decided whether DEBUG.txt is written: from here on the ring is skipped while it is.
+void LogCaptureSettled();
+
+// The recent log for a crash bundle's logs.txt: boot section (512 KB) + the newest 2 MB, read from
+// DEBUG.txt when file logging is on, from the in-memory capture when it is off.
 std::string GetRecentLogs();

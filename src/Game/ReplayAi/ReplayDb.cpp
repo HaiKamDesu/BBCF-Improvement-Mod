@@ -6,6 +6,7 @@
 #include "Core/utils.h"
 #include "Game/ReplayFiles/ReplayFile.h"
 #include "Web/url_downloader.h"
+#include "Web/UploadQueue.h"
 
 #include <thread>
 #include <Windows.h>
@@ -309,7 +310,9 @@ namespace
 		return t;
 	}
 
-	int V2Get(const std::string& path, std::string& body)
+	void NoteAnswer(int status);
+
+	int V2GetOnce(const std::string& path, std::string& body)
 	{
 		const V2Target t = Target();
 		if (t.host.empty())
@@ -328,6 +331,12 @@ namespace
 				break;
 			LOG(1, "[ReplayDb] v2 %s -> 503, asking again\n", path.c_str());
 		}
+		return status;
+	}
+	int V2Get(const std::string& path, std::string& body)
+	{
+		const int status = V2GetOnce(path, body);
+		NoteAnswer(status);
 		return status;
 	}
 	int V2Post(const std::string& path, const std::string& post, std::string& body)
@@ -481,7 +490,47 @@ namespace
 	std::mutex g_v2Mutex;
 	std::map<std::string, CursorChain> g_chains;
 	int g_v2State = -1;           // -1 not asked, 0 no, 1 yes
-	ULONGLONG g_v2CheckedMs = 0;
+	ULONGLONG g_v2CheckedMs = 0;  // when it was last asked (0 = never)
+	ULONGLONG g_v2WantedMs = 0;   // a replay window that uses the database was last drawn (KeepChecking)
+	bool g_v2Probing = false;     // KeepChecking's own check is running
+	ULONGLONG g_v2DownSinceMs = 0;  // the first failed check of the current outage
+	// After a failure the server is asked again this soon: every minute while a window that
+	// uses it is open (so a short outage ends on screen quickly), else every 10 minutes (a test
+	// server named by replaydb_v2.txt: 15 s).
+	constexpr ULONGLONG kRetryWantedMs = 60000;
+	constexpr ULONGLONG kRetryIdleMs = 600000;
+	constexpr ULONGLONG kRetryIdleTestMs = 15000;
+	constexpr ULONGLONG kWantedForMs = 5000;
+
+	// Caller holds g_v2Mutex.
+	ULONGLONG RetryMs(ULONGLONG now)
+	{
+		if (g_v2WantedMs && now - g_v2WantedMs < kWantedForMs)
+			return kRetryWantedMs;
+		return Target().overridden ? kRetryIdleTestMs : kRetryIdleMs;
+	}
+
+	// The answers of a server that is down, not of one that is refusing a single question:
+	// no connection at all (0) or a proxy/gateway saying the server behind it is not there
+	// (Cloudflare's 52x, 502/504, and 503 even after V2Get's two extra tries).
+	bool IsDownStatus(int status)
+	{
+		return status == 0 || status == 502 || status == 503 || status == 504 || (status >= 520 && status <= 524);
+	}
+
+	// Any version 2 answer: a "down" one while the database was thought to be up makes HasV2 ask
+	// again (one light request) instead of trusting "yes" for the rest of the session, so an
+	// outage that starts mid-session switches the search to the backup within one check.
+	void NoteAnswer(int status)
+	{
+		if (!IsDownStatus(status))
+			return;
+		std::lock_guard<std::mutex> lock(g_v2Mutex);
+		if (g_v2State != 1)
+			return;
+		g_v2State = -1;
+		LOG(1, "[ReplayAi] replay database answered %d: asking again whether it is up\n", status);
+	}
 
 	// "2026-11-15 20:29:08" -> "Sun, 15 Nov 2026 20:29:08 GMT", the form the rest of the mod reads.
 	std::string HttpDate(const std::string& v2)
@@ -642,21 +691,63 @@ void ServerAddress(std::wstring& host, int& port, bool& tls)
 
 bool HasV2()
 {
+	ULONGLONG downSince = 0;
 	{
 		std::lock_guard<std::mutex> lock(g_v2Mutex);
-		// A test server that failed is asked again after 15 s, the real one after 10 minutes.
-		const ULONGLONG retryMs = Target().overridden ? 15000 : 600000;
-		if (g_v2State == 1 || (g_v2State == 0 && GetTickCount64() - g_v2CheckedMs < retryMs))
+		const ULONGLONG now = GetTickCount64();
+		if (g_v2State == 1 || (g_v2State == 0 && now - g_v2CheckedMs < RetryMs(now)))
 			return g_v2State == 1;
+		downSince = g_v2State == 0 ? g_v2DownSinceMs : 0;
 	}
 	std::string body;
-	const int status = V2Get("/api/v2/replays?limit=1", body);
+	int status = 0;
+	if (downSince)
+	{
+		// known to be down: one request per check, no extra tries on 503
+		const V2Target t = Target();
+		status = t.host.empty() ? 0 : HttpGet(t.host, t.port, t.tls, L"/api/v2/replays?limit=1", body);
+	}
+	else
+		status = V2GetOnce("/api/v2/replays?limit=1", body);
 	const bool yes = status == 200 && body.find("\"replays\"") != std::string::npos;
 	std::lock_guard<std::mutex> lock(g_v2Mutex);
+	const ULONGLONG now = GetTickCount64();
+	if (!yes && g_v2State != 0)
+		g_v2DownSinceMs = now;
 	g_v2State = yes ? 1 : 0;
-	g_v2CheckedMs = GetTickCount64();
-	LOG(1, "[ReplayAi] replay database API v2: %s (status %d)\n", yes ? "yes" : "no", status);
+	g_v2CheckedMs = now;
+	if (yes)
+		UploadQueue::Kick();   // replays kept while it was down go now (it only wakes the queue's worker)
+	if (yes && downSince)
+	{
+		LOG(1, "[ReplayAi] replay database API v2: yes (status %d), back after %llu s\n", status, (now - downSince) / 1000);
+	}
+	else
+	{
+		LOG(1, "[ReplayAi] replay database API v2: %s (status %d)%s\n", yes ? "yes" : "no", status,
+			yes ? "" : FormatText(", next check in %llu s", RetryMs(now) / 1000).c_str());
+	}
 	return yes;
+}
+
+void KeepChecking()
+{
+	const ULONGLONG now = GetTickCount64();
+	{
+		std::lock_guard<std::mutex> lock(g_v2Mutex);
+		g_v2WantedMs = now;
+		// down and due, or "up" forgotten after a failed answer (NoteAnswer); never the first
+		// check (whatever opened the window asks that itself)
+		const bool due = (g_v2State == 0 && now - g_v2CheckedMs >= RetryMs(now)) || (g_v2State == -1 && g_v2CheckedMs);
+		if (g_v2Probing || !due)
+			return;
+		g_v2Probing = true;
+	}
+	std::thread([]() {
+		HasV2();
+		std::lock_guard<std::mutex> lock(g_v2Mutex);
+		g_v2Probing = false;
+	}).detach();
 }
 
 bool QueryPage(const std::string& nameFilter, int charFilter, int page, int perPage,

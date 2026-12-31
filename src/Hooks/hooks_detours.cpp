@@ -20,6 +20,7 @@
 #include "Network/LobbyTrace.h"
 #include "Network/RankedListConnectionFilter.h"
 #include "SteamApiWrapper/steamApiWrappers.h"
+#include "SteamApiWrapper/SteamFree.h"
 
 #include <detours.h>
 #include <atomic>
@@ -955,9 +956,20 @@ namespace
 		return orig_Direct3DCreate9Ex(sdkVers, pD3DEx);
 	}
 
+	// BBCF_IM_SIMULATE_OPTIMUS_DELAY_MS (default 90): when the stand-in re-patches the export, counted
+	// from when its thread starts. A warm Steam-free test copy calls Direct3DCreate9Ex ~40-60 ms after
+	// the detour lands, before the default 90 ms, so the eviction then never precedes the device.
+	DWORD SimulatedOptimusDelayMs()
+	{
+		wchar_t value[16] = {};
+		return GetEnvironmentVariableW(L"BBCF_IM_SIMULATE_OPTIMUS_DELAY_MS", value, 16) ? (DWORD)_wtoi(value) : 90;
+	}
+
 	DWORD WINAPI SimulatedOptimusThread(LPVOID target)
 	{
-		Sleep(90);
+		const DWORD delayMs = SimulatedOptimusDelayMs();
+		if (delayMs)
+			Sleep(delayMs);
 		BYTE* const site = static_cast<BYTE*>(target);
 		DWORD oldProtect = 0;
 		if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProtect))
@@ -968,7 +980,7 @@ namespace
 		DWORD ignored = 0;
 		VirtualProtect(site, 5, oldProtect, &ignored);
 		FlushInstructionCache(GetCurrentProcess(), site, 5);
-		LOG(0, "[HookDiag][SimOptimus] Export re-patched past our detour (mode=%d)\n", SimulatedOptimusMode());
+		LOG(0, "[HookDiag][SimOptimus] Export re-patched past our detour (mode=%d, %lu ms after its thread started)\n", SimulatedOptimusMode(), delayMs);
 		return 0;
 	}
 
@@ -1549,6 +1561,11 @@ namespace
 		}
 		return out.str();
 	}
+}
+
+IDirect3DDevice9Ex* LateAttachedGameDevice()
+{
+	return LateAttach::g_wrapper ? LateAttach::g_device : nullptr;
 }
 
 static bool HookOptionalDetour(PBYTE addr, const char* funcName)
@@ -2210,12 +2227,162 @@ void __cdecl hook_SteamAPI_UnregisterCallResult(CCallbackBase* pCallback, SteamA
 // device comes up. Steps that need keyboard focus (bbcfctl key presses) take it themselves after that.
 static HWND g_noFocusReturnTo = nullptr;
 static HWND g_noFocusGame = nullptr;
+
+// Dev builds: a TestLink copy (one with BBCF_IM\testlink.ini) runs out of sight while someone uses
+// the PC. Its window is born hidden, off screen and out of the taskbar, never activates (the focus
+// goes back to whoever had it), and Steam's overlay is kept out of it so Steam's game recording and
+// overlay stay on the user's own game. The game still renders to its window, so backbuffer shots
+// (TestUi ui.shot) keep working. A file BBCF_IM\testlink_visible turns this off for that copy.
+bool TestCopyHidden()
+{
+#ifndef BBCF_DEV_TOOLS
+	return false;
+#else
+	static int s_cached = -1;
+	if (s_cached < 0)
+		s_cached = GetFileAttributesW(GamePathW(L"BBCF_IM\\testlink.ini").c_str()) != INVALID_FILE_ATTRIBUTES
+			&& GetFileAttributesW(GamePathW(L"BBCF_IM\\testlink_visible").c_str()) == INVALID_FILE_ATTRIBUTES ? 1 : 0;
+	return s_cached != 0;
+#endif
+}
+
+typedef HMODULE(WINAPI* LoadLibraryExW_t)(LPCWSTR, HANDLE, DWORD);
+static LoadLibraryExW_t orig_LoadLibraryExW = nullptr;
+static HMODULE WINAPI hook_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
+{
+	if (name)
+	{
+		const wchar_t* base = wcsrchr(name, L'\\');
+		const wchar_t* slash = wcsrchr(name, L'/');
+		if (slash && (!base || slash > base))
+			base = slash;
+		base = base ? base + 1 : name;
+		if (_wcsicmp(base, L"gameoverlayrenderer.dll") == 0)
+		{
+			LOG(1, "[GameWindow] test copy: kept Steam's overlay out (%S)\n", name);
+			SetLastError(ERROR_MOD_NOT_FOUND);
+			return nullptr;
+		}
+	}
+	return orig_LoadLibraryExW(name, file, flags);
+}
+
+// The hidden-window hook (hook_CreateWindowExW) goes in with placeHooks_detours, seconds into the
+// boot, and TestCopyHiddenTick runs once a frame: a window the game makes before either, and shows
+// before its first frame, stayed on the user's screen (2026-12-28, a Steam-free copy that showed its
+// window and then waited at boot). So the copy also checks its own top-level windows ten times a
+// second, for its whole life, and hides any that shows.
+static BOOL CALLBACK HideOwnWindow(HWND window, LPARAM)
+{
+	DWORD pid = 0;
+	GetWindowThreadProcessId(window, &pid);
+	if (pid != GetCurrentProcessId() || !IsWindowVisible(window) || GetWindow(window, GW_OWNER))
+		return TRUE;
+	const LONG_PTR ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+	SetWindowLongPtrW(window, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW);
+	ShowWindow(window, SW_HIDE);
+	static int s_logged = 0;
+	if (s_logged < 20)
+	{
+		++s_logged;
+		char title[128] = {}, cls[64] = {};
+		GetWindowTextA(window, title, sizeof(title));
+		GetClassNameA(window, cls, sizeof(cls));
+		LOG(1, "[GameWindow] test copy: hid a window that showed (\"%s\", class %s)\n", title, cls);
+	}
+	return TRUE;
+}
+static DWORD WINAPI TestCopyHideWatch(LPVOID)
+{
+	for (;;)
+	{
+		EnumWindows(HideOwnWindow, 0);
+		Sleep(100);
+	}
+}
+
+// Called as early as the hooks go in (before SteamAPI_Init loads the overlay). Idempotent.
+void ArmTestCopyHidden()
+{
+	static bool s_armed = false;
+	if (s_armed || !TestCopyHidden())
+		return;
+	s_armed = true;
+	if (HANDLE watch = CreateThread(nullptr, 0, TestCopyHideWatch, nullptr, 0, nullptr))
+		CloseHandle(watch);
+	if (GetModuleHandleW(L"gameoverlayrenderer.dll"))
+		LOG(1, "[GameWindow] test copy: Steam's overlay was already loaded (launched by Steam?)\n");
+	HMODULE kb = GetModuleHandleW(L"KernelBase.dll");
+	PBYTE target = kb ? (PBYTE)GetProcAddress(kb, "LoadLibraryExW") : nullptr;
+	if (target)
+		orig_LoadLibraryExW = (LoadLibraryExW_t)InstallDetour(target, (PBYTE)hook_LoadLibraryExW, "LoadLibraryExW");
+	LOG(1, "[GameWindow] test copy: hidden window, no focus, no Steam overlay (overlay block %s)\n",
+		orig_LoadLibraryExW ? "on" : "FAILED");
+}
+
+// A hidden copy's sound, off: its audio session is muted in the Windows mixer, so nobody at the
+// PC hears it, while level meters (tools/testlink/audiosync) still read it - they measure before
+// the mute. Asked again every few seconds until it holds, then checked every 30 s (the game opens
+// its audio late, and a reset device gets a new session). A file BBCF_IM\testlink_sound keeps
+// that copy's sound on.
+static void TestCopyMuteTick()
+{
+	static int s_wanted = -1;
+	if (s_wanted < 0)
+		s_wanted = GetFileAttributesW(GamePathW(L"BBCF_IM\\testlink_sound").c_str()) == INVALID_FILE_ATTRIBUTES ? 1 : 0;
+	if (!s_wanted)
+		return;
+	static ULONGLONG s_next = 0;
+	static bool s_logged = false;
+	const ULONGLONG now = GetTickCount64();
+	if (now < s_next)
+		return;
+	bool muted = false;
+	const bool on = true;
+	const bool known = BotFarm::ProcessMute(&muted, nullptr);
+	if (known && !muted)
+		BotFarm::ProcessMute(nullptr, &on);
+	const bool holds = known && (muted || BotFarm::ProcessMute(&muted, nullptr) && muted);
+	if (holds && !s_logged)
+	{
+		s_logged = true;
+		LOG(1, "[GameWindow] test copy: sound muted in the Windows mixer (BBCF_IM\\testlink_sound keeps it on)\n");
+	}
+	s_next = now + (holds ? 30000 : 3000);
+}
+
+// Every frame: the game shows and activates its window by itself (creation, device reset).
+void TestCopyHiddenTick()
+{
+	if (!TestCopyHidden())
+		return;
+	TestCopyMuteTick();
+	const HWND window = g_gameProc.hWndGameWindow;
+	if (window && IsWindowVisible(window))
+	{
+		const LONG_PTR ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+		SetWindowLongPtrW(window, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW);
+		ShowWindow(window, SW_HIDE);
+	}
+}
+
 static bool NoFocusRequested()
 {
 	static int s_cached = -1;
 	if (s_cached >= 0)
 		return s_cached != 0;
 	s_cached = 0;
+	if (TestCopyHidden())
+	{
+		s_cached = 1;
+		HWND fg = GetForegroundWindow();
+		DWORD fgPid = 0;
+		if (fg)
+			GetWindowThreadProcessId(fg, &fgPid);
+		if (fg && fgPid != GetCurrentProcessId())
+			g_noFocusReturnTo = fg;
+		return true;
+	}
 	FILE* f = nullptr;
 	if (_wfopen_s(&f, GamePathW(L"BBCF_IM\\automation.flag").c_str(), L"rb") != 0 || !f)
 		return false;
@@ -2288,7 +2455,7 @@ HWND WINAPI hook_CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR l
 		return nullptr;
 	}
 	static int counter = 1;
-	if (BotFarm::Headless() && hWndParent == nullptr)
+	if ((BotFarm::Headless() || TestCopyHidden()) && hWndParent == nullptr)
 	{
 		// A hidden Replay AI worker: its windows are born off screen, out of the taskbar and
 		// never take the focus (BotFarm::HeadlessTick hides the game's once it exists).
@@ -2403,6 +2570,10 @@ HWND WINAPI hook_CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR l
 // Idempotent, and safe to fail: if d3d9.dll is not loaded yet there is nothing to
 // hook and no device to miss, and placeHooks_detours calls this again at the point
 // it always used to install them.
+//
+// Since 2026-12-30 this and placeSteamInitHook_detours run from DllMain (PROCESS_ATTACH), before the
+// game's WinMain: from the init thread they still lost to the game on some boots. Everything they do
+// must stay loader-lock safe (no LoadLibrary, no waiting on a thread).
 static bool s_d3d9ExportForeignOwnedAtStartup = false;
 
 bool placeD3D9FactoryHooks_detours()
@@ -2595,6 +2766,24 @@ bool applyD3D9IatFallbackPolicy_detours()
 // Idempotent and safe to fail, exactly like the D3D factory hooks: if
 // steam_api.dll is not loaded yet there is nothing to hook and nothing to miss,
 // and placeHooks_detours installs it at the point it always did.
+// Test knob (dev builds), BBCF_IM_TEST_STEAMFREE_REAL_INIT_HOOK=1 on a Steam-free copy: SteamAPI_Init
+// is routed to the offline fake only, and placeSteamInitHook_detours detours over it when and where it
+// does on a real install. Without it a Steam-free copy catches SteamAPI_Init in DllMain whatever the
+// mod's timing, so it could never show the start-up race on that call.
+static bool SteamFreeTestRealInitHook()
+{
+#ifdef BBCF_DEV_TOOLS
+	static const bool s_on = []
+	{
+		wchar_t value[8] = {};
+		return GetEnvironmentVariableW(L"BBCF_IM_TEST_STEAMFREE_REAL_INIT_HOOK", value, 8) > 0 && _wtoi(value) != 0;
+	}();
+	return s_on;
+#else
+	return false;
+#endif
+}
+
 bool placeSteamInitHook_detours()
 {
 	static bool s_placed = false;
@@ -2618,15 +2807,49 @@ bool placeSteamInitHook_detours()
 	}
 
 	s_placed = true;
+	ArmTestCopyHidden();
+	// A Steam-free test copy routed SteamAPI_Init to hook_SteamAPI_Init (over the fake) in DllMain,
+	// unless the test knob below left it to this detour, as on a real install.
+	if (SteamFree::Active() && !SteamFreeTestRealInitHook())
+		return true;
 
 	HookOptionalDetour(pSteamAPI_Init, "SteamAPI_Init");
 	orig_SteamAPI_Init = (SteamAPI_Init_t)InstallDetour(pSteamAPI_Init, (LPBYTE)hook_SteamAPI_Init, "SteamAPI_Init");
 	return true;
 }
 
+#ifdef BBCF_DEV_TOOLS
+// Dev builds, a TestLink copy with SteamFree=1 (SteamFree.h): from DllMain, before the game runs.
+// steam_api.dll's entry points go to offline fakes; the four the mod hooks go to the mod's hooks,
+// whose "original" is the fake, so the mod's Steam-side logic (interface capture, the callback
+// pump's ticks) runs as usual on top of a Steam that is not there.
+bool placeSteamFreeHooks_detours()
+{
+	if (!SteamFree::Active())
+		return false;
+	orig_SteamAPI_RunCallbacks = &SteamFree::RunCallbacks;
+	orig_SteamAPI_RegisterCallResult = (SteamAPI_RegisterCallResult_t)&SteamFree::RegisterCallResult;
+	orig_SteamAPI_UnregisterCallResult = (SteamAPI_UnregisterCallResult_t)&SteamFree::UnregisterCallResult;
+	const SteamFree::Route routes[] = {
+		{ "SteamAPI_RunCallbacks", (void*)&hook_SteamAPI_RunCallbacks },
+		{ "SteamAPI_RegisterCallResult", (void*)&hook_SteamAPI_RegisterCallResult },
+		{ "SteamAPI_UnregisterCallResult", (void*)&hook_SteamAPI_UnregisterCallResult },
+		{ "SteamAPI_Init", (void*)&hook_SteamAPI_Init },
+	};
+	int routeCount = (int)(sizeof(routes) / sizeof(routes[0]));
+	if (SteamFreeTestRealInitHook())
+		--routeCount;   // SteamAPI_Init stays on the fake; placeSteamInitHook_detours detours over it
+	else
+		orig_SteamAPI_Init = (SteamAPI_Init_t)&SteamFree::Init;
+	return SteamFree::Install(routes, routeCount);
+}
+#endif
+
 bool placeHooks_detours()
 {
 	LOG(1, "placeHooks_detours\n");
+	const bool steamFree = SteamFree::Active();
+	ArmTestCopyHidden();
 	NoFocusArm();
 
 	LogOsVersion();
@@ -2644,10 +2867,10 @@ bool placeHooks_detours()
 	PBYTE pDirect3DCreate9 = hM_d3d9 ? (PBYTE)GetProcAddress(hM_d3d9, "Direct3DCreate9") : nullptr;
 	PBYTE pD3DXCreateEffect = hM_d3dx9_43 ? (PBYTE)GetProcAddress(hM_d3dx9_43, "D3DXCreateEffect") : nullptr;
 	PBYTE pD3DXCreateSprite = hM_d3dx9_43 ? (PBYTE)GetProcAddress(hM_d3dx9_43, "D3DXCreateSprite") : nullptr;
-	PBYTE pSteamAPI_Init = hM_steam_api ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_Init") : nullptr;
-	PBYTE pSteamAPI_RunCallbacks = hM_steam_api ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_RunCallbacks") : nullptr;
-	PBYTE pSteamAPI_RegisterCallResult = hM_steam_api ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_RegisterCallResult") : nullptr;
-	PBYTE pSteamAPI_UnregisterCallResult = hM_steam_api ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_UnregisterCallResult") : nullptr;
+	PBYTE pSteamAPI_Init = hM_steam_api && !steamFree ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_Init") : nullptr;
+	PBYTE pSteamAPI_RunCallbacks = hM_steam_api && !steamFree ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_RunCallbacks") : nullptr;
+	PBYTE pSteamAPI_RegisterCallResult = hM_steam_api && !steamFree ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_RegisterCallResult") : nullptr;
+	PBYTE pSteamAPI_UnregisterCallResult = hM_steam_api && !steamFree ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_UnregisterCallResult") : nullptr;
 	// [DISABLED: Steam acquisition diagnostics - sections 58-65; all paths confirmed installed but zero calls observed; removing reduces injection surface]
 	// PBYTE pSteamInternal_CreateInterface = (PBYTE)GetProcAddress(hM_steam_api, "SteamInternal_CreateInterface");
 	// PBYTE pSteamClient = (PBYTE)GetProcAddress(hM_steam_api, "SteamClient");
@@ -2656,7 +2879,7 @@ bool placeHooks_detours()
 	// PBYTE pSteamAPI_ISteamUserStats_StoreStats = (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_ISteamUserStats_StoreStats");
 	// PBYTE pSteamAPI_ISteamUserStats_FindOrCreateLeaderboard = (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_ISteamUserStats_FindOrCreateLeaderboard");
 	// PBYTE pSteamAPI_ISteamUserStats_FindLeaderboard = (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_ISteamUserStats_FindLeaderboard");
-	PBYTE pSteamAPI_ISteamUserStats_UploadLeaderboardScore = hM_steam_api ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_ISteamUserStats_UploadLeaderboardScore") : nullptr;
+	PBYTE pSteamAPI_ISteamUserStats_UploadLeaderboardScore = hM_steam_api && !steamFree ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_ISteamUserStats_UploadLeaderboardScore") : nullptr;
 	PBYTE pCreateWindowExW = hM_user32 ? (PBYTE)GetProcAddress(hM_user32, "CreateWindowExW") : nullptr;
 
 	InstallSharedFileReadHook();
@@ -2664,10 +2887,13 @@ bool placeHooks_detours()
 	HookOptionalDetour((PBYTE)pDirect3DCreate9, "Direct3DCreate9");
 	HookOptionalDetour((PBYTE)pD3DXCreateEffect, "D3DXCreateEffect");
 	HookOptionalDetour((PBYTE)pD3DXCreateSprite, "D3DXCreateSprite");
-	HookOptionalDetour((PBYTE)pSteamAPI_Init, "SteamAPI_Init");
-	HookOptionalDetour((PBYTE)pSteamAPI_RunCallbacks, "SteamAPI_RunCallbacks");
-	HookOptionalDetour((PBYTE)pSteamAPI_RegisterCallResult, "SteamAPI_RegisterCallResult");
-	HookOptionalDetour((PBYTE)pSteamAPI_UnregisterCallResult, "SteamAPI_UnregisterCallResult");
+	if (!steamFree)
+	{
+		HookOptionalDetour((PBYTE)pSteamAPI_Init, "SteamAPI_Init");
+		HookOptionalDetour((PBYTE)pSteamAPI_RunCallbacks, "SteamAPI_RunCallbacks");
+		HookOptionalDetour((PBYTE)pSteamAPI_RegisterCallResult, "SteamAPI_RegisterCallResult");
+		HookOptionalDetour((PBYTE)pSteamAPI_UnregisterCallResult, "SteamAPI_UnregisterCallResult");
+	}
 	// [DISABLED: acquisition diagnostic HookOptionalDetour calls - sections 58-65]
 	// if (!HookOptionalDetour((PBYTE)pSteamInternal_CreateInterface, "SteamInternal_CreateInterface")) return false;
 	// if (!HookOptionalDetour((PBYTE)pSteamClient, "SteamClient")) return false;
@@ -2676,7 +2902,8 @@ bool placeHooks_detours()
 	// if (!HookOptionalDetour((PBYTE)pSteamAPI_ISteamUserStats_StoreStats, "SteamAPI_ISteamUserStats_StoreStats")) return false;
 	// if (!HookOptionalDetour((PBYTE)pSteamAPI_ISteamUserStats_FindOrCreateLeaderboard, "SteamAPI_ISteamUserStats_FindOrCreateLeaderboard")) return false;
 	// if (!HookOptionalDetour((PBYTE)pSteamAPI_ISteamUserStats_FindLeaderboard, "SteamAPI_ISteamUserStats_FindLeaderboard")) return false;
-	HookOptionalDetour((PBYTE)pSteamAPI_ISteamUserStats_UploadLeaderboardScore, "SteamAPI_ISteamUserStats_UploadLeaderboardScore");
+	if (!steamFree)
+		HookOptionalDetour((PBYTE)pSteamAPI_ISteamUserStats_UploadLeaderboardScore, "SteamAPI_ISteamUserStats_UploadLeaderboardScore");
 	HookOptionalDetour((PBYTE)pCreateWindowExW, "CreateWindowExW");
 
 	// Keep our top-level filter installed no matter who tries to replace it.
@@ -2704,9 +2931,13 @@ bool placeHooks_detours()
 	// loaded yet at that point - this is where it always used to be installed.
 	placeSteamInitHook_detours();
 
-	orig_SteamAPI_RunCallbacks = (SteamAPI_RunCallbacks_t)InstallDetour(pSteamAPI_RunCallbacks, (LPBYTE)hook_SteamAPI_RunCallbacks, "SteamAPI_RunCallbacks");
-	orig_SteamAPI_RegisterCallResult = (SteamAPI_RegisterCallResult_t)InstallDetour(pSteamAPI_RegisterCallResult, (LPBYTE)hook_SteamAPI_RegisterCallResult, "SteamAPI_RegisterCallResult");
-	orig_SteamAPI_UnregisterCallResult = (SteamAPI_UnregisterCallResult_t)InstallDetour(pSteamAPI_UnregisterCallResult, (LPBYTE)hook_SteamAPI_UnregisterCallResult, "SteamAPI_UnregisterCallResult");
+	// A Steam-free copy has these routed already, with the fakes as their originals.
+	if (!steamFree)
+	{
+		orig_SteamAPI_RunCallbacks = (SteamAPI_RunCallbacks_t)InstallDetour(pSteamAPI_RunCallbacks, (LPBYTE)hook_SteamAPI_RunCallbacks, "SteamAPI_RunCallbacks");
+		orig_SteamAPI_RegisterCallResult = (SteamAPI_RegisterCallResult_t)InstallDetour(pSteamAPI_RegisterCallResult, (LPBYTE)hook_SteamAPI_RegisterCallResult, "SteamAPI_RegisterCallResult");
+		orig_SteamAPI_UnregisterCallResult = (SteamAPI_UnregisterCallResult_t)InstallDetour(pSteamAPI_UnregisterCallResult, (LPBYTE)hook_SteamAPI_UnregisterCallResult, "SteamAPI_UnregisterCallResult");
+	}
 	// [DISABLED: acquisition diagnostic DetourFunction installs - sections 58-65]
 	// if (pSteamInternal_CreateInterface) orig_SteamInternal_CreateInterface = ...
 	// if (pSteamClient) orig_SteamClient = ...
@@ -2715,9 +2946,10 @@ bool placeHooks_detours()
 	// if (pSteamAPI_ISteamUserStats_StoreStats) orig_SteamAPI_ISteamUserStats_StoreStats = ...
 	// if (pSteamAPI_ISteamUserStats_FindOrCreateLeaderboard) orig_SteamAPI_ISteamUserStats_FindOrCreateLeaderboard = ...
 	// if (pSteamAPI_ISteamUserStats_FindLeaderboard) orig_SteamAPI_ISteamUserStats_FindLeaderboard = ...
-	orig_SteamAPI_ISteamUserStats_UploadLeaderboardScore = (SteamAPI_ISteamUserStats_UploadLeaderboardScore_t)InstallDetour(pSteamAPI_ISteamUserStats_UploadLeaderboardScore, (LPBYTE)hook_SteamAPI_ISteamUserStats_UploadLeaderboardScore, "SteamAPI_ISteamUserStats_UploadLeaderboardScore");
+	if (!steamFree)
+		orig_SteamAPI_ISteamUserStats_UploadLeaderboardScore = (SteamAPI_ISteamUserStats_UploadLeaderboardScore_t)InstallDetour(pSteamAPI_ISteamUserStats_UploadLeaderboardScore, (LPBYTE)hook_SteamAPI_ISteamUserStats_UploadLeaderboardScore, "SteamAPI_ISteamUserStats_UploadLeaderboardScore");
 	orig_CreateWindowExW = (CreateWindowExW_t)InstallDetour(pCreateWindowExW, (LPBYTE)hook_CreateWindowExW, "CreateWindowExW");
-	if (BotFarm::IsWorker() && hM_steam_api)
+	if (BotFarm::IsWorker() && hM_steam_api && !steamFree)
 	{
 		PBYTE pSteamAPI_WriteMiniDump = (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_WriteMiniDump");
 		orig_SteamAPI_WriteMiniDump = (SteamAPI_WriteMiniDump_t)InstallDetour(pSteamAPI_WriteMiniDump, (LPBYTE)hook_SteamAPI_WriteMiniDump, "SteamAPI_WriteMiniDump");

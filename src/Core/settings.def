@@ -22,6 +22,10 @@ SETTING(std::string, replayRewindKeybind, "ReplayRewindKeybind", "R");
 // Ctrl used to be hardcoded in the polling code and the value here was a bare letter;
 // HotkeyManager::ReloadFromSettings migrates such values by re-adding the Ctrl.
 SETTING(bool, lobbyLinkHotkeysEnabled, "LobbyLinkHotkeysEnabled", "1");
+// Files dropped on the game window or double-clicked in Windows (palettes, Ghost Bots, Jukebox
+// files) are offered for import: one question lists them, nothing lands without a yes. Off: the
+// window refuses drops and the file types are unregistered. See src/Core/FileImport.h.
+SETTING(bool, importDroppedFiles, "ImportDroppedFiles", "1");
 SETTING(std::string, copyLobbyLinkKeybind, "CopyLobbyLinkKeybind", "Ctrl+C");
 SETTING(std::string, joinLobbyLinkKeybind, "JoinLobbyLinkKeybind", "Ctrl+V");
 // TAS mode frame-editor shortcuts. Only active while the TAS window is open; see
@@ -99,6 +103,11 @@ SETTING(bool, hideReplayInputHistory, "HideReplayInputHistory", "0");
 // The 1s/3s/9s radios write 60/180/540; anything else is snapped to the nearest of those.
 SETTING(int, replayRewindIntervalFrames, "ReplayRewindIntervalFrames", "540");
 SETTING(bool, generateDebugLogs, "GenerateDebugLogs", "1");
+// 9.1 turned GenerateDebugLogs on once for every install, including the ones that had it off:
+// a report with a real DEBUG.txt is worth far more than the in-memory capture, and the file is
+// written by a background thread. Set to 1 when that has been done (Settings::loadSettingsFile),
+// so a player who turns the log off again afterwards keeps it off.
+SETTING(bool, debugLogsTurnedOnOnce, "DebugLogsTurnedOnOnce", "0");
 // Diagnostic only, off by default. While on, every time the training dummy enters a timed
 // state (getup, tech, roll, stagger recovery, throw escape) or starts blocking, the dummy is
 // fed a fresh A or B press on every frame (alternating, so each frame is a new press edge)
@@ -122,6 +131,9 @@ SETTING(int, crashDumpDetail, "CrashDumpDetail", "1");
 // Oldest-first prune of BBCF_IM\CrashReports before each new bundle is written. 0 keeps
 // every bundle forever, which is the behaviour that let the folder grow unbounded.
 SETTING(int, crashReportsToKeep, "CrashReportsToKeep", "5");
+// After a session that crashed, the next start offers to send a bug report (BugReport.cpp; the
+// crash handler leaves BBCF_IM\CrashReports\report_offer.txt). "Never ask" turns this off.
+SETTING(bool, offerBugReportAfterCrash, "OfferBugReportAfterCrash", "1");
 SETTING(bool, showRankedProgress, "ShowRankedProgress", "0");
 // Connection icons: a PC icon and a Wi-Fi/wired icon per player, green to red, drawn during online
 // matches (players and spectators) from the PC & connection stats numbers. Turning them on also
@@ -145,10 +157,10 @@ SETTING(bool, rankedProgressShowGlobalLeaderboardPlacement, "RankedProgressShowG
 // it ~300ms after LobbyEnter, mark the lobby broken and the host unreachable
 // right away, and say so on screen. See docs/Research/RankedStaleRoom.md.
 SETTING(bool, rankedStaleRoomDetect, "RankedStaleRoomDetect", "1");
-// Additionally leave the stale lobby automatically. Off by default: nothing in
-// the mod has ever left a lobby on the game's behalf, so this is proven in the
-// field before it is turned on for everyone.
-SETTING(bool, rankedStaleRoomAutoLeave, "RankedStaleRoomAutoLeave", "0");
+// Additionally leave the stale room automatically, through the game's own cancel from the
+// "match found" popup (task 4 state 0x2E -> 0x30, what answering yes to the cancel dialog
+// does), only before any match. On by default since 9.1.
+SETTING(bool, rankedStaleRoomAutoLeave, "RankedStaleRoomAutoLeave", "1");
 // Writes a running account of the online lobby system to DEBUG.txt ([LobbyTrace]): every
 // Steam lobby call and its result, Steam's lobby and P2P events, P2P traffic per peer, the
 // game's lobby messages, the network task's states and dialogs, the room member table and
@@ -162,10 +174,17 @@ SETTING(bool, lobbyTrace, "LobbyTrace", "1");
 // profile requests are no longer re-sent while the first is still running (sign-in drops).
 // Nothing changes on the wire, so it plays with vanilla clients. 0 = vanilla behaviour.
 SETTING(bool, lobbyFixes, "LobbyFixes", "1");
+// Main menu NETWORK > ONLINE LOBBY first asks Yes/No in the game's own message window (No
+// selected first), because a misclick there means minutes of connecting. Local menu only;
+// see src/Game/OnlineLobbyConfirm.h. 0 = vanilla (connects at once).
+SETTING(bool, confirmOnlineLobby, "ConfirmOnlineLobby", "1");
 SETTING(bool, rankedAutomationHarnessEnabled, "RankedAutomationHarnessEnabled", "0");
 SETTING(std::string, rankedAutomationHarnessHotkey, "RankedAutomationHarnessHotkey", "F8");
 SETTING(std::string, toggleJukeboxButton, "ToggleJukeboxButton", "F10");
 SETTING(std::string, nextTrackButton, "NextTrackButton", "F11");
+// Mutes / unmutes every sound the game makes (src/Audio/GameMute.h). Ctrl+F12: F1-F11 are all
+// taken by other hotkeys, and plain F12 is Steam's screenshot key. The mute itself is not saved.
+SETTING(std::string, muteGameKeybind, "MuteGameKeybind", "Ctrl+F12");
 SETTING(bool, rankedAutomationHarnessAutorun, "RankedAutomationHarnessAutorun", "0");
 SETTING(bool, rankedAutomationHarnessQuitOnFinish, "RankedAutomationHarnessQuitOnFinish", "0");
 // Watchdog for the "D-Code bug": when a per-room-member profile fetch wedges
